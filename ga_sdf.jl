@@ -1,0 +1,1108 @@
+# ============================================================
+#  ga_sdf.jl — Geometric Algebra R³ + SDF primitives
+#
+#  Reusable library : no I/O, no GPU, no scene definitions.
+#  Include this file from any Julia script :
+#    include("ga_sdf.jl")
+#
+#  Dependencies :
+#    pkg> add LinearAlgebra StaticArrays
+# ============================================================
+
+using LinearAlgebra
+using StaticArrays
+
+# ─────────────────────────────────────────────────────────────
+# BASE TYPE
+# ─────────────────────────────────────────────────────────────
+
+# Float32 throughout : GPU-friendly and sufficient for mm-scale SDF.
+const Vec3 = SVector{3, Float32}
+
+# ─────────────────────────────────────────────────────────────
+# GEOMETRIC ALGEBRA R³ — BIVECTORS
+# ─────────────────────────────────────────────────────────────
+
+"""
+Bivector of GA R³ : grade-2 element.
+
+  B = xy*e12 + xz*e13 + yz*e23
+
+Represents an oriented plane (the plane of rotation), not an axis.
+The classical rotation axis is its Hodge dual : axis = ★B.
+
+  e12 → XY plane,  e13 → XZ plane,  e23 → YZ plane
+"""
+struct Bivec3
+    xy :: Float32
+    xz :: Float32
+    yz :: Float32
+end
+
+Bivec3() = Bivec3(0f0, 0f0, 0f0)
+
+LinearAlgebra.norm(B::Bivec3) = sqrt(B.xy^2 + B.xz^2 + B.yz^2)
+
+function LinearAlgebra.normalize(B::Bivec3)
+    n = norm(B)
+    n < 1f-12 && error("Zero bivector : no rotation plane defined")
+    Bivec3(B.xy/n, B.xz/n, B.yz/n)
+end
+
+Base.:*(B::Bivec3, s::Float32)  = Bivec3(B.xy*s, B.xz*s, B.yz*s)
+Base.:*(s::Float32, B::Bivec3)  = B * s
+Base.:+(B1::Bivec3, B2::Bivec3) = Bivec3(B1.xy+B2.xy, B1.xz+B2.xz, B1.yz+B2.yz)
+Base.:-(B1::Bivec3, B2::Bivec3) = Bivec3(B1.xy-B2.xy, B1.xz-B2.xz, B1.yz-B2.yz)
+
+"""
+    hodge_dual(v)  →  Bivec3
+    hodge_dual(B)  →  Vec3
+
+Hodge dual in R³ :
+  ★e1 = e23,  ★e2 = -e13,  ★e3 = e12
+  ★e12 = e3,  ★e13 = -e2,  ★e23 = e1
+"""
+hodge_dual(v::Vec3)   = Bivec3(v[3], -v[2], v[1])
+hodge_dual(B::Bivec3) = Vec3(B.yz, -B.xz, B.xy)
+
+# ─────────────────────────────────────────────────────────────
+# GEOMETRIC ALGEBRA R³ — ROTORS
+# ─────────────────────────────────────────────────────────────
+
+"""
+Rotor GA R³ : R = s + xy*e12 + xz*e13 + yz*e23
+
+Encodes a rotation as R = exp(-B̂ θ/2) = cos(θ/2) - sin(θ/2)*B̂.
+Applied via the sandwich product : p' = R p ~R.
+"""
+struct Rotor
+    s  :: Float32
+    xy :: Float32
+    xz :: Float32
+    yz :: Float32
+end
+
+Rotor() = Rotor(1f0, 0f0, 0f0, 0f0)   # identity
+
+"""
+    make_rotor(B, θ)
+
+Rotor from a bivector (rotation plane) and angle θ.
+
+  make_rotor(Bivec3(0,0,1), π/2)   # 90° in the YZ plane
+  make_rotor(Bivec3(1,0,0), π/4)   # 45° in the XY plane
+"""
+function make_rotor(B::Bivec3, θ::Float32)
+    B̂ = normalize(B)
+    c =  cos(θ / 2f0)
+    s = -sin(θ / 2f0)
+    Rotor(c, s*B̂.xy, s*B̂.xz, s*B̂.yz)
+end
+
+make_rotor(B::Bivec3, θ::Float64) = make_rotor(B, Float32(θ))
+
+"""
+    make_rotor_from_axis(v, θ)
+
+Shortcut : rotor from a classical axis vector.
+Prefer make_rotor(B, θ) to stay in the GA paradigm.
+"""
+make_rotor_from_axis(v::Vec3, θ) = make_rotor(hodge_dual(v), Float32(θ))
+
+"""Reverse (conjugate) ~R : inverts the rotation."""
+rotor_reverse(R::Rotor) = Rotor(R.s, -R.xy, -R.xz, -R.yz)
+
+"""Rotor composition R1 * R2."""
+function Base.:*(R1::Rotor, R2::Rotor)
+    Rotor(
+        R1.s*R2.s  - R1.xy*R2.xy - R1.xz*R2.xz - R1.yz*R2.yz,
+        R1.s*R2.xy + R1.xy*R2.s  + R1.yz*R2.xz - R1.xz*R2.yz,
+        R1.s*R2.xz + R1.xz*R2.s  - R1.yz*R2.xy + R1.xy*R2.yz,
+        R1.s*R2.yz + R1.yz*R2.s  + R1.xz*R2.xy - R1.xy*R2.xz
+    )
+end
+
+"""
+    apply_rotor(R, v)
+
+Sandwich product R v ~R. No heap allocation — GPU-safe.
+"""
+@inline function apply_rotor(R::Rotor, v::Vec3)
+    s, b12, b13, b23 = R.s, R.xy, R.xz, R.yz
+    x, y, z = v[1], v[2], v[3]
+    # Correct GA R³ sandwich product R v ~R.
+    # b12 = e12 coefficient → XY-plane (Z-axis rotation)
+    # b13 = e13 coefficient → XZ-plane (Y-axis rotation)
+    # b23 = e23 coefficient → YZ-plane (X-axis rotation)
+    nx = (s^2 - b12^2 - b13^2 + b23^2)*x + 2f0*(s*b12 - b13*b23)*y   + 2f0*(s*b13 + b12*b23)*z
+    ny = -2f0*(s*b12 + b13*b23)*x          + (s^2 - b12^2 + b13^2 - b23^2)*y + 2f0*(s*b23 - b12*b13)*z
+    nz = 2f0*(b12*b23 - s*b13)*x           - 2f0*(s*b23 + b12*b13)*y   + (s^2 + b12^2 - b13^2 - b23^2)*z
+    Vec3(nx, ny, nz)
+end
+
+# ─────────────────────────────────────────────────────────────
+# GEOMETRIC ALGEBRA — MOTORS  (PGA  R(3,0,1))
+#
+# A motor M = (R, t) is the grade-even element of PGA that
+# encodes a full rigid body transform : rotate, then translate.
+#
+#   forward   M(p)   = R·p + t          (used to export geometry)
+#   inverse   M⁻¹(p) = ~R·(p − t)      (used in SDF evaluation)
+#
+# Motor composition — "M1 after M2" — follows directly from the
+# geometric product in PGA's even subalgebra (dual quaternions):
+#
+#   (M1 * M2)(p) = M1(M2(p)) = R1·R2·p + R1(t2) + t1
+#   ⟹  M1 * M2 = (R1·R2,  R1(t2) + t1)
+#
+# The full 8-component PGA representation (for reference) :
+#   scalar  : s                              ← rotor part
+#   e12/13/23: b12, b13, b23
+#   e01 = −(tx/2)·s   + (ty/2)·b12 + (tz/2)·b13  ← ideal part
+#   e02 = −(tx/2)·b12 − (ty/2)·s   + (tz/2)·b23
+#   e03 = −(tx/2)·b13 − (ty/2)·b23 − (tz/2)·s
+#   e0123= −(tx/2)·b23 + (ty/2)·b13 − (tz/2)·b12
+# ─────────────────────────────────────────────────────────────
+
+"""
+Motor : rigid body transform in PGA R(3,0,1).
+
+    M = (r::Rotor, t::Vec3)
+
+where the action on a point p is : **rotate, then translate**.
+
+    apply_motor(M, p)     → R(p) + t          (forward)
+    motor_to_local(M, p)  → ~R·(p − t)        (inverse, for SDF)
+
+Construct with any of :
+
+    Motor()                   # identity
+    Motor(t::Vec3)            # pure translation
+    Motor(R::Rotor)           # pure rotation
+    Motor(t::Vec3, R::Rotor)  # rotate then translate
+    Motor(R::Rotor, t::Vec3)  # same, explicit order
+
+Compose with `*` (left-to-right = outermost-first) :
+
+    M_total = M_world * M_local   # apply M_local first, then M_world
+"""
+struct Motor
+    r :: Rotor   # rotation
+    t :: Vec3    # translation (world frame, applied after rotation)
+end
+
+Motor()                       = Motor(Rotor(),  Vec3(0f0, 0f0, 0f0))
+Motor(r::Rotor)               = Motor(r,        Vec3(0f0, 0f0, 0f0))
+Motor(t::Vec3)                = Motor(Rotor(),  t)
+Motor(t::Vec3,  r::Rotor)     = Motor(r, t)
+
+"""Motor reverse ~M : inverse for normalised motors."""
+motor_reverse(M::Motor) =
+    Motor(rotor_reverse(M.r), -apply_rotor(rotor_reverse(M.r), M.t))
+
+"""Motor composition.  (M1 * M2)(p) = M1(M2(p))."""
+function Base.:*(M1::Motor, M2::Motor)
+    Motor(M1.r * M2.r,  apply_rotor(M1.r, M2.t) + M1.t)
+end
+
+"""Apply motor forward : p' = R(p) + t."""
+@inline apply_motor(M::Motor, p::Vec3) = apply_rotor(M.r, p) + M.t
+
+"""
+    motor_to_local(M, p)
+
+Map world point `p` into the motor's local frame : ~R·(p − t).
+This is the inverse transform used in SDF evaluation.
+"""
+@inline motor_to_local(M::Motor, p::Vec3) =
+    apply_rotor(rotor_reverse(M.r), p - M.t)
+
+@inline _normalize_rotor(R::Rotor) = begin
+    n = sqrt(R.s^2 + R.xy^2 + R.xz^2 + R.yz^2)
+    Rotor(R.s/n, R.xy/n, R.xz/n, R.yz/n)
+end
+
+# ─────────────────────────────────────────────────────────────
+# GEOMETRIC ALGEBRA — SLERP
+#
+# Spherical linear interpolation in the Rotor (spin) group.
+# Follows the shortest arc in rotation space (flips R2 sign if
+# the dot product is negative — equivalent to the quaternion trick).
+#
+# Motor SLERP combines rotor SLERP with linear translation
+# interpolation, giving smooth rigid-body blending.
+# ─────────────────────────────────────────────────────────────
+
+"""
+    slerp(R1, R2, t)
+
+SLERP between unit rotors at t ∈ [0,1].
+Takes the shortest arc (negates R2 when dot product < 0).
+Falls back to normalised LERP when the rotors are nearly identical.
+
+    slerp(Rotor(), make_rotor(Bivec3(1,0,0), π/2), 0.5)
+"""
+function slerp(R1::Rotor, R2::Rotor, t::Float32)
+    d = R1.s*R2.s + R1.xy*R2.xy + R1.xz*R2.xz + R1.yz*R2.yz
+    # Choose the shorter arc
+    R2c = d < 0f0 ? Rotor(-R2.s, -R2.xy, -R2.xz, -R2.yz) : R2
+    ca  = min(abs(d), 1f0)
+    # Near-identical: normalised LERP to avoid sin(0)/0
+    if ca > 1f0 - 1f-6
+        return _normalize_rotor(Rotor(
+            R1.s  + t*(R2c.s  - R1.s),
+            R1.xy + t*(R2c.xy - R1.xy),
+            R1.xz + t*(R2c.xz - R1.xz),
+            R1.yz + t*(R2c.yz - R1.yz)))
+    end
+    Ω  = acos(ca)
+    s1 = sin((1f0 - t) * Ω) / sin(Ω)
+    s2 = sin(t * Ω)          / sin(Ω)
+    Rotor(s1*R1.s  + s2*R2c.s,
+          s1*R1.xy + s2*R2c.xy,
+          s1*R1.xz + s2*R2c.xz,
+          s1*R1.yz + s2*R2c.yz)
+end
+
+"""
+    slerp(M1, M2, t)
+
+Motor SLERP at t ∈ [0,1] :
+rotor part via SLERP (shortest arc), translation via linear interpolation.
+
+    slerp(M1, M2, 0.5)   # halfway pose
+"""
+function slerp(M1::Motor, M2::Motor, t::Float32)
+    Motor(slerp(M1.r, M2.r, t), (1f0 - t)*M1.t + t*M2.t)
+end
+
+slerp(R1::Rotor, R2::Rotor, t::Real) = slerp(R1, R2, Float32(t))
+slerp(M1::Motor, M2::Motor, t::Real) = slerp(M1, M2, Float32(t))
+
+# ─────────────────────────────────────────────────────────────
+# POINT SETS VIA GA SYMMETRY
+# ─────────────────────────────────────────────────────────────
+
+"""
+    rotational_symmetry_centers(center, radius, n, plane)
+
+n equally spaced points on a circle, computed via GA rotor iteration.
+`plane` is a Bivec3 (rotation plane), default = XY plane (e12).
+"""
+function rotational_symmetry_centers(center::Vec3, radius::Float32, n::Int,
+                                     plane::Bivec3=Bivec3(1f0, 0f0, 0f0))
+    axis = normalize(hodge_dual(plane))
+    ref  = abs(axis[1]) < 0.9f0 ? Vec3(1f0, 0f0, 0f0) : Vec3(0f0, 1f0, 0f0)
+    perp = normalize(ref - (ref ⋅ axis) * axis)
+    R    = make_rotor(normalize(plane), Float32(2π / n))
+    pts  = Vector{Vec3}(undef, n)
+    v    = radius * perp
+    for k in 1:n
+        pts[k] = center + v
+        v = apply_rotor(R, v)
+    end
+    return pts
+end
+
+"""
+    geodesic_centers(n)
+
+n quasi-equidistant points on the unit sphere (golden ratio lattice).
+"""
+function geodesic_centers(n::Int)
+    φ   = Float32((1.0 + sqrt(5.0)) / 2.0)
+    pts = Vector{Vec3}(undef, n)
+    for i in 1:n
+        cosθ = 1f0 - 2f0*i/n
+        sinθ = sqrt(max(0f0, 1f0 - cosθ^2))
+        ψ    = Float32(2π * i / φ)
+        pts[i] = Vec3(sinθ*cos(ψ), sinθ*sin(ψ), cosθ)
+    end
+    return pts
+end
+
+midpoint(A::Vec3, B::Vec3) = (A + B) / 2f0
+
+# ─────────────────────────────────────────────────────────────
+# SDF — PRIMITIVES
+# ─────────────────────────────────────────────────────────────
+
+@inline sdf_sphere(p::Vec3, r::Float32)   = norm(p) - r
+
+@inline function sdf_box(p::Vec3, b::Vec3)
+    q = abs.(p) - b
+    norm(max.(q, 0f0)) + min(maximum(q), 0f0)
+end
+
+@inline function sdf_cylinder(p::Vec3, r::Float32, h::Float32)
+    rxy = sqrt(p[1]^2 + p[2]^2)
+    dx  = rxy - r
+    dz  = abs(p[3]) - h
+    min(max(dx, dz), 0f0) + sqrt(max(dx, 0f0)^2 + max(dz, 0f0)^2)
+end
+
+@inline function sdf_torus(p::Vec3, R::Float32, r::Float32)
+    rxy = sqrt(p[1]^2 + p[2]^2)
+    sqrt((rxy - R)^2 + p[3]^2) - r
+end
+
+@inline function sdf_capsule(p::Vec3, A::Vec3, B::Vec3, r::Float32)
+    AB = B - A; AP = p - A
+    t  = clamp(AP ⋅ AB / (AB ⋅ AB), 0f0, 1f0)
+    norm(AP - t * AB) - r
+end
+
+@inline sdf_plane(p::Vec3, n::Vec3, d::Float32=0f0) = p ⋅ normalize(n) - d
+
+"""
+    sdf_lens(p, r, d)
+
+Biconvex lens of half-height `d` and lens-circle radius `r`.
+Constructed as the intersection of two offset spheres.
+Orient with `in_frame` to point the lens axis along any direction.
+
+  sdf_lens(p, 4f0, 1.5f0)           # wide flat lens
+  sdf_lens(in_frame(p, f), 3f0, 3f0) # round lens along f.ez
+"""
+@inline function sdf_lens(p::Vec3, r::Float32, d::Float32)
+    R = (r^2 + d^2) / (2f0*d)   # sphere radius that generates the lens
+    o = R - d                    # sphere centre offset along Z
+    sdf_intersect(norm(p - Vec3(0f0, 0f0,  o)) - R,
+                  norm(p - Vec3(0f0, 0f0, -o)) - R)
+end
+
+"""
+    sdf_pipe_segment(p, R, r, angle)
+
+Arc of a torus — a bent pipe of tube radius `r` with centreline on a
+circle of radius `R`, spanning `angle` radians in the XY plane.
+Hemispherical caps are included automatically.
+
+  sdf_pipe_segment(p, 6f0, 0.5f0, π/2)   # 90° elbow
+  sdf_pipe_segment(p, 4f0, 0.4f0, 2π)    # full torus
+"""
+@inline function sdf_pipe_segment(p::Vec3, R::Float32, r::Float32, angle::Float32)
+    θ   = atan(p[2], p[1])
+    θ_c = clamp(θ, 0f0, angle)
+    cx  = R * cos(θ_c)
+    cy  = R * sin(θ_c)
+    norm(Vec3(p[1]-cx, p[2]-cy, p[3])) - r
+end
+
+"""
+    sdf_superellipsoid(p, a, b, c, e1, e2)
+
+Superellipsoid with semi-axes `a`, `b`, `c` and roundness exponents
+`e1` (north-south) and `e2` (east-west).
+
+Notable cases :
+  e1=e2=1  → octahedron (scaled)
+  e1=e2=2  → ellipsoid
+  e1=e2→∞  → box
+
+Note : approximate SDF (field ÷ Lipschitz estimate), exact enough
+for marching cubes at typical resolutions.
+
+  sdf_superellipsoid(p, 5f0, 4f0, 3f0, 0.5f0, 1.0f0)  # pumpkin-like
+  sdf_superellipsoid(p, 4f0, 4f0, 4f0, 2.5f0, 2.5f0)  # cube-ish
+"""
+@inline function sdf_superellipsoid(p::Vec3, a::Float32, b::Float32, c::Float32,
+                                    e1::Float32, e2::Float32)
+    f = (abs(p[1]/a)^(2f0/e2) + abs(p[2]/b)^(2f0/e2))^(e2/e1) +
+        abs(p[3]/c)^(2f0/e1) - 1f0
+    f * min(a, min(b, c)) * 0.4f0   # Lipschitz rescaling
+end
+
+# Float64 convenience overloads
+sdf_lens(p, r::Real, d::Real)                             = sdf_lens(p, Float32(r), Float32(d))
+sdf_pipe_segment(p, R::Real, r::Real, angle::Real)        = sdf_pipe_segment(p, Float32(R), Float32(r), Float32(angle))
+sdf_superellipsoid(p, a::Real, b::Real, c::Real, e1::Real, e2::Real) =
+    sdf_superellipsoid(p, Float32(a), Float32(b), Float32(c), Float32(e1), Float32(e2))
+
+# ─────────────────────────────────────────────────────────────
+# SDF — REVOLUTION OPERATOR
+#
+# Revolves a 2D profile around the Z axis.
+# profile_fn(r, z) → Float32  where r = radial distance from Z.
+#
+# Combine with in_frame to revolve around any axis.
+# ─────────────────────────────────────────────────────────────
+
+"""
+    sdf_revolve(p, profile_fn)
+    sdf_revolve(p, profile_fn, f::LocalFrame)
+
+Revolves a 2D radial profile around the Z axis (or `f.ez`).
+`profile_fn(r, z)` receives the axial distance `r` and height `z`.
+
+  # torus via revolution of a circle
+  sdf_revolve(p, (r, z) -> sqrt((r - 6f0)^2 + z^2) - 1f0)
+
+  # vase : r as a function of z
+  sdf_revolve(p, (r, z) -> r - (2f0 + 1.5f0*sin(z*0.6f0)))
+
+  # revolve around a custom axis
+  sdf_revolve(p, my_profile, LocalFrame(origin, axis))
+"""
+@inline sdf_revolve(p::Vec3, fn) =
+    fn(sqrt(p[1]^2 + p[2]^2), p[3])
+
+# ─────────────────────────────────────────────────────────────
+# LINE MODULATION
+#
+# A modulation is any callable  t::Float32 → Float32
+# where t ∈ [0,1] is the normalised arc-length parameter.
+#
+# Built-in constructors :
+#   mod_constant(r)           constant radius
+#   mod_linear(r0, r1)        linear ramp
+#   mod_smooth(r0, r1)        smoothstep ramp (C¹)
+#   mod_wave(r0, amp, freq)   sinusoidal oscillation
+# ─────────────────────────────────────────────────────────────
+
+mod_constant(r::Float32)                            = (_::Float32)  -> r
+mod_linear(r0::Float32, r1::Float32)                = t             -> r0 + t*(r1 - r0)
+mod_smooth(r0::Float32, r1::Float32)                = t             -> r0 + (r1-r0)*(3f0*t^2 - 2f0*t^3)
+mod_wave(r0::Float32, amp::Float32, freq::Float32)  = t             -> r0 + amp*sin(t*freq*Float32(2π))
+
+# Float64 convenience overloads
+mod_constant(r::Real)                     = mod_constant(Float32(r))
+mod_linear(r0::Real, r1::Real)            = mod_linear(Float32(r0), Float32(r1))
+mod_smooth(r0::Real, r1::Real)            = mod_smooth(Float32(r0), Float32(r1))
+mod_wave(r0::Real, amp::Real, freq::Real) = mod_wave(Float32(r0), Float32(amp), Float32(freq))
+
+"""
+    sdf_capsule_mod(p, A, B, radius_fn)
+
+Capsule with a modulated radius. `radius_fn(t)` is evaluated at the
+projected position t ∈ [0,1] along the segment AB.
+
+  sdf_capsule_mod(p, A, B, mod_linear(0.5, 1.5))   # cone-like
+  sdf_capsule_mod(p, A, B, mod_wave(1.0, 0.3, 3.0)) # wavy tube
+"""
+@inline function sdf_capsule_mod(p::Vec3, A::Vec3, B::Vec3, radius_fn)
+    AB = B - A; AP = p - A
+    t  = clamp(AP ⋅ AB / (AB ⋅ AB), 0f0, 1f0)
+    norm(AP - t*AB) - radius_fn(t)
+end
+
+"""
+    sdf_pipe(p, pts, radius_fn; smooth_k)
+
+Smooth pipe along a polyline `pts` with a globally-parameterised radius.
+`radius_fn(t)` maps arc-length t ∈ [0,1] to a radius — use any
+`mod_*` constructor or a custom lambda.
+
+  sdf_pipe(p, waypoints, mod_linear(0.3, 1.2))
+  sdf_pipe(p, waypoints, mod_wave(0.8, 0.3, 2.0); smooth_k=0.2f0)
+"""
+function sdf_pipe(p::Vec3, pts::Vector{Vec3}, radius_fn;
+                  smooth_k::Float32=0.3f0)
+    n = length(pts) - 1
+    n < 1 && return 1f9
+
+    lengths = [norm(pts[i+1] - pts[i]) for i in 1:n]
+    total   = sum(lengths)
+    sdfs    = Vector{Float32}(undef, n)
+    t0      = 0f0
+    for i in 1:n
+        t1      = t0 + lengths[i] / total
+        seg_mod = t_local -> radius_fn(t0 + t_local*(t1 - t0))
+        sdfs[i] = sdf_capsule_mod(p, pts[i], pts[i+1], seg_mod)
+        t0      = t1
+    end
+    sdf_smooth_union(sdfs, smooth_k)
+end
+
+# ─────────────────────────────────────────────────────────────
+# SDF — TPMS (Triply Periodic Minimal Surfaces)
+#
+# These are approximate SDFs : the implicit field g is not
+# Lipschitz-1 but works well for marching cubes at typical
+# resolutions.  All return a thickened shell : |g(p)| - th.
+#
+# Parameters
+#   s  : spatial frequency (smaller = larger cells)
+#   th : half-thickness of the shell
+# ─────────────────────────────────────────────────────────────
+
+"""Gyroid : sin(x)cos(y) + sin(y)cos(z) + sin(z)cos(x) = 0"""
+@inline function sdf_gyroid(p::Vec3, s::Float32=0.35f0, th::Float32=0.3f0)
+    gx, gy, gz = p[1]*s, p[2]*s, p[3]*s
+    abs(sin(gx)*cos(gy) + sin(gy)*cos(gz) + sin(gz)*cos(gx)) - th
+end
+
+"""Schwartz P : cos(x) + cos(y) + cos(z) = 0"""
+@inline function sdf_schwartz_p(p::Vec3, s::Float32=0.35f0, th::Float32=0.3f0)
+    gx, gy, gz = p[1]*s, p[2]*s, p[3]*s
+    abs(cos(gx) + cos(gy) + cos(gz)) - th
+end
+
+"""Schwartz D : cos(x)cos(y)cos(z) - sin(x)sin(y)sin(z) = 0"""
+@inline function sdf_schwartz_d(p::Vec3, s::Float32=0.35f0, th::Float32=0.3f0)
+    gx, gy, gz = p[1]*s, p[2]*s, p[3]*s
+    abs(cos(gx)*cos(gy)*cos(gz) - sin(gx)*sin(gy)*sin(gz)) - th
+end
+
+"""
+Lidinoid :
+  0.5(sin(2x)cos(y)sin(z) + sin(2y)cos(z)sin(x) + sin(2z)cos(x)sin(y))
+- 0.5(cos(2x)cos(2y) + cos(2y)cos(2z) + cos(2z)cos(2x)) + 0.15 = 0
+"""
+@inline function sdf_lidinoid(p::Vec3, s::Float32=0.35f0, th::Float32=0.3f0)
+    gx, gy, gz = p[1]*s, p[2]*s, p[3]*s
+    g = 0.5f0*(sin(2f0*gx)*cos(gy)*sin(gz) +
+               sin(2f0*gy)*cos(gz)*sin(gx) +
+               sin(2f0*gz)*cos(gx)*sin(gy)) -
+        0.5f0*(cos(2f0*gx)*cos(2f0*gy) +
+               cos(2f0*gy)*cos(2f0*gz) +
+               cos(2f0*gz)*cos(2f0*gx)) + 0.15f0
+    abs(g) - th
+end
+
+"""
+Radial gyroid : gyroid formula applied in cylindrical coordinates
+(r, arc-length θ·r, z) — cells wrap concentrically around the Z axis.
+"""
+@inline function sdf_radial_gyroid(p::Vec3, s::Float32=0.35f0, th::Float32=0.3f0)
+    r  = sqrt(p[1]^2 + p[2]^2)
+    θ  = atan(p[2], p[1])
+    gx = r   * s
+    gy = θ*r * s          # arc length ≈ r·θ
+    gz = p[3] * s
+    abs(sin(gx)*cos(gy) + sin(gy)*cos(gz) + sin(gz)*cos(gx)) - th
+end
+
+# ─────────────────────────────────────────────────────────────
+# SDF — BOOLEAN OPERATORS
+# ─────────────────────────────────────────────────────────────
+
+@inline sdf_union(a::Float32, b::Float32)     = min(a, b)
+@inline sdf_intersect(a::Float32, b::Float32) = max(a, b)
+@inline sdf_subtract(a::Float32, b::Float32)  = max(a, -b)
+
+@inline function sdf_smooth_union(a::Float32, b::Float32, k::Float32)
+    h = clamp(0.5f0 + 0.5f0*(b - a)/k, 0f0, 1f0)
+    (1f0 - h)*b + h*a - k*h*(1f0 - h)
+end
+
+sdf_union(v::Vector{Float32})                    = reduce(sdf_union, v)
+sdf_smooth_union(v::Vector{Float32}, k::Float32) = reduce((a,b) -> sdf_smooth_union(a,b,k), v)
+
+# ─────────────────────────────────────────────────────────────
+# SDF — RIGID TRANSFORMS
+# ─────────────────────────────────────────────────────────────
+
+@inline sdf_translate(p::Vec3, t::Vec3)           = p - t
+@inline sdf_rotate(p::Vec3, R::Rotor)             = apply_rotor(rotor_reverse(R), p)
+@inline sdf_transform(p::Vec3, t::Vec3, R::Rotor) = sdf_rotate(sdf_translate(p, t), R)
+
+# ─────────────────────────────────────────────────────────────
+# SDF — SPACE REPETITION
+# ─────────────────────────────────────────────────────────────
+
+@inline repeat_infinite(p::Vec3, s::Vec3) = mod.(p .+ s/2f0, s) .- s/2f0
+
+@inline function repeat_finite(p::Vec3, s::Vec3, n_min::Vec3, n_max::Vec3)
+    id = clamp.(round.(p ./ s), n_min, n_max)
+    p - s .* id
+end
+
+@inline function repeat_radial(p::Vec3, n::Int, plane::Bivec3=Bivec3(1f0, 0f0, 0f0))
+    plane_n = normalize(plane)
+    axis    = normalize(hodge_dual(plane_n))
+    p_ax    = (p ⋅ axis) * axis
+    p_rad   = p - p_ax
+    norm(p_rad) < 1f-9 && return p          # on the axis: no fold needed
+    ref   = abs(axis[1]) < 0.9f0 ? Vec3(1f0,0f0,0f0) : Vec3(0f0,1f0,0f0)
+    perp  = normalize(ref - (ref ⋅ axis) * axis)
+    perp2 = axis × perp
+    # Sector index: one atan to locate p_rad in the correct sector
+    step  = Float32(2π / n)
+    θ     = atan(p_rad ⋅ perp2, p_rad ⋅ perp)
+    k     = floor(Int32, mod(θ, Float32(2π)) / step)
+    # GA-native fold: apply the inverse step rotor k times as a single rotor.
+    # No cos/sin reconstruction — the spatial fold IS the rotor sandwich product.
+    R_fold = make_rotor(plane_n, -Float32(k) * step)
+    apply_rotor(R_fold, p_rad) + p_ax
+end
+
+# ─────────────────────────────────────────────────────────────
+# LOCAL FRAME
+#
+# A right-handed coordinate system (origin, ex, ey, ez).
+# ez is the forward / main axis of the shape.
+# Use in_frame(p, f) to transform a world point into local coords,
+# then evaluate any SDF in that local space.
+# ─────────────────────────────────────────────────────────────
+
+struct LocalFrame
+    origin :: Vec3
+    ex     :: Vec3   # right
+    ey     :: Vec3   # up
+    ez     :: Vec3   # forward (main axis)
+end
+
+"""
+    LocalFrame(origin, ez)
+
+Build a frame from a position and a forward direction.
+ex/ey are chosen automatically via Gram-Schmidt.
+"""
+function LocalFrame(origin::Vec3, ez::Vec3)
+    ez  = normalize(ez)
+    ref = abs(ez[1]) < 0.9f0 ? Vec3(1f0, 0f0, 0f0) : Vec3(0f0, 1f0, 0f0)
+    ex  = normalize(ref - (ref ⋅ ez) * ez)
+    ey  = ez × ex
+    LocalFrame(origin, ex, ey, ez)
+end
+
+"""
+    LocalFrame(origin, ez, up)
+
+Build a frame with an explicit up-hint (used to orient ex/ey).
+"""
+function LocalFrame(origin::Vec3, ez::Vec3, up::Vec3)
+    ez      = normalize(ez)
+    up_perp = up - (up ⋅ ez) * ez
+    norm(up_perp) < 1f-6 && return LocalFrame(origin, ez)
+    ex = normalize(up_perp)
+    ey = ez × ex
+    LocalFrame(origin, ex, ey, ez)
+end
+
+"""
+    in_frame(p, f)
+
+Map world point p into the local coordinates of frame f.
+Use this to evaluate any SDF in an oriented local space :
+
+  sdf_cylinder(in_frame(p, f), r, h)   # cylinder along f.ez
+  sdf_box(in_frame(p, f), half_extents)
+"""
+@inline function in_frame(p::Vec3, f::LocalFrame)
+    d = p - f.origin
+    Vec3(d ⋅ f.ex, d ⋅ f.ey, d ⋅ f.ez)
+end
+
+@inline sdf_revolve(p::Vec3, fn, f::LocalFrame) =
+    sdf_revolve(in_frame(p, f), fn)
+
+# ─────────────────────────────────────────────────────────────
+# FRAMES — PARALLEL TRANSPORT ALONG A PATH
+#
+# Given a polyline, builds a smoothly-varying sequence of
+# LocalFrames using parallel transport (GA-native: the frame-
+# to-frame rotation is expressed as a rotor).
+#
+# No Frenet singularities at inflection points.
+# ─────────────────────────────────────────────────────────────
+
+struct Frames
+    motors :: Vector{Motor}        # one motor per waypoint
+    total  :: Float32              # total arc length
+end
+
+# Internal: rotor that rotates unit vector `from` onto `to`.
+function _align_rotor(from::Vec3, to::Vec3)::Rotor
+    cosθ = clamp(from ⋅ to, -1f0, 1f0)
+    cosθ > 1f0 - 1f-6 && return Rotor()          # already aligned
+    axis = from × to
+    n    = norm(axis)
+    if n < 1f-6                                    # antiparallel: pick perp axis
+        perp = abs(from[1]) < 0.9f0 ? Vec3(1f0, 0f0, 0f0) : Vec3(0f0, 1f0, 0f0)
+        axis = normalize(from × perp)
+        return make_rotor(hodge_dual(axis), Float32(π))
+    end
+    make_rotor(hodge_dual(axis / n), acos(cosθ))
+end
+
+# ── Motor — direction constructors ───────────────────────────
+#
+# These replace LocalFrame(origin, ez) with a GA-native Motor.
+# _align_rotor finds the *minimal* rotation from e3 to ez —
+# no Gram-Schmidt, no arbitrary ref vector.
+# ─────────────────────────────────────────────────────────────
+
+"""
+    Motor(origin, ez)
+    Motor(origin, ez, up)
+
+Build a Motor representing a local frame at `origin` with forward
+axis `ez`. GA-native replacement for `LocalFrame(origin, ez)`.
+
+The orientation is found via `_align_rotor(e3, ez)` — the minimal
+rotation from the world Z axis to `ez`, with no arbitrary reference.
+An optional `up` hint orients the lateral axes.
+
+    Motor(Vec3(0,0,5), Vec3(1,0,0))              # frame pointing X
+    Motor(Vec3(0,0,0), Vec3(1,1,0), Vec3(0,0,1)) # with up hint
+"""
+function Motor(origin::Vec3, ez::Vec3)
+    ez_n = normalize(ez)
+    R    = _align_rotor(Vec3(0f0, 0f0, 1f0), ez_n)
+    Motor(R, origin)
+end
+
+function Motor(origin::Vec3, ez::Vec3, up::Vec3)
+    ez_n    = normalize(ez)
+    R1      = _align_rotor(Vec3(0f0, 0f0, 1f0), ez_n)
+    up_perp = up - (up ⋅ ez_n) * ez_n
+    # If up is parallel to ez, fall back to the natural lateral from _align_rotor
+    norm(up_perp) < 1f-6 && return Motor(R1, origin)
+    up_n    = normalize(up_perp)
+    curr_ex = apply_rotor(R1, Vec3(1f0, 0f0, 0f0))
+    R2      = _align_rotor(curr_ex, up_n)
+    Motor(R2 * R1, origin)
+end
+
+"""
+    in_frame(p, M::Motor)
+
+Map world point `p` into the Motor's local frame.
+GA-native equivalent of `in_frame(p, f::LocalFrame)` :
+  uses `motor_to_local` — no dot-product projections.
+
+    sdf_cylinder(in_frame(p, M), r, h)   # cylinder along M's ez
+"""
+@inline in_frame(p::Vec3, M::Motor) = motor_to_local(M, p)
+
+"""
+    sdf_revolve(p, profile_fn, M::Motor)
+
+Revolve a 2D profile around the Motor's forward axis (ez).
+GA-native replacement for `sdf_revolve(p, fn, f::LocalFrame)`.
+"""
+@inline sdf_revolve(p::Vec3, fn, M::Motor) =
+    sdf_revolve(motor_to_local(M, p), fn)
+
+"""
+    Frames(pts; up)
+
+Build a sequence of LocalFrames along polyline `pts` using parallel
+transport. The initial up-hint orients the first frame; subsequent
+frames are rotated minimally to follow the tangent (no twist).
+
+  F = Frames(waypoints)
+  F = Frames(waypoints; up=Vec3(0,1,0))
+"""
+function Frames(pts::Vector{Vec3}; up::Vec3=Vec3(0f0, 0f0, 1f0))
+    n = length(pts)
+    n < 2 && error("Frames requires at least 2 points")
+
+    motors = Vector{Motor}(undef, n)
+
+    # First motor: align e3 → first tangent, orient laterals with up-hint
+    ez0       = normalize(pts[2] - pts[1])
+    motors[1] = Motor(pts[1], ez0, up)
+
+    # Parallel transport as motor composition:
+    #   M_{i}.r = R_align(prev_ez → next_ez) * M_{i-1}.r
+    # The lateral axes (ex, ey) are dragged automatically — no cross-product needed.
+    for i in 2:(n - 1)
+        ez_next   = normalize(pts[i+1] - pts[i])
+        ez_prev   = apply_rotor(motors[i-1].r, Vec3(0f0, 0f0, 1f0))
+        R_align   = _align_rotor(ez_prev, ez_next)
+        motors[i] = Motor(R_align * motors[i-1].r, pts[i])
+    end
+
+    # Last motor: same rotation as second-to-last, position at end
+    motors[n] = Motor(motors[n-1].r, pts[n])
+
+    total = sum(norm(pts[i+1] - pts[i]) for i in 1:(n-1))
+    Frames(motors, total)
+end
+
+# ─────────────────────────────────────────────────────────────
+# 2D PROFILE CONSTRUCTORS
+#
+# A profile is any callable  (x::Float32, y::Float32) → Float32
+# evaluated in the local XY plane of each frame.
+# ─────────────────────────────────────────────────────────────
+
+"""Circle of radius r."""
+profile_circle(r::Float32) = (x::Float32, y::Float32) -> sqrt(x^2 + y^2) - r
+
+"""Ellipse with semi-axes a (x) and b (y). Approximate SDF."""
+profile_ellipse(a::Float32, b::Float32) =
+    (x::Float32, y::Float32) -> sqrt((x/a)^2 + (y/b)^2) - 1f0
+
+"""Rounded rectangle with half-extents w, h."""
+function profile_rect(w::Float32, h::Float32)
+    (x::Float32, y::Float32) -> begin
+        qx = abs(x) - w; qy = abs(y) - h
+        sqrt(max(qx, 0f0)^2 + max(qy, 0f0)^2) + min(max(qx, qy), 0f0)
+    end
+end
+
+"""
+    profile_polygon(n, r=1)
+
+Regular n-gon with circumradius `r`.
+Exact SDF in polar form — no approximation.
+
+  profile_polygon(6, 1.5)   # hexagon  → bolt head cross-section
+  profile_polygon(3, 1.0)   # triangle → allen key profile
+  profile_polygon(4, 1.2)   # square
+"""
+function profile_polygon(n::Int, r::Float32=1f0)
+    step = Float32(2π / n)
+    (x::Float32, y::Float32) -> begin
+        φ     = atan(y, x)
+        φ_mod = mod(φ, step)
+        r_poly = r * cos(Float32(π / n)) / cos(φ_mod - step / 2f0)
+        sqrt(x^2 + y^2) - r_poly
+    end
+end
+
+"""
+    profile_superformula(m, n1, n2, n3, r=1)
+
+Gielis superformula — a single 2D profile that spans stars, flowers,
+gear-like shapes and polygons by varying four parameters.
+
+  r(φ) = (|cos(m·φ/4)|^n2 + |sin(m·φ/4)|^n3) ^ (−1/n1)
+
+Notable presets :
+  m=4, n1=n2=n3=1    → square
+  m=6, n1=n2=n3=1    → hexagon
+  m=5, n1=2, n2=n3=7 → 5-pointed star
+  m=8, n1=1, n2=n3=8 → 8-petal flower
+  m=2, n1=1, n2=n3=2 → ellipse-like
+"""
+function profile_superformula(m::Float32, n1::Float32, n2::Float32, n3::Float32,
+                               r::Float32=1f0)
+    (x::Float32, y::Float32) -> begin
+        φ       = atan(y, x)
+        t1      = abs(cos(m * φ / 4f0))^n2
+        t2      = abs(sin(m * φ / 4f0))^n3
+        r_shape = r * (t1 + t2)^(-1f0 / n1)
+        sqrt(x^2 + y^2) - r_shape
+    end
+end
+
+# Float64 convenience overloads
+profile_circle(r::Real)            = profile_circle(Float32(r))
+profile_ellipse(a::Real, b::Real)  = profile_ellipse(Float32(a), Float32(b))
+profile_rect(w::Real, h::Real)     = profile_rect(Float32(w), Float32(h))
+profile_polygon(n::Int, r::Real)   = profile_polygon(n, Float32(r))
+profile_superformula(m::Real, n1::Real, n2::Real, n3::Real, r::Real=1.0) =
+    profile_superformula(Float32(m), Float32(n1), Float32(n2), Float32(n3), Float32(r))
+
+# ─────────────────────────────────────────────────────────────
+# SDF SWEEP
+#
+# Extrudes a 2D profile along a Frames path.
+# Each frame contributes one slice; smooth union blends them.
+#
+# Works with any profile : circle, ellipse, rect, or custom.
+# ─────────────────────────────────────────────────────────────
+
+"""
+    sdf_sweep(p, F, profile_fn; smooth_k)
+
+Sweep a 2D profile along the path defined by `F::Frames`.
+`profile_fn(x, y)` is the cross-section SDF in local XY.
+
+  sdf_sweep(p, Frames(pts), profile_circle(1.0))
+  sdf_sweep(p, Frames(pts), profile_ellipse(1.5, 0.7))
+  sdf_sweep(p, Frames(pts), profile_rect(1.0, 0.5))
+"""
+function sdf_sweep(p::Vec3, F::Frames, profile_fn; smooth_k::Float32=0.3f0)
+    sdfs = Vector{Float32}(undef, length(F.motors))
+    for (i, M) in enumerate(F.motors)
+        lp      = motor_to_local(M, p)
+        sdfs[i] = profile_fn(lp[1], lp[2])
+    end
+    sdf_smooth_union(sdfs, smooth_k)
+end
+
+# ─────────────────────────────────────────────────────────────
+# SPLINES — UNIFORM CUBIC B-SPLINE
+#
+# Generate a dense polyline from sparse control points.
+# Use with Frames for smoother, less polygonal sweep paths.
+# ─────────────────────────────────────────────────────────────
+
+"""
+    bspline_pts(ctrl_pts, n_samples)
+
+Sample `n_samples` points on a uniform cubic B-spline defined by
+`ctrl_pts` (at least 4 required). Uses the standard B-spline basis
+(not interpolating — the curve passes near but not through interior
+control points, but starts/ends exactly at the first/last point when
+the endpoints are repeated).
+
+Use directly with `Frames` for smooth sweep paths :
+
+  F = Frames(bspline_pts(ctrl_pts, 200))
+  sdf_sweep(p, F, profile_circle(0.8))
+"""
+function bspline_pts(ctrl_pts::Vector{Vec3}, n_samples::Int)
+    n = length(ctrl_pts)
+    n < 4 && error("bspline_pts requires at least 4 control points")
+    n_segs = n - 3
+    result  = Vector{Vec3}(undef, n_samples)
+    for k in 1:n_samples
+        u  = (k - 1) / (n_samples - 1) * n_segs
+        i  = min(floor(Int, u), n_segs - 1)
+        t  = Float32(u - i)
+        t2 = t * t;  t3 = t2 * t
+        b0 = (1f0 - t)^3 / 6f0
+        b1 = (3f0*t3 - 6f0*t2 + 4f0) / 6f0
+        b2 = (-3f0*t3 + 3f0*t2 + 3f0*t + 1f0) / 6f0
+        b3 = t3 / 6f0
+        result[k] = b0*ctrl_pts[i+1] + b1*ctrl_pts[i+2] +
+                    b2*ctrl_pts[i+3] + b3*ctrl_pts[i+4]
+    end
+    result
+end
+
+"""
+    frame_at(F, s)
+
+Interpolated Motor at arc-length position s ∈ [0, F.total].
+Finds the two bracketing motors and SLERPs between them.
+
+    M = frame_at(F, F.total * 0.5)       # midpoint of the path
+    M = frame_at(F, 0.0)                 # start frame
+    sdf_cylinder(motor_to_local(frame_at(F, s), p), r, h)
+"""
+function frame_at(F::Frames, s::Float32)
+    s = clamp(s, 0f0, F.total)
+    n = length(F.motors)
+    n == 1 && return F.motors[1]
+    acc = 0f0
+    for i in 1:(n - 1)
+        seg = norm(F.motors[i+1].t - F.motors[i].t)
+        if acc + seg >= s - 1f-6
+            t_local = seg < 1f-9 ? 0f0 : (s - acc) / seg
+            return slerp(F.motors[i], F.motors[i+1], clamp(t_local, 0f0, 1f0))
+        end
+        acc += seg
+    end
+    F.motors[n]
+end
+
+frame_at(F::Frames, s::Real) = frame_at(F, Float32(s))
+
+# ─────────────────────────────────────────────────────────────
+# SDF — MECHANICAL
+#
+# Higher-level constructors for engineering / fabrication shapes :
+#   sdf_helix        — helical tube (coil / spring)
+#   sdf_thread       — threaded cylinder (approximate triangle-wave)
+#   sdf_knurl        — diamond knurling via sinusoidal radial modulation
+# ─────────────────────────────────────────────────────────────
+
+"""
+    sdf_helix(p, R, r_tube, pitch, n_turns; n_seg=20)
+
+Helical tube : a circular helix of major radius `R`, tube radius
+`r_tube`, axial `pitch` per turn, and `n_turns` revolutions.
+Built as a polyline fed through `sdf_pipe` (no twist artifacts).
+
+  sdf_helix(p, 5f0, 0.4f0, 2f0, 4f0)       # 4-turn spring
+"""
+function sdf_helix(p::Vec3, R::Float32, r_tube::Float32,
+                   pitch::Float32, n_turns::Float32;
+                   n_seg::Int=20)
+    n   = round(Int, n_turns * n_seg)
+    H   = pitch * n_turns
+    pts = Vector{Vec3}(undef, n + 1)
+    for i in 0:n
+        t        = Float32(2π * n_turns * i / n)
+        pts[i+1] = Vec3(R * cos(t), R * sin(t), pitch / Float32(2π) * t - H / 2f0)
+    end
+    sdf_pipe(p, pts, mod_constant(r_tube); smooth_k=0.05f0)
+end
+
+# Real-valued convenience overloads
+sdf_helix(p::Vec3, R::Real, r_tube::Real, pitch::Real, n_turns::Real; kw...) =
+    sdf_helix(p, Float32(R), Float32(r_tube), Float32(pitch), Float32(n_turns); kw...)
+
+"""
+    sdf_thread(p, R_core, pitch, depth, height)
+
+Approximate threaded cylinder : a triangle-wave ridge on a cylinder
+of core radius `R_core`.  The thread groove has axial `pitch`, radial
+`depth`, and the whole region has half-height `height/2`.
+
+  sdf_thread(p, 3f0, 1.2f0, 0.3f0, 8f0)    # M-style external thread
+"""
+function sdf_thread(p::Vec3, R_core::Float32, pitch::Float32,
+                    depth::Float32, height::Float32)
+    r     = sqrt(p[1]^2 + p[2]^2)
+    z_mod = mod(p[3] + height / 2f0, pitch) / pitch   # [0,1)
+    tooth = 1f0 - 2f0 * abs(z_mod - 0.5f0)            # triangle wave [0,1]
+    cyl   = r - R_core - depth * tooth
+    cap   = abs(p[3]) - height / 2f0
+    sdf_intersect(cyl, cap)
+end
+
+sdf_thread(p::Vec3, R_core::Real, pitch::Real, depth::Real, height::Real) =
+    sdf_thread(p, Float32(R_core), Float32(pitch), Float32(depth), Float32(height))
+
+"""
+    sdf_knurl(p, R, height, amplitude, n_phi, n_z)
+
+Diamond knurling : sinusoidal radial bumps on a cylinder.
+`n_phi` bumps around the circumference, `n_z` rows along the axis.
+`amplitude` controls bump height.
+
+  sdf_knurl(p, 4f0, 6f0, 0.25f0, 24, 12)
+"""
+function sdf_knurl(p::Vec3, R::Float32, height::Float32,
+                   amplitude::Float32, n_phi::Int, n_z::Int)
+    r       = sqrt(p[1]^2 + p[2]^2)
+    φ       = atan(p[2], p[1])
+    pattern = sin(Float32(n_phi) * φ) * sin(Float32(n_z) * Float32(π) * p[3] / height)
+    cyl     = r - R - amplitude * pattern
+    cap     = abs(p[3]) - height / 2f0
+    sdf_intersect(cyl, cap)
+end
+
+sdf_knurl(p::Vec3, R::Real, height::Real, amplitude::Real, n_phi::Int, n_z::Int) =
+    sdf_knurl(p, Float32(R), Float32(height), Float32(amplitude), n_phi, n_z)
+
+# ─────────────────────────────────────────────────────────────
+# SCENE COMPOSITION
+# ─────────────────────────────────────────────────────────────
+
+"""
+    place(scene_fn, M::Motor)
+    place(scene_fn, t::Vec3, R::Rotor=Rotor())
+
+Wrap a scene function with a rigid transform (Motor).
+The world query point is mapped into the object's local frame before SDF evaluation.
+
+    place(scene_gyroid, Motor(Vec3(20f0, 0f0, 0f0)))
+    place(scene_gyroid, Motor(Vec3(0f0,0f0,0f0), make_rotor(Bivec3(0f0,0f0,1f0), π/4)))
+
+    # Motor composition — position B relative to A :
+    M_a = Motor(Vec3(10f0, 0f0, 0f0))
+    M_b = Motor(Vec3( 3f0, 0f0, 0f0))
+    place(scene_fn, M_a * M_b)         # B placed at x=13 in world
+
+    # Backward-compatible Vec3/Rotor overload still works :
+    place(scene_gyroid, Vec3(20f0, 0f0, 0f0))
+"""
+place(fn, M::Motor)                  = p -> fn(motor_to_local(M, p))
+place(fn, t::Vec3, R::Rotor=Rotor()) = place(fn, Motor(t, R))
+
+"""
+    compose(scenes...; smooth=false, k=0.5f0)
+
+Union of multiple placed scene functions.
+`smooth=true` uses smooth union with blend radius k.
+
+  compose(
+      place(scene_a, Vec3(-20f0, 0f0, 0f0)),
+      place(scene_b, Vec3( 20f0, 0f0, 0f0)),
+  )
+"""
+function compose(scenes...; smooth::Bool=false, k::Float32=0.5f0)
+    fns = collect(scenes)
+    smooth ? (p -> sdf_smooth_union(Float32[f(p) for f in fns], k)) :
+             (p -> reduce(sdf_union, Float32[f(p) for f in fns]))
+end
