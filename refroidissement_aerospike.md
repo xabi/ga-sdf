@@ -1,4 +1,4 @@
-# Conception des canaux de refroidissement d'un aérospike
+# Conception d'un moteur aérospike — Notes de session
 
 Notes de conception — session du 2026-03-15.
 
@@ -6,36 +6,73 @@ Notes de conception — session du 2026-03-15.
 
 ## Table des matières
 
-1. [Contexte : aérospike](#contexte--aérospike)
-2. [Étage 1 — CEM : physique → dimensions des canaux](#étage-1--cem--physique--dimensions-des-canaux)
-3. [Étage 2 — Path planning : couvrir la surface du spike](#étage-2--path-planning--couvrir-la-surface-du-spike)
-4. [Pipeline complet (aérospike)](#pipeline-complet-aérospike)
-5. [Généralisation à tout volume 3D](#généralisation-à-tout-volume-3d)
-6. [Connexion avec le code existant](#connexion-avec-le-code-existant)
-7. [Algorithmes alternatifs](#algorithmes-alternatifs-pour-référence)
-8. [À implémenter](#à-implémenter-prochaine-session)
+1. [Algorithmes sur ensembles de voxels](#1-algorithmes-sur-ensembles-de-voxels)
+2. [Couverture de volume vs chemin le plus court](#2-couverture-de-volume-vs-chemin-le-plus-court)
+3. [CEM refroidissement aérospike](#3-cem-refroidissement-aérospike)
+4. [Path planning : couvrir une couche du spike](#4-path-planning--couvrir-une-couche-du-spike)
+5. [Pipeline complet refroidissement](#5-pipeline-complet-refroidissement)
+6. [Généralisation à tout volume 3D](#6-généralisation-à-tout-volume-3d)
+7. [CEM chambre de combustion et nozzle](#7-cem-chambre-de-combustion-et-nozzle)
+8. [Connexion avec le code existant](#8-connexion-avec-le-code-existant)
+9. [À implémenter](#9-à-implémenter-prochaine-session)
 
 ---
 
-## Contexte : aérospike
+## 1. Algorithmes sur ensembles de voxels
 
-Concevoir le réseau de canaux de refroidissement d'un spike d'aérospike.
-Le liquide entre par le bord externe de la couche, circule dans les canaux,
-et ressort par la partie centrale du spike.
+### Pathfinding (chemin optimal)
 
-**Entrées utilisateur :**
+| Algorithme | Principe | Usage idéal |
+|---|---|---|
+| **Fast Marching Method (FMM)** | Propagation de front de distance continue | Chemin optimal dans volume SDF — généralise `offset()` |
+| **A\* sur graphe de voxels** | Graphe nœuds/arêtes, heuristique SDF | Chemin discret avec obstacles |
+| **Jump Point Search (JPS)** | A* optimisé pour grilles régulières | Grilles denses, haute performance |
+| **Medial Axis / Squelettisation** | Maxima locaux de `\|∇SDF\|` | Couloirs naturels d'un volume |
+| **Flow Fields** | Champ de gradient vers destination | Multi-agents, GPU-friendly |
+
+La **FMM** est le point d'entrée naturel : elle opère directement sur le champ SDF existant et produit des chemins optimaux dans des volumes 3D avec obstacles.
+
+### Optimisation de forme
+
+| Algorithme | Principe | Usage idéal |
+|---|---|---|
+| **Topology Optimization (SIMP/BESO)** | Densité par voxel ∈ [0,1], gradient de performance | Distribution de matière optimale |
+| **Level-Set Evolution** | EDP `∂φ/∂t + v\|∇φ\| = 0`, vitesse = gradient de perf. | Évolution de surface, compatible SDF |
+| **CMA-ES / Algorithmes évolutionnaires** | Optimisation de paramètres continus | Paramètres de forme |
+| **Differentiable SDF** | Gradient descent via `ForwardDiff.jl` / `Zygote.jl` | Si paramètres SDF différentiables |
+
+---
+
+## 2. Couverture de volume vs chemin le plus court
+
+Problème différent : **Coverage Path Planning (CPP)** — visiter tous les voxels d'un volume, pas trouver le plus court chemin.
+
+| Algorithme | Principe | Usage idéal |
+|---|---|---|
+| **Spanning Tree Coverage (STC)** | Arbre couvrant + parcours Euler | Couverture complète garantie |
+| **Boustrophedon 3D** | Zigzag par couches, orienté selon l'inertie | Géométries allongées |
+| **Courbe de Hilbert 3D** | Courbe fractale espace-remplissant | Grilles régulières, GPU-friendly |
+| **Wavefront BFS** | Propagation depuis source, ordre de visite par distance | Spirale naturelle depuis centre |
+| **Carte harmonique + lignes de flux** | `∇²φ = 0`, chemins = lignes de gradient | Couverture avec entrée/sortie fixées |
+
+La **carte harmonique** est la plus adaptée au cas des canaux de refroidissement : elle produit des chemins qui vont naturellement de l'entrée à la sortie en couvrant la surface, avec une longueur quasi-uniforme entre canaux.
+
+---
+
+## 3. CEM refroidissement aérospike
+
+### Contexte
+
+Le liquide entre par le bord externe de la couche du spike, circule dans les canaux, et ressort par la partie centrale. Le CEM détermine les dimensions physiques des canaux à partir des conditions opératoires.
+
+### Entrées utilisateur
+
 - Débit volumique `Q` [m³/s]
 - Température du fluide `T_fluid` [K]
-- Nature du fluide (viscosité `ν`, conductivité `k`, Prandtl `Pr`)
+- Nature du fluide (viscosité `ν`, conductivité `k`, Prandtl `Pr`, densité `ρ`)
 - Zone d'entrée du liquide (bord externe de la couche)
 - Zone de sortie du liquide (partie centrale du spike)
 - Couche SDF à refroidir
-
----
-
-## Étage 1 — CEM : physique → dimensions des canaux
-
-À partir des entrées, le CEM calcule les paramètres géométriques des canaux.
 
 ### Relations physiques
 
@@ -62,26 +99,22 @@ f  = 0.316·Re^(-0.25)       # Friction de Blasius
 
 ---
 
-## Étage 2 — Path planning : couvrir la surface du spike
+## 4. Path planning : couvrir une couche du spike
 
 ### Algorithme principal : Carte harmonique + lignes de flux
 
-L'approche la plus robuste, adaptée à n'importe quelle géométrie de spike.
-
 #### Principe
 
-1. **Définir une fonction scalaire φ sur la couche** :
+1. Définir une fonction scalaire φ sur la couche :
    - `φ = 0` sur la zone d'entrée (bord externe)
    - `φ = 1` sur la zone de sortie (centre)
-   - `φ` satisfait l'**équation de Laplace** `∇²φ = 0` dans le volume de la surface
+   - `φ` satisfait l'équation de Laplace `∇²φ = 0`
 
-2. Les **iso-lignes de φ** donnent la distribution circumférentielle uniforme du fluide.
+2. Les **iso-lignes de φ** donnent la distribution circumférentielle uniforme.
 
-3. Les **lignes de gradient ∇φ** donnent la direction naturelle des canaux
-   (du bord vers le centre, en épousant la géométrie réelle).
+3. Les **lignes de gradient ∇φ** donnent la direction naturelle des canaux.
 
-4. On échantillonne `n_ch` lignes de gradient régulièrement espacées
-   sur le bord d'entrée → `n_ch` canaux indépendants.
+4. On échantillonne `n_ch` points équidistants sur le bord d'entrée → `n_ch` canaux.
 
 ```
 Entrée (φ=0) ──→ intégration de ∇φ ──→ Sortie (φ=1)
@@ -90,25 +123,16 @@ Entrée (φ=0) ──→ intégration de ∇φ ──→ Sortie (φ=1)
               la forme du spike
 ```
 
-#### Pourquoi la carte harmonique ?
+#### Avantages
 
-- S'adapte **automatiquement** à n'importe quelle forme (axisymétrique ou non)
-- Les canaux résultants ont une **longueur quasi-uniforme** → même ΔP dans
-  tous les canaux → pas de déséquilibre de débit
-- Si le flux thermique est non-uniforme (plus chaud près de la gorge),
-  on peut déformer φ avec un terme source : `∇²φ = -f(x)` pour concentrer
-  les canaux là où la charge thermique est la plus élevée
-
-#### Implémentation sur grille de voxels
-
-Le solveur de Laplace sur grille est ~50 lignes Julia :
-- Itération de Gauss-Seidel ou résolution sparse (`KLU`, `SparseArrays`)
-- Conditions aux limites : Dirichlet sur entrée/sortie, Neumann (∂φ/∂n=0) sur les parois
-- Masque : seulement les voxels de la couche SDF (`|SDF| < δ`)
+- Longueur quasi-uniforme entre canaux → même ΔP → pas de déséquilibre de débit
+- Si le flux thermique est non-uniforme (plus chaud près de la gorge) :
+  terme source `∇²φ = -q(x)` pour concentrer les canaux où c'est chaud
+- ~50 lignes Julia : `SparseArrays` + `KLU`, conditions Dirichlet/Neumann
 
 ### Variante simplifiée : spirale multi-départ
 
-Pour une géométrie **parfaitement axisymétrique** :
+Pour une géométrie parfaitement axisymétrique :
 
 ```
 Diviser 360° en n_ch secteurs angulaires
@@ -116,13 +140,11 @@ Chaque canal = spirale d'Archimède dans son secteur :
     r(θ) = r_out - (r_out - r_in) · θ / θ_max
 ```
 
-- Plus simple à paramétrer
-- Moins robuste si la géométrie n'est pas parfaitement symétrique
-- Bon point de départ pour valider le CEM
+Bon point de départ pour valider le CEM, moins robuste pour les géométries irrégulières.
 
 ---
 
-## Pipeline complet (aérospike)
+## 5. Pipeline complet refroidissement
 
 ```
 Inputs
@@ -144,7 +166,7 @@ Inputs
         ▼
   Extraction de n_ch lignes de flux
   ┌─────────────────────────────────┐
-  │  intégration de ∇φ             │
+  │  intégration RK4 de ∇φ         │
   │  → polylignes 3D               │
   └─────────────────────────────────┘
         │
@@ -156,11 +178,9 @@ Inputs
 
 ---
 
-## Généralisation à tout volume 3D
+## 6. Généralisation à tout volume 3D
 
-L'objectif est que l'algorithme de path planning fonctionne pour **n'importe quel
-volume**, sans supposer de symétrie, de topologie simple, ni de géométrie
-particulière.
+L'algorithme de path planning doit fonctionner pour n'importe quel volume, sans supposer de symétrie, de topologie simple, ni de géométrie particulière.
 
 ### Interface générique
 
@@ -174,8 +194,7 @@ function coverage_paths(
 ) :: Vector{Polyligne3D}
 ```
 
-Les trois SDFs suffisent à tout décrire. **Rien d'autre ne change dans
-l'algorithme** selon le cas d'usage :
+Les trois SDFs suffisent à tout décrire. Rien d'autre ne change dans l'algorithme :
 
 | Cas d'usage | `volume_sdf` | `entry_sdf` | `exit_sdf` |
 |---|---|---|---|
@@ -184,11 +203,9 @@ l'algorithme** selon le cas d'usage :
 | Frein à disque | disque creux | périmètre ext. | alésage central |
 | Refroidissement de paroi | paroi creuse | une face | face opposée |
 
-### Le problème de topologie : volumes multiplement connexes
+### Problème de topologie : volumes multiplement connexes
 
-Le Laplacien seul crée des zones mortes (`∇φ ≈ 0`) sur les domaines avec
-trous, tunnels ou poignées — les lignes de flux se bloquent autour de ces
-singularités.
+Le Laplacien seul crée des zones mortes (`∇φ ≈ 0`) sur les domaines avec trous, tunnels ou poignées.
 
 ```
 Volume avec tunnel :
@@ -242,53 +259,183 @@ Passe 3 — Extraction des chemins
 
 ---
 
-## Connexion avec le code existant
+## 7. CEM chambre de combustion et nozzle
+
+### Ce qu'on peut dériver des propriétés des gaz seules
+
+À partir des produits de combustion (T_c, γ, M, composition), la thermodynamique donne des grandeurs **adimensionnelles** qui fixent les ratios géométriques indépendamment de la taille :
+
+```
+c*    = √(R·T_c/γ) · ((γ+1)/2)^((γ+1)/(2γ-2))        # Vitesse caractéristique
+v_e   = √(2γ/(γ-1) · R·T_c · [1-(P_e/P_c)^((γ-1)/γ)]) # Vitesse d'éjection
+Isp   = v_e / g₀                                        # Impulsion spécifique
+ε_opt = f(γ, P_c/P_a)                                   # Rapport d'expansion optimal
+```
+
+### Entrées supplémentaires indispensables
+
+| Entrée | Pourquoi indispensable |
+|---|---|
+| **Poussée F** (ou débit massique ṁ) | Fixe l'échelle absolue — sans ça tout reste adimensionnel |
+| **Pression chambre P_c** | Choix de design fondamental — détermine densité des gaz, taille de gorge, rapport de détente optimal |
+| **Pression ambiante P_a** | Nécessaire pour optimiser le rapport d'expansion ε = A_e/A_t |
+| **Rapport O/F** | Influence T_c et γ (souvent déjà dans les propriétés des propergols) |
+
+`P_c` est le levier central : plus P_c est élevé, plus la gorge est petite pour une poussée donnée, plus la chambre est compacte — mais plus les contraintes structurelles et thermiques sont sévères.
+
+### Ce qui est calculé vs choisi
+
+| Grandeur | Statut |
+|---|---|
+| Ratios géométriques (ε, ε_c) | **Calculés** depuis γ, P_c/P_a |
+| Contour du nozzle | **Calculé** par MOC/Rao |
+| Volume de chambre | **Calculé** via L* |
+| Taille absolue | **Choix** — fixé par F ou ṁ |
+| Pression chambre P_c | **Choix** — trade-off performance/structure |
+| Forme de la chambre | **Partiellement libre** — sphère optimal thermique, cylindre optimal fabrication |
+| Longueur du nozzle | **Choix** — trade-off performance/masse |
+
+### Algorithme 1 — Analyse d'équilibre chimique (CEA)
+
+Si on part des propergols bruts (formules chimiques, enthalpies) plutôt que directement des gaz :
+
+```
+Propergols (formules chimiques, enthalpies, O/F)
+    → minimisation de l'énergie libre de Gibbs
+    → T_c, γ, M, composition des gaz en équilibre
+```
+
+Solveur Newton-Raphson sur ~100 espèces chimiques. C'est la logique de NASA CEA / RPA.
+
+### Algorithme 2 — Dimensionnement par L* (Characteristic Length)
+
+Le volume de chambre est dicté par le **temps de résidence** nécessaire à la combustion complète :
+
+```
+L* = V_c / A_t    [m]   ← empirique selon les propergols
+
+LOX/LH2  :  L* ≈ 0.56–0.71 m
+LOX/RP-1 :  L* ≈ 1.02–1.27 m
+N2O4/MMH :  L* ≈ 0.76–1.52 m
+```
+
+Donne directement V_c une fois A_t connu.
+
+Sizing de gorge :
+```
+A_t = ṁ · c* / P_c
+R_t = √(A_t / π)
+```
+
+### Algorithme 3 — Méthode des Caractéristiques (MOC)
+
+**Algorithme central** pour le contour du nozzle. Résout les équations d'Euler supersoniques par intégration le long des caractéristiques (lignes de Mach) :
+
+```
+Équations hyperboliques dans le domaine supersonique :
+  C+ : dv/du = -tan(θ-μ)
+  C- : dv/du = -tan(θ+μ)
+  où μ = arcsin(1/M) : angle de Mach
+
+Résolution :
+  Réseau de caractéristiques C+ et C-
+  Propagation depuis la gorge (point sonique)
+  Chaque nœud = intersection de deux caractéristiques
+```
+
+Produit le **contour exact** qui donne un écoulement parfaitement uniforme et parallèle en sortie — poussée maximale pour une longueur donnée.
+
+Pour l'**aérospike** : variante du MOC où le flux se détend le long du spike, la frontière externe est libre — on optimise le contour du spike plutôt que celui d'une cloche.
+
+### Algorithme 4 — Contour optimal de Rao
+
+Calcul variationnel (Rao, 1958) : **maximiser la poussée pour une longueur de nozzle fixée**.
+C'est le "bell nozzle" qu'on retrouve sur tous les moteurs modernes.
+
+```
+Entrées : γ, ε (rapport d'expansion), longueur relative L/R_t
+Sortie  : contour de paroi R(x) de la gorge à la sortie
+```
+
+### Algorithme 5 — Optimisation multi-objectif
+
+Pour aller au-delà des formules analytiques, les objectifs sont en tension :
+
+```
+Objectifs :
+  + Maximiser Isp
+  - Minimiser le flux thermique aux parois
+  - Minimiser la masse de la chambre
+  - Minimiser la longueur totale
+
+Méthodes :
+  NSGA-II / NSGA-III (algorithmes évolutionnaires Pareto)
+  Adjoint CFD (gradient de forme — le plus précis)
+  Kriging / surrogate models alimentés par MOC ou CFD RANS
+```
+
+### Pipeline complet chambre + nozzle
+
+```
+Propergols (formules, O/F)
+        │
+        ▼
+  CEA — minimisation de Gibbs
+  → T_c, γ, M, c*
+        │
+        ├── + P_c, F  (choix de design)
+        │         │
+        │         ▼
+        │   Sizing de gorge
+        │   A_t = ṁ·c* / P_c
+        │   R_t = √(A_t/π)
+        │         │
+        │         ├─── Volume chambre
+        │         │    V_c = L* · A_t
+        │         │    Forme : cylindre + dôme hémisphérique
+        │         │
+        │         └─── Contour nozzle
+        │              MOC → contour Rao (bell)
+        │              ou contour spike (aérospike)
+        │
+        └── → SDF via sdf_sweep + sdf_subtract → STL
+```
+
+---
+
+## 8. Connexion avec le code existant
 
 | Étape | Outil existant dans le projet |
 |---|---|
 | Définition des volumes | SDF dans `ga_sdf.jl` |
 | Extraction du masque de voxels | `voxelizer.jl` — `grid .< 0` |
-| Graphe de voxels | **À implémenter** — voisinage 6-connexe |
-| Solveur de Laplace sparse | **À implémenter** — `SparseArrays` + `KLU` |
-| Analyse topologique (Reeb) | **À implémenter** — sur le graphe de voxels |
-| Intégration RK4 de ∇φ | **À implémenter** — ~30 lignes Julia |
-| Polylignes → géométrie SDF | `sdf_sweep` + `profile_circle` dans `ga_sdf.jl` |
+| Canaux → géométrie SDF | `sdf_sweep` + `profile_circle` dans `ga_sdf.jl` |
 | Assemblage final | `sdf_subtract` dans `ga_sdf.jl` |
+| Contour du spike | `sdf_revolution` dans `ga_sdf.jl` |
+| **Graphe de voxels 6-connexe** | **À implémenter** |
+| **Solveur de Laplace sparse** | **À implémenter** — `SparseArrays` + `KLU` |
+| **Analyse topologique (Reeb)** | **À implémenter** |
+| **Intégration RK4 de ∇φ** | **À implémenter** — ~30 lignes Julia |
+| **CEA / équilibre chimique** | **À implémenter** ou wrapper NASA CEA |
+| **Solveur MOC** | **À implémenter** |
 
 ---
 
-## Algorithmes alternatifs (pour référence)
+## 9. À implémenter (prochaine session)
 
-### Pour la couverture de surface
-
-| Algorithme | Principe | Usage idéal |
-|---|---|---|
-| Spanning Tree Coverage (STC) | Arbre couvrant + parcours Euler | Couverture complète garantie |
-| Boustrophedon 3D | Zigzag par couches, orienté selon l'inertie | Géométries allongées |
-| Courbe de Hilbert 3D | Courbe fractale espace-remplissant | Grilles régulières, GPU-friendly |
-| Wavefront BFS | Propagation depuis source, ordre de visite par distance | Spirale naturelle depuis centre |
-
-### Pour le pathfinding dans un volume SDF
-
-| Algorithme | Principe | Usage idéal |
-|---|---|---|
-| Fast Marching Method (FMM) | Propagation de front de distance continue | Chemin optimal dans volume SDF |
-| A* sur graphe de voxels | Graphe nœuds/arêtes, heuristique SDF | Chemin discret avec obstacles |
-| Jump Point Search (JPS) | A* optimisé pour grilles régulières | Grilles denses, performance |
-| Medial Axis / Squelettisation | Maxima locaux de `\|∇SDF\|` | Couloirs naturels d'un volume |
-| Flow Fields | Champ de gradient vers destination | Multi-agents, GPU-friendly |
-
----
-
-## À implémenter (prochaine session)
-
-### CEM
-1. `cem_aerospike_cooling` : calcul de `d`, `n_ch`, `ΔP` depuis `Q`, `T_fluid`, fluide
+### CEM refroidissement
+1. `cem_cooling` : calcul de `d`, `n_ch`, `ΔP` depuis `Q`, `T_fluid`, fluide
 
 ### Path planning générique
 2. Construction du graphe de voxels 6-connexe depuis un masque SDF
-3. Solveur de Laplace sparse (`SparseArrays` + `KLU`) avec conditions Dirichlet/Neumann
+3. Solveur de Laplace sparse avec conditions Dirichlet/Neumann
 4. Détection des points critiques de φ + graphe de Reeb
 5. Correction du champ harmonique pour domaines multiplement connexes
 6. Intégrateur RK4 de ∇φ → extraction des `n_ch` polylignes
-7. Assemblage SDF : `sdf_sweep` des polylignes + `sdf_subtract` dans le volume cible
+7. Assemblage SDF : `sdf_sweep` + `sdf_subtract`
+
+### CEM chambre de combustion
+8. `cem_combustion` : CEA simplifié (ou wrapper) → T_c, γ, M, c*
+9. `cem_chamber` : sizing gorge + volume chambre via L*
+10. `cem_nozzle_contour` : solveur MOC → contour Rao ou contour spike
+11. Optimisation multi-objectif (NSGA-II) sur P_c et longueur nozzle
