@@ -1,10 +1,23 @@
 # Conception des canaux de refroidissement d'un aérospike
 
-Notes de conception — algorithmes et pipeline envisagés.
+Notes de conception — session du 2026-03-15.
 
 ---
 
-## Contexte
+## Table des matières
+
+1. [Contexte : aérospike](#contexte--aérospike)
+2. [Étage 1 — CEM : physique → dimensions des canaux](#étage-1--cem--physique--dimensions-des-canaux)
+3. [Étage 2 — Path planning : couvrir la surface du spike](#étage-2--path-planning--couvrir-la-surface-du-spike)
+4. [Pipeline complet (aérospike)](#pipeline-complet-aérospike)
+5. [Généralisation à tout volume 3D](#généralisation-à-tout-volume-3d)
+6. [Connexion avec le code existant](#connexion-avec-le-code-existant)
+7. [Algorithmes alternatifs](#algorithmes-alternatifs-pour-référence)
+8. [À implémenter](#à-implémenter-prochaine-session)
+
+---
+
+## Contexte : aérospike
 
 Concevoir le réseau de canaux de refroidissement d'un spike d'aérospike.
 Le liquide entre par le bord externe de la couche, circule dans les canaux,
@@ -109,7 +122,7 @@ Chaque canal = spirale d'Archimède dans son secteur :
 
 ---
 
-## Pipeline complet
+## Pipeline complet (aérospike)
 
 ```
 Inputs
@@ -143,15 +156,103 @@ Inputs
 
 ---
 
+## Généralisation à tout volume 3D
+
+L'objectif est que l'algorithme de path planning fonctionne pour **n'importe quel
+volume**, sans supposer de symétrie, de topologie simple, ni de géométrie
+particulière.
+
+### Interface générique
+
+```julia
+function coverage_paths(
+    volume_sdf,    # SDF du volume à parcourir (négatif = intérieur)
+    entry_sdf,     # SDF de la zone d'entrée  (φ = 0)
+    exit_sdf,      # SDF de la zone de sortie (φ = 1)
+    n_channels,    # nombre de chemins (vient du CEM)
+    channel_radius # rayon des canaux  (vient du CEM)
+) :: Vector{Polyligne3D}
+```
+
+Les trois SDFs suffisent à tout décrire. **Rien d'autre ne change dans
+l'algorithme** selon le cas d'usage :
+
+| Cas d'usage | `volume_sdf` | `entry_sdf` | `exit_sdf` |
+|---|---|---|---|
+| Aérospike | couche du spike | bord externe | centre |
+| Échangeur à plaques | volume de la plaque | face gauche | face droite |
+| Frein à disque | disque creux | périmètre ext. | alésage central |
+| Refroidissement de paroi | paroi creuse | une face | face opposée |
+
+### Le problème de topologie : volumes multiplement connexes
+
+Le Laplacien seul crée des zones mortes (`∇φ ≈ 0`) sur les domaines avec
+trous, tunnels ou poignées — les lignes de flux se bloquent autour de ces
+singularités.
+
+```
+Volume avec tunnel :
+
+  Entrée → [  ████  ] → Sortie
+               ↑
+           trou traversant
+           → ∇φ = 0 autour du trou
+           → les chemins contournent mais ne couvrent pas
+```
+
+### Architecture en 3 passes
+
+```
+Passe 1 — Analyse topologique
+  Graphe de voxels du volume (masque SDF < 0)
+  → Solveur de Laplace initial (Ax = b sparse)
+  → Détection des points critiques de φ (∇φ ≈ 0 loin des bords)
+  → Graphe de Reeb : squelette 1D du volume
+  → Détection des cycles (homologie H₁) : tunnels, poignées ?
+
+Passe 2 — Champ harmonique corrigé
+  Si domaine simplement connexe : φ du Laplacien suffit
+  Si tunnels détectés : ajout de "coupes" (1-form cohomology)
+  → φ corrigé, sans zones mortes, gradient non nul partout
+
+Passe 3 — Extraction des chemins
+  n_channels points équidistants sur entry_sdf ∩ volume
+  → intégration RK4 de ∇φ depuis chaque point
+  → n_channels polylignes continues entry → exit
+```
+
+### Ce que la généralisation gère automatiquement
+
+| Cas géométrique | Comportement |
+|---|---|
+| Axisymétrique (aérospike) | Spirales naturelles, sans le spécifier |
+| Forme convexe quelconque | Chemins qui épousent la forme |
+| Concavités, recoins | Laplacien les remplit naturellement |
+| Volume avec tunnel | Détecté en passe 1, coupure ajoutée |
+| Plusieurs zones d'entrée | Plusieurs conditions Dirichlet φ=0 |
+| Flux thermique non uniforme | Terme source `∇²φ = -q(x)` pondère les chemins |
+| Surface 2D ou volume 3D | Même algorithme, masque différent |
+
+### Fondements mathématiques
+
+- **Laplacien discret** sur graphe de voxels (matrice sparse `L`)
+- **Théorie de Morse** : points critiques de φ → décomposition topologique
+- **Graphe de Reeb** de φ : quotient des lignes de niveau, encode la topologie en 1D
+- **Cohomologie de de Rham discrète** : détecte et corrige les cycles
+
+---
+
 ## Connexion avec le code existant
 
 | Étape | Outil existant dans le projet |
 |---|---|
-| Géométrie du spike | SDF dans `ga_sdf.jl` |
-| Extraction de la couche | `\|SDF\| < δ` via `voxelizer.jl` |
-| Solveur de Laplace | **À implémenter** sur le graphe de voxels |
-| Intégration des lignes de flux | **À implémenter** (RK4 sur ∇φ) |
-| Canaux → géométrie SDF | `sdf_sweep` + `profile_circle(d/2)` dans `ga_sdf.jl` |
+| Définition des volumes | SDF dans `ga_sdf.jl` |
+| Extraction du masque de voxels | `voxelizer.jl` — `grid .< 0` |
+| Graphe de voxels | **À implémenter** — voisinage 6-connexe |
+| Solveur de Laplace sparse | **À implémenter** — `SparseArrays` + `KLU` |
+| Analyse topologique (Reeb) | **À implémenter** — sur le graphe de voxels |
+| Intégration RK4 de ∇φ | **À implémenter** — ~30 lignes Julia |
+| Polylignes → géométrie SDF | `sdf_sweep` + `profile_circle` dans `ga_sdf.jl` |
 | Assemblage final | `sdf_subtract` dans `ga_sdf.jl` |
 
 ---
@@ -181,7 +282,13 @@ Inputs
 
 ## À implémenter (prochaine session)
 
-1. **CEM aérospike** : calcul de `d`, `n_ch`, `ΔP` depuis `Q`, `T_fluid`, fluide
-2. **Solveur de Laplace** sur grille de voxels filtrée par le SDF de la couche
-3. **Intégrateur de lignes de flux** (RK4 sur ∇φ) pour extraire les `n_ch` polylignes
-4. **Assemblage SDF** : `sdf_sweep` des polylignes + `sdf_subtract` dans le spike
+### CEM
+1. `cem_aerospike_cooling` : calcul de `d`, `n_ch`, `ΔP` depuis `Q`, `T_fluid`, fluide
+
+### Path planning générique
+2. Construction du graphe de voxels 6-connexe depuis un masque SDF
+3. Solveur de Laplace sparse (`SparseArrays` + `KLU`) avec conditions Dirichlet/Neumann
+4. Détection des points critiques de φ + graphe de Reeb
+5. Correction du champ harmonique pour domaines multiplement connexes
+6. Intégrateur RK4 de ∇φ → extraction des `n_ch` polylignes
+7. Assemblage SDF : `sdf_sweep` des polylignes + `sdf_subtract` dans le volume cible
