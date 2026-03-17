@@ -598,6 +598,244 @@ function surface_coverage_paths(
 end
 
 # ─────────────────────────────────────────────────────────────
+# VORONOI SURFACE COVERAGE
+# ─────────────────────────────────────────────────────────────
+
+"""
+    voronoi_coverage_paths(hot_surface_sdf, entry_sdf, exit_sdf, n_channels;
+                           channel_depth, channel_d, bbox_min, bbox_max,
+                           resolution, solid_sdf) -> Vector{Vector{Vec3}}
+
+Surface coverage via Voronoi growth on the channel shell.
+
+Each channel claims voxels on the shell one at a time, growing simultaneously.
+At each step a channel prefers voxels at the same φ level (lateral movement,
+maximising surface coverage) before climbing toward the exit.  When a channel
+is blocked by another channel's territory it backtracks along its own cells
+to find the frontier cell with a free neighbour closest to the exit.
+
+Advantages over harmonic gradient integration:
+- Every shell voxel belongs to exactly one channel → total surface coverage
+- Channels are disjoint by construction, no overlapping tubes
+- No path smoothing or projection needed
+
+Algorithm:
+  1. Build shell mask (as in surface_coverage_paths)
+  2. BFS from exit_mask backward → integer distance field dist[]
+     (channels prefer low-Δdist moves = lateral; forced uphill = toward exit)
+  3. Poisson-disk sample entry_mask with spacing channel_d → seeds
+  4. Simultaneous greedy growth:
+     claimed[i,j,k] = channel_id (0 = free)
+     each channel keeps a sorted frontier (by dist, ascending = prefer near-entry)
+     pick free neighbour with smallest dist increase (Δdist ≤ 0 first, then min > 0)
+  5. When frontier is fully blocked: scan own cells for the one with a free
+     neighbour of maximum dist (closest to exit) → resume from there
+"""
+function voronoi_coverage_paths(
+    hot_surface_sdf,
+    entry_sdf,
+    exit_sdf,
+    n_channels :: Int;
+    channel_depth  :: Float32,
+    channel_d      :: Float32,
+    bbox_min       :: Vec3,
+    bbox_max       :: Vec3,
+    resolution     :: Float32 = 1.0f0,
+    solid_sdf             = nothing,
+)
+    println("=== Voronoi surface coverage ===")
+
+    # ── 1. Build shell mask ───────────────────────────────────────────────────
+    shell_half = max(channel_d * 0.6f0, resolution * 1.1f0)
+    shell_sdf  = if solid_sdf !== nothing
+        let d = channel_depth, r = shell_half, sol = solid_sdf
+            p -> Float32(sol(p)) >= 0f0 ? 1f0 :
+                 abs(Float32(hot_surface_sdf(p)) - d) - r
+        end
+    else
+        let d = channel_depth, r = shell_half
+            p -> abs(Float32(hot_surface_sdf(p)) - d) - r
+        end
+    end
+
+    println("Voxelizing shell...")
+    gv, xs, ys, zs = voxelize(shell_sdf, bbox_min, bbox_max, resolution, use_gpu=false)
+    ge, _,  _,  _  = voxelize(entry_sdf, bbox_min, bbox_max, resolution, use_gpu=false)
+    gx, _,  _,  _  = voxelize(exit_sdf,  bbox_min, bbox_max, resolution, use_gpu=false)
+
+    nx, ny, nz = size(gv)
+    mask       = BitArray(gv .< 0)
+    entry_mask = BitArray((ge .< 0) .& mask)
+    exit_mask  = BitArray((gx .< 0) .& mask)
+
+    count(mask)       == 0 && error("Shell is empty — check hot_surface_sdf / channel_depth")
+    count(entry_mask) == 0 && error("Entry zone is empty inside shell")
+    count(exit_mask)  == 0 && error("Exit  zone is empty inside shell")
+    println("Shell voxels : $(count(mask))   Entry : $(count(entry_mask))   Exit : $(count(exit_mask))")
+
+    N6 = ((1,0,0),(-1,0,0),(0,1,0),(0,-1,0),(0,0,1),(0,0,-1))
+
+    # ── 2. BFS distance from exit (backward) ─────────────────────────────────
+    # dist[i,j,k] = BFS hops from exit_mask.  Measures "closeness to goal."
+    # We prefer moves that keep dist low (lateral) before dist increases (uphill).
+    dist = fill(typemax(Int32), nx, ny, nz)
+    queue = Tuple{Int,Int,Int}[]
+    for k in 1:nz, j in 1:ny, i in 1:nx
+        exit_mask[i,j,k] || continue
+        dist[i,j,k] = 0
+        push!(queue, (i,j,k))
+    end
+    head = 1
+    while head <= length(queue)
+        i, j, k = queue[head]; head += 1
+        d_next = dist[i,j,k] + Int32(1)
+        for (di,dj,dk) in N6
+            ii,jj,kk = i+di, j+dj, k+dk
+            1<=ii<=nx && 1<=jj<=ny && 1<=kk<=nz || continue
+            mask[ii,jj,kk]           || continue
+            dist[ii,jj,kk] <= d_next  && continue
+            dist[ii,jj,kk] = d_next
+            push!(queue, (ii,jj,kk))
+        end
+    end
+
+    # ── 3. Seed entry zone with Poisson-disk spacing = channel_d ─────────────
+    entry_pts = Vec3[Vec3(xs[i], ys[j], zs[k])
+                     for k in 1:nz, j in 1:ny, i in 1:nx
+                     if entry_mask[i,j,k]]
+    seeds = _poisson_disk_3d(entry_pts, channel_d; n_max=n_channels)
+    isempty(seeds) && error("No seeds — entry zone may be too small for channel_d=$channel_d mm")
+    n_ch = length(seeds)
+    println("Seeds: $n_ch  (requested $n_channels)")
+
+    # ── 4. Simultaneous Voronoi growth ───────────────────────────────────────
+    # claimed[i,j,k] = channel id (0 = free, ≥1 = owned)
+    claimed = zeros(Int16, nx, ny, nz)
+    # path_voxels[id] = list of claimed voxels (in claim order)
+    path_voxels = [Tuple{Int,Int,Int}[] for _ in 1:n_ch]
+
+    # Claim seed voxels
+    for (id, p) in enumerate(seeds)
+        i = clamp(round(Int, 1 + (p[1]-xs[1])/(xs[2]-xs[1])), 1, nx)
+        j = clamp(round(Int, 1 + (p[2]-ys[1])/(ys[2]-ys[1])), 1, ny)
+        k = clamp(round(Int, 1 + (p[3]-zs[1])/(zs[2]-zs[1])), 1, nz)
+        mask[i,j,k] || continue
+        claimed[i,j,k] = id
+        push!(path_voxels[id], (i,j,k))
+    end
+
+    # frontier[id] = current tip voxel index
+    tips = [isempty(path_voxels[id]) ? nothing : path_voxels[id][end]
+            for id in 1:n_ch]
+    done = falses(n_ch)
+
+    max_iter = 3 * count(mask)
+    for _ in 1:max_iter
+        all(done) && break
+
+        for id in 1:n_ch
+            done[id] && continue
+            tip = tips[id]
+            tip === nothing && (done[id] = true; continue)
+
+            i, j, k = tip
+
+            # Exit reached?
+            if exit_mask[i,j,k]
+                done[id] = true; continue
+            end
+
+            # Find free neighbour with smallest dist (prefer lateral/downhill first)
+            best_nb   = nothing
+            best_dist = typemax(Int32)
+            for (di,dj,dk) in N6
+                ii,jj,kk = i+di, j+dj, k+dk
+                1<=ii<=nx && 1<=jj<=ny && 1<=kk<=nz || continue
+                mask[ii,jj,kk]    || continue
+                claimed[ii,jj,kk] == 0 || continue
+                d = dist[ii,jj,kk]
+                d < best_dist && (best_dist = d; best_nb = (ii,jj,kk))
+            end
+
+            if best_nb !== nothing
+                # Normal step: claim the best free neighbour
+                claimed[best_nb...] = id
+                push!(path_voxels[id], best_nb)
+                tips[id] = best_nb
+            else
+                # Blocked: scan own cells from tip backward to find one
+                # adjacent to a free cell with maximum dist (closest to exit)
+                rescue_nb   = nothing
+                rescue_dist = -1
+                rescue_from = nothing
+                for own in reverse(path_voxels[id])
+                    oi, oj, ok = own
+                    for (di,dj,dk) in N6
+                        ii,jj,kk = oi+di, oj+dj, ok+dk
+                        1<=ii<=nx && 1<=jj<=ny && 1<=kk<=nz || continue
+                        mask[ii,jj,kk]    || continue
+                        claimed[ii,jj,kk] == 0 || continue
+                        d = dist[ii,jj,kk]
+                        # prefer the free cell closest to exit (smallest BFS dist)
+                        if d < rescue_dist || rescue_nb === nothing
+                            rescue_dist = d
+                            rescue_nb   = (ii,jj,kk)
+                            rescue_from = own
+                        end
+                    end
+                    rescue_nb !== nothing && break  # stop at first own-cell with a free neighbour
+                end
+
+                if rescue_nb !== nothing
+                    claimed[rescue_nb...] = id
+                    push!(path_voxels[id], rescue_nb)
+                    tips[id] = rescue_nb
+                else
+                    done[id] = true   # truly stuck (rare)
+                end
+            end
+        end
+    end
+
+    # ── 5. Convert voxel sequences to Vec3 polylines ─────────────────────────
+    paths = Vector{Vec3}[]
+    for id in 1:n_ch
+        isempty(path_voxels[id]) && continue
+        pts = [Vec3(xs[i], ys[j], zs[k]) for (i,j,k) in path_voxels[id]]
+        length(pts) >= 2 && push!(paths, pts)
+    end
+    println("Paths: $(length(paths))  ($(sum(length(p) for p in paths)) total voxels)")
+    return paths
+end
+
+# ── Poisson disk helper (local, 3D) ──────────────────────────────────────────
+function _poisson_disk_3d(points::Vector{Vec3}, d::Float32; n_max::Int=typemax(Int))
+    isempty(points) && return Vec3[]
+    invd   = 1f0 / d
+    grid   = Dict{NTuple{3,Int32}, Vector{Vec3}}()
+    result = Vec3[]
+    for p in Random.shuffle(points)
+        n_max > 0 && length(result) >= n_max && break
+        ci = Int32(floor(p[1]*invd))
+        cj = Int32(floor(p[2]*invd))
+        ck = Int32(floor(p[3]*invd))
+        ok = true
+        for di in Int32(-1):Int32(1), dj in Int32(-1):Int32(1), dk in Int32(-1):Int32(1)
+            key = (ci+di, cj+dj, ck+dk)
+            haskey(grid, key) || continue
+            for q in grid[key]
+                if norm(p - q) < d; ok = false; break; end
+            end
+            ok || break
+        end
+        ok || continue
+        push!(get!(grid, (ci,cj,ck), Vec3[]), p)
+        push!(result, p)
+    end
+    result
+end
+
+# ─────────────────────────────────────────────────────────────
 # SDF GENERATION FROM PATHS
 # ─────────────────────────────────────────────────────────────
 

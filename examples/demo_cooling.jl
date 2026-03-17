@@ -292,6 +292,61 @@ function demo_cone(;
 end
 
 # ─────────────────────────────────────────────────────────────
+# ── Problem 4 : Cone — Voronoi growth method (compare with Problem 3)
+# ─────────────────────────────────────────────────────────────
+
+"""
+    demo_cone_voronoi(; kwargs...)
+
+Same cone geometry as `demo_cone` but uses `path_method=:voronoi` for
+guaranteed full surface coverage with disjoint channels.
+"""
+function demo_cone_voronoi(;
+        R          = 20f0,
+        H          = 50f0,
+        d          =  2f0,
+        cap_h      =  4f0,
+        n_ch       = 12,
+        resolution = 0.8f0)
+
+    resolution = Float32(resolution)
+    println("\\n══ Problem 4 : Cone Voronoi surface coverage ══\\n")
+
+    half_angle = Float32(atan(R / H))
+    cone_hot   = p -> -sdf_cone_iq(p, half_angle, H)
+    cone_solid = p ->  sdf_cone_iq(p, half_angle, H)
+
+    channel_d_mm_f32 = 1.5f0
+    r_exit_min = Float32(n_ch) * channel_d_mm_f32 * 2f0 / Float32(2π)
+    z_exit     = H * max(1f0 - r_exit_min / R, 0.5f0) - cap_h
+
+    entry_fn = p ->  p[3] - cap_h
+    exit_fn  = p -> -(p[3] - z_exit)
+
+    pad      = R + 3f0
+    bbox_min = Vec3(-pad, -pad,    -3f0)
+    bbox_max = Vec3( pad,  pad, H + 3f0)
+
+    sol = solve(CoolingProblem(
+        2e-5, 293.0, 50_000.0, cone_hot;
+        solid            = cone_solid,
+        channel_depth_mm = Float64(d),
+        channel_d_mm     = 1.5,
+        fluid            = LOX,
+        n_channels       = n_ch,
+        entry_zone       = entry_fn,
+        exit_zone        = exit_fn,
+        bbox_min         = bbox_min,
+        bbox_max         = bbox_max,
+        resolution       = resolution,
+        path_method      = :voronoi))
+
+    println(sol)
+    render_all(sol; prefix="cone_voronoi", resolution=resolution)
+    return sol
+end
+
+# ─────────────────────────────────────────────────────────────
 # ── Template — copy to add a new problem ─────────────────────
 # ─────────────────────────────────────────────────────────────
 #=

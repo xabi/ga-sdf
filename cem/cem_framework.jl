@@ -223,6 +223,7 @@ struct CoolingProblem <: CEMProblem
     exit_dilate      :: Int
     spiral_strength  :: Float32
     spiral_dir       :: Float32
+    path_method      :: Symbol           # :harmonic (default) or :voronoi
 end
 
 function CoolingProblem(Q_flow_m3s, T_fluid_K, dp_max_Pa, hot_surface_sdf;
@@ -239,7 +240,8 @@ function CoolingProblem(Q_flow_m3s, T_fluid_K, dp_max_Pa, hot_surface_sdf;
                         entry_dilate     = 1,
                         exit_dilate      = 1,
                         spiral_strength  = 0.0,
-                        spiral_dir       = 1.0)
+                        spiral_dir       = 1.0,
+                        path_method      = :harmonic)
     depth = channel_depth_mm !== nothing ? Float64(channel_depth_mm) :
             Float64(channel_d_mm) / 2.0 + 0.5
     CoolingProblem(Float64(Q_flow_m3s), Float64(T_fluid_K), Float64(dp_max_Pa),
@@ -250,7 +252,8 @@ function CoolingProblem(Q_flow_m3s, T_fluid_K, dp_max_Pa, hot_surface_sdf;
                    bbox_max isa Vec3 ? bbox_max : nothing,
                    Float32(resolution),
                    Int(entry_dilate), Int(exit_dilate),
-                   Float32(spiral_strength), Float32(spiral_dir))
+                   Float32(spiral_strength), Float32(spiral_dir),
+                   Symbol(path_method))
 end
 
 # ─────────────────────────────────────────────────────────────
@@ -543,18 +546,29 @@ function solve(prob::CoolingProblem; verbose::Bool = true)
     solid_fn  = prob.solid !== nothing             ? _as_sdf(prob.solid) :
                 prob.hot_surface_sdf isa CEMSolution ? geometry_sdf(prob.hot_surface_sdf) :
                 nothing
-    paths   = surface_coverage_paths(
-        hot_sdf, entry_fn, exit_fn, n_ch;
-        channel_depth   = Float32(prob.channel_depth_mm),
-        channel_d       = Float32(d_mm),
-        bbox_min        = bmin,
-        bbox_max        = bmax,
-        resolution      = prob.resolution,
-        solid_sdf       = solid_fn,
-        entry_dilate    = prob.entry_dilate,
-        exit_dilate     = prob.exit_dilate,
-        spiral_strength = prob.spiral_strength,
-        spiral_dir      = prob.spiral_dir)
+    paths = if prob.path_method === :voronoi
+        voronoi_coverage_paths(
+            hot_sdf, entry_fn, exit_fn, n_ch;
+            channel_depth = Float32(prob.channel_depth_mm),
+            channel_d     = Float32(d_mm),
+            bbox_min      = bmin,
+            bbox_max      = bmax,
+            resolution    = prob.resolution,
+            solid_sdf     = solid_fn)
+    else
+        surface_coverage_paths(
+            hot_sdf, entry_fn, exit_fn, n_ch;
+            channel_depth   = Float32(prob.channel_depth_mm),
+            channel_d       = Float32(d_mm),
+            bbox_min        = bmin,
+            bbox_max        = bmax,
+            resolution      = prob.resolution,
+            solid_sdf       = solid_fn,
+            entry_dilate    = prob.entry_dilate,
+            exit_dilate     = prob.exit_dilate,
+            spiral_strength = prob.spiral_strength,
+            spiral_dir      = prob.spiral_dir)
+    end
 
     # ── Carve channels into solid ─────────────────────────────────────────────
     solid_sdf = if solid_fn !== nothing
