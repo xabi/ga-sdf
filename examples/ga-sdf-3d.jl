@@ -11,7 +11,7 @@
 #    julia> render("gyroid"; resolution=0.15, use_gpu=false)
 # ============================================================
 
-include("voxelizer.jl")   # → includes ga_sdf.jl
+include(joinpath(@__DIR__, "..", "src", "voxelizer.jl"))   # → includes ga_sdf.jl
 
 using Meshing
 using GeometryBasics

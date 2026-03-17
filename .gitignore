@@ -31,3 +31,4 @@ tmp/
 
 # Generated outputs
 *.stl
+output/

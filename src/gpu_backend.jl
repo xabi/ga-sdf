@@ -20,6 +20,7 @@ catch
 end
 
 const HAS_METAL = try
+    Sys.isapple() || error("Metal only on macOS")
     using Metal
     Metal.functional()
 catch
