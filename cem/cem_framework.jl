@@ -539,24 +539,26 @@ function solve(prob::CoolingProblem; verbose::Bool = true)
         d_mm, prob.channel_depth_mm, n_ch, dp, h)
 
     # ── Surface coverage paths (geodesic on thin shell) ───────────────────────
-    hot_sdf = _as_sdf(prob.hot_surface_sdf)
+    hot_sdf   = _as_sdf(prob.hot_surface_sdf)
+    solid_fn  = prob.solid !== nothing             ? _as_sdf(prob.solid) :
+                prob.hot_surface_sdf isa CEMSolution ? geometry_sdf(prob.hot_surface_sdf) :
+                nothing
     paths   = surface_coverage_paths(
         hot_sdf, entry_fn, exit_fn, n_ch;
-        channel_depth = Float32(prob.channel_depth_mm),
-        channel_d     = Float32(d_mm),
-        bbox_min      = bmin,
-        bbox_max      = bmax,
-        resolution    = prob.resolution,
-        entry_dilate  = prob.entry_dilate,
-        exit_dilate   = prob.exit_dilate,
+        channel_depth   = Float32(prob.channel_depth_mm),
+        channel_d       = Float32(d_mm),
+        bbox_min        = bmin,
+        bbox_max        = bmax,
+        resolution      = prob.resolution,
+        solid_sdf       = solid_fn,
+        entry_dilate    = prob.entry_dilate,
+        exit_dilate     = prob.exit_dilate,
         spiral_strength = prob.spiral_strength,
         spiral_dir      = prob.spiral_dir)
 
     # ── Carve channels into solid ─────────────────────────────────────────────
-    solid_sdf = if prob.solid !== nothing
-        _as_sdf(prob.solid)
-    elseif prob.hot_surface_sdf isa CEMSolution
-        geometry_sdf(prob.hot_surface_sdf)
+    solid_sdf = if solid_fn !== nothing
+        solid_fn
     else
         error("solid= required to carve channels when hot_surface_sdf is a raw function")
     end

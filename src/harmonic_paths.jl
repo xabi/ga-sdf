@@ -524,7 +524,7 @@ end
 """
     surface_coverage_paths(hot_surface_sdf, entry_sdf, exit_sdf, n_channels;
                            channel_depth, channel_d, bbox_min, bbox_max, resolution,
-                           entry_dilate, exit_dilate)
+                           solid_sdf, entry_dilate, exit_dilate)
     -> Vector{Vector{Vec3}}
 
 Coverage paths that run ALONG a surface rather than through a volume.
@@ -542,36 +542,49 @@ This gives uniform thermal coverage with no wall-to-wall traversal.
 For a combustion chamber (hot inside a sphere of radius R):
     `hot_surface_sdf = p -> sdf_sphere(p, R)`
 
-For a spike (hot gas outside, spike body cooled from within):
-    `hot_surface_sdf = p -> -geometry_sdf_spike(p)`
+For a solid body with hot gas outside (e.g. spike, cone):
+    `hot_surface_sdf = p -> -geometry_sdf(p)`
 
 ## Parameters
 - `channel_depth` : depth of channel CL below hot surface (same units as SDF)
 - `channel_d`     : channel diameter (same units); determines shell thickness
+- `solid_sdf`     : if provided, clip the shell to inside the solid body
+                    (solid_sdf < 0 = material).  Prevents spurious shell
+                    voxels outside the solid (e.g. below the base of a cone)
+                    without requiring the caller to manually clip hot_surface_sdf.
 """
 function surface_coverage_paths(
     hot_surface_sdf,
     entry_sdf,
     exit_sdf,
     n_channels::Int;
-    channel_depth :: Float32,
-    channel_d     :: Float32,
-    bbox_min      :: Vec3,
-    bbox_max      :: Vec3,
-    resolution    :: Float32 = 1.0f0,
-    entry_dilate  :: Int = 1,
-    exit_dilate   :: Int = 1,
-    spiral_strength::Float32 = 0f0,
-    spiral_dir::Float32 = 1f0
+    channel_depth  :: Float32,
+    channel_d      :: Float32,
+    bbox_min       :: Vec3,
+    bbox_max       :: Vec3,
+    resolution     :: Float32 = 1.0f0,
+    solid_sdf             = nothing,
+    entry_dilate   :: Int = 1,
+    exit_dilate    :: Int = 1,
+    spiral_strength:: Float32 = 0f0,
+    spiral_dir     :: Float32 = 1f0
 )
-    # Thin shell: voxels within ±shell_half of the channel centerline iso-surface.
-    # The iso-surface  hot_surface_sdf = channel_depth  lives at depth `channel_depth`
-    # inside the wall material (positive side). Use a narrow band around that level set.
-    # We use 60 % of channel_d as margin so the shell has at least ~1 voxel of thickness
-    # at the given resolution.
     shell_half = max(channel_d * 0.6f0, resolution * 1.1f0)
-    shell_sdf  = let d = channel_depth, r = shell_half
-        p -> abs(Float32(hot_surface_sdf(p)) - d) - r
+
+    # When solid_sdf is provided: restrict the shell to inside the solid body.
+    # Points where solid_sdf ≥ 0 (outside the solid) return a large positive
+    # value — they are never included in the shell (shell_sdf < 0).
+    # This handles any SDFs whose hot_surface_sdf iso-surface extends outside
+    # the solid (e.g. -sdf_cone_iq wraps around the base cap at z=0).
+    shell_sdf = if solid_sdf !== nothing
+        let d = channel_depth, r = shell_half, sol = solid_sdf
+            p -> Float32(sol(p)) >= 0f0 ? 1f0 :
+                 abs(Float32(hot_surface_sdf(p)) - d) - r
+        end
+    else
+        let d = channel_depth, r = shell_half
+            p -> abs(Float32(hot_surface_sdf(p)) - d) - r
+        end
     end
 
     coverage_paths(shell_sdf, entry_sdf, exit_sdf, n_channels;

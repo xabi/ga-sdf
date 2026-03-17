@@ -228,17 +228,10 @@ function demo_cone(;
     half_angle = Float32(atan(R / H))
 
     # Geometry ────────────────────────────────────────────────
-    # cone_hot: lateral surface distance (infinite slant line), BUT clipped to
-    # the cone interior.  Without clipping the formula extends below z=0 and
-    # above z=H, creating shell voxels outside the solid that route back-and-
-    # forth ("aller-retour") paths.
-    # Points outside the cone solid return -1f0 (hot zone, excluded from shell).
-    L_cone   = sqrt(R^2 + H^2)
-    cone_hot = let R=R, H=H, L=L_cone, α=half_angle
-        p -> sdf_cone_iq(p, α, H) >= 0f0 ? -1f0 :
-             -(H * (sqrt(p[1]^2 + p[2]^2) - R) + R * p[3]) / L
-    end
-    cone_solid = p ->  sdf_cone_iq(p, half_angle, H)   # < 0 in solid (for carving)
+    # Simple sign-flip: the framework clips the shell to inside the solid
+    # automatically via solid_sdf= in CoolingProblem (no manual clipping here).
+    cone_hot   = p -> -sdf_cone_iq(p, half_angle, H)  # > 0 in solid, < 0 outside
+    cone_solid = p ->  sdf_cone_iq(p, half_angle, H)  # < 0 in solid (for carving)
 
     # ── Circuit 1 : surface coverage channels ────────────────
     # z_exit is set so that all n_ch channels fit around the cone circumference
