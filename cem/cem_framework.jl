@@ -224,7 +224,7 @@ struct CoolingProblem <: CEMProblem
     exit_dilate      :: Int
     spiral_strength  :: Float32
     spiral_dir       :: Float32
-    path_method      :: Symbol           # :harmonic | :voronoi | :surface_revolution
+    path_method      :: Symbol           # :field | :surface_revolution | (default)
     profile_fn       :: Any              # R(z) for :surface_revolution (nothing otherwise)
     z_base           :: Union{Float64,Nothing}   # entry z for :surface_revolution
     z_tip            :: Union{Float64,Nothing}   # exit  z for :surface_revolution
@@ -352,6 +352,7 @@ struct CoolingSolution <: CEMSolution
     paths              :: Vector{Vector{Vec3}}
     _geometry_sdf      :: Function    # cooled volume (original − channels)
     _channel_sdf       :: Function    # channels alone
+    _solid_sdf         :: Function    # original solid (before channel subtraction)
     _bbox_min          :: Vec3
     _bbox_max          :: Vec3
     _ports_entry       :: Vector{Vec3}
@@ -574,17 +575,8 @@ function solve(prob::CoolingProblem; verbose::Bool = true)
             resolution         = prob.resolution,
             solid_sdf          = solid_fn,
             progress_weight    = Float32(clamp(prob.spiral_strength, 0.02, 0.5)),
-            repulsion_strength = Float32(max(prob.spiral_dir, 0.1)),
+            spiral_dir         = Float32(prob.spiral_dir >= 0 ? 1.0 : -1.0),
             n_steps            = 8_000)
-    elseif prob.path_method === :voronoi
-        voronoi_coverage_paths(
-            hot_sdf, entry_fn, exit_fn, n_ch;
-            channel_depth = Float32(prob.channel_depth_mm),
-            channel_d     = Float32(d_mm),
-            bbox_min      = bmin,
-            bbox_max      = bmax,
-            resolution    = prob.resolution,
-            solid_sdf     = solid_fn)
     else
         surface_coverage_paths(
             hot_sdf, entry_fn, exit_fn, n_ch;
@@ -614,7 +606,7 @@ function solve(prob::CoolingProblem; verbose::Bool = true)
     ports_out = [path[end] for path in paths]
 
     CoolingSolution(prob, Float32(d_mm / 2), n_ch, dp, h,
-                    paths, cooled, ch_sdf, bmin, bmax,
+                    paths, cooled, ch_sdf, solid_sdf, bmin, bmax,
                     ports_in, ports_out)
 end
 

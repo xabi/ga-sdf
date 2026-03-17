@@ -21,14 +21,29 @@ const OUTPUT_DIR = joinpath(@__DIR__, "..", "output")
 function render_all(sol::CoolingSolution; prefix="out", resolution=0.5f0)
     resolution = Float32(resolution)
     mkpath(OUTPUT_DIR)
-    render(sol;
-           output     = joinpath(OUTPUT_DIR, "$(prefix)_solid.stl"),
-           resolution = resolution,
-           use_gpu    = false)
-
     (bmin, bmax) = bbox(sol)
-    grid, xs, ys, zs = voxelize(sol._channel_sdf, bmin, bmax, resolution; use_gpu=false)
-    _export_stl(grid, xs, ys, zs, joinpath(OUTPUT_DIR, "$(prefix)_channels.stl"))
+
+    solid_path = joinpath(OUTPUT_DIR, "$(prefix)_solid.stl")
+    ch_path    = joinpath(OUTPUT_DIR, "$(prefix)_channels.stl")
+    println("\n=== render CoolingSolution → $solid_path ===")
+    println("Volume     : $bmin → $bmax mm")
+    println("Resolution : $resolution mm")
+    t0 = time()
+
+    # 1. Voxelize the solid body (cheap — simple analytical SDF)
+    grid, xs, ys, zs = voxelize(sol._solid_sdf, bmin, bmax, resolution; use_gpu=false)
+    println("Voxelization   : $(round(time()-t0, digits=2))s")
+
+    # 2. Carve channels in voxel space — only touches local bbox of each capsule
+    ch_grid = fill(1f0, size(grid)...)
+    carve_channels!(grid, ch_grid, xs, ys, zs, sol.paths, sol.channel_radius_mm)
+
+    t1 = time()
+    _export_stl(grid, xs, ys, zs, solid_path)
+    println("Marching Cubes : $(round(time()-t1, digits=2))s")
+    println("Total          : $(round(time()-t0, digits=2))s")
+
+    _export_stl(ch_grid, xs, ys, zs, ch_path)
 end
 
 # ─────────────────────────────────────────────────────────────
@@ -301,25 +316,28 @@ function demo_cone(;
 end
 
 # ─────────────────────────────────────────────────────────────
-# ── Problem 4 : Cone — Voronoi growth method (compare with Problem 3)
+# ── Problem 4 : Cone — iso-contour field method
 # ─────────────────────────────────────────────────────────────
 
 """
-    demo_cone_voronoi(; kwargs...)
+    demo_cone_field(; kwargs...)
 
-Same cone geometry as `demo_cone` but uses `path_method=:voronoi` for
-guaranteed full surface coverage with disjoint channels.
+Same cone geometry as `demo_cone` but uses `path_method=:field`:
+iso-contour following (cross(n, ∇φ)) with a small exit drift.
+`spiral_strength` = progress_weight (0.02–0.5),  `spiral_dir` = ±1.
 """
-function demo_cone_voronoi(;
-        R          = 20f0,
-        H          = 50f0,
-        d          =  2f0,
-        cap_h      =  4f0,
-        n_ch       = 12,
-        resolution = 0.8f0)
+function demo_cone_field(;
+        R               = 20f0,
+        H               = 50f0,
+        d               =  2f0,
+        cap_h           =  4f0,
+        n_ch            = 12,
+        resolution      = 1.0f0,
+        progress_weight = 0.1f0,
+        spiral_dir      = 1f0)
 
     resolution = Float32(resolution)
-    println("\\n══ Problem 4 : Cone Voronoi surface coverage ══\\n")
+    println("\n══ Problem 4 : Cone field coverage ══\n")
 
     half_angle = Float32(atan(R / H))
     cone_hot   = p -> -sdf_cone_iq(p, half_angle, H)
@@ -348,12 +366,93 @@ function demo_cone_voronoi(;
         bbox_min         = bbox_min,
         bbox_max         = bbox_max,
         resolution       = resolution,
-        path_method      = :voronoi))
+        path_method      = :field,
+        spiral_strength  = Float64(progress_weight),
+        spiral_dir       = Float64(spiral_dir)))
 
     println(sol)
-    render_all(sol; prefix="cone_voronoi", resolution=resolution)
+    render_all(sol; prefix="cone_field", resolution=resolution)
     return sol
 end
+
+# ─────────────────────────────────────────────────────────────
+# ── Problem 4b : Bicone — two cones joined at their bases
+# ─────────────────────────────────────────────────────────────
+
+"""
+    demo_bicone_field(; kwargs...)
+
+Two cones joined at their bases (wide equator at z=H, tips at z=0 and z=2H).
+Hot gas flows outside the bicone solid.
+Entry = bottom tip (z ≈ 0), exit = top tip (z ≈ 2H).
+Channels spiral around the bicone from one tip to the other.
+"""
+function demo_bicone_field(;
+        R               = 20f0,
+        H               = 25f0,    # half-height (each cone is H tall)
+        d               =  2f0,
+        cap_h           =  5f0,
+        n_ch            = 20,
+        resolution      = 1.0f0,
+        progress_weight = 0.1f0,
+        spiral_dir      = 1f0,
+        path_method     = :field)
+
+    resolution = Float32(resolution)
+    H          = Float32(H)
+    println("\n══ Bicone field coverage ══\n")
+
+    # Proper bicone SDF — no base-cap singularity.
+    # In (r,z) space the bicone is a diamond with vertices (0,0),(R,H),(0,2H).
+    # The 4 half-plane inequalities define the interior; max of their signed
+    # distances gives the correct SDF (negative inside, positive outside).
+    L  = sqrt(R^2 + H^2)
+    bicone_sdf = let R=R, H=H, L=L
+        function(p::Vec3)
+            r    = sqrt(p[1]^2 + p[2]^2)
+            z    = Float32(p[3])
+            # signed distance to each bounding half-plane (< 0 inside)
+            d_bot = (r * H - z         * R) / L   # bottom slant
+            d_top = (r * H - (2f0*H-z) * R) / L   # top slant
+            max(d_bot, d_top, -z, z - 2f0*H)
+        end
+    end
+
+    bicone_hot   = p -> -bicone_sdf(p)   # > 0 in solid (metal), < 0 outside (hot zone)
+    bicone_solid = p ->  bicone_sdf(p)   # < 0 in metal (allowed), >= 0 outside (excluded)
+
+    # Entry: near bottom tip (z < cap_h)
+    entry_fn = p ->  p[3] - cap_h
+    # Exit: near top tip (z > 2H - cap_h)
+    exit_fn  = p -> -(p[3] - (2f0*H - cap_h))
+
+    pad      = R + 3f0
+    bbox_min = Vec3(-pad, -pad,         -3f0)
+    bbox_max = Vec3( pad,  pad, 2f0*H + 3f0)
+
+    sol = solve(CoolingProblem(
+        2e-5, 293.0, 50_000.0, bicone_hot;
+        solid            = bicone_solid,
+        channel_depth_mm = Float64(d),
+        channel_d_mm     = 1.5,
+        fluid            = LOX,
+        n_channels       = n_ch,
+        entry_zone       = entry_fn,
+        exit_zone        = exit_fn,
+        bbox_min         = bbox_min,
+        bbox_max         = bbox_max,
+        resolution       = resolution,
+        path_method      = path_method,
+        spiral_strength  = Float64(progress_weight),
+        spiral_dir       = Float64(spiral_dir)))
+
+    println(sol)
+    render_all(sol; prefix="bicone_$(path_method)", resolution=resolution)
+    return sol
+end
+
+# ─────────────────────────────────────────────────────────────
+# Note: demo_cone_voronoi removed — :voronoi path method deleted (see harmonic_paths.jl)
 
 # ─────────────────────────────────────────────────────────────
 # ── Template — copy to add a new problem ─────────────────────

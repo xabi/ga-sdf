@@ -97,6 +97,57 @@ Returns a new grid; the input is not modified.
 offset(grid::Array{Float32,3}, δ::Float32) = grid .- δ
 offset(grid::Array{Float32,3}, δ::Real)    = offset(grid, Float32(δ))
 
+"""
+    carve_channels!(solid_grid, ch_grid, xs, ys, zs, paths, r_mm)
+
+Voxel-space boolean subtraction of cylindrical channels from a solid voxel grid.
+
+For each path segment (capsule), iterates only over voxels in its local bounding box.
+Voxels within radius `r_mm` of a segment are updated:
+- `solid_grid[i,j,k] = max(val, r_mm - dist)` → carves the channel from the solid.
+- `ch_grid[i,j,k]    = min(val, dist - r_mm)` → builds the channel tube (negative inside).
+
+Both grids are modified in-place. Initialize `ch_grid` to +1f0 before calling.
+"""
+function carve_channels!(solid_grid::Array{Float32,3},
+                         ch_grid::Array{Float32,3},
+                         xs, ys, zs,
+                         paths::Vector{Vector{Vec3}},
+                         r_mm::Float32)
+    nx, ny, nz = size(solid_grid)
+    for path in paths
+        for seg in 1:(length(path) - 1)
+            a   = path[seg]
+            b   = path[seg + 1]
+            ab  = b - a
+            ab2 = dot(ab, ab)
+
+            lo = Vec3(min(a[1], b[1]) - r_mm, min(a[2], b[2]) - r_mm, min(a[3], b[3]) - r_mm)
+            hi = Vec3(max(a[1], b[1]) + r_mm, max(a[2], b[2]) + r_mm, max(a[3], b[3]) + r_mm)
+
+            i0 = max(1, searchsortedfirst(xs, lo[1]))
+            i1 = min(nx, searchsortedlast(xs, hi[1]))
+            j0 = max(1, searchsortedfirst(ys, lo[2]))
+            j1 = min(ny, searchsortedlast(ys, hi[2]))
+            k0 = max(1, searchsortedfirst(zs, lo[3]))
+            k1 = min(nz, searchsortedlast(zs, hi[3]))
+
+            for k in k0:k1, j in j0:j1, i in i0:i1
+                p    = Vec3(xs[i], ys[j], zs[k])
+                t    = ab2 > 1f-12 ? clamp(dot(p - a, ab) / ab2, 0f0, 1f0) : 0f0
+                dist = norm(p - a - t * ab)
+                if dist < r_mm
+                    sval = @inbounds solid_grid[i, j, k]
+                    @inbounds solid_grid[i, j, k] = max(sval, r_mm - dist)
+                    if sval < 0f0   # only mark channel voxels that were inside the solid
+                        @inbounds ch_grid[i, j, k] = min(ch_grid[i, j, k], dist - r_mm)
+                    end
+                end
+            end
+        end
+    end
+end
+
 # ─────────────────────────────────────────────────────────────
 # BACKENDS
 # ─────────────────────────────────────────────────────────────

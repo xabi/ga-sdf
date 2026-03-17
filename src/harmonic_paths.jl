@@ -598,50 +598,46 @@ function surface_coverage_paths(
 end
 
 # ─────────────────────────────────────────────────────────────
-# FIELD COVERAGE — continuous multi-field integration
+# FIELD COVERAGE — iso-contour following with exit drift
 # ─────────────────────────────────────────────────────────────
 
 """
     field_coverage_paths(hot_surface_sdf, entry_sdf, exit_sdf, n_channels;
                          channel_depth, channel_d, bbox_min, bbox_max,
                          resolution, solid_sdf,
-                         progress_weight, n_steps)
+                         progress_weight, spiral_dir, n_steps)
     -> Vector{Vector{Vec3}}
 
-Surface coverage via simultaneous integration of three vector fields:
+Vector-field surface coverage using iso-contour following with exit drift.
 
-  1. **∇(hot_surface_sdf)** — surface normal.  Used to project the velocity
-     onto the tangent plane (constrains every channel to its iso-depth shell)
-     and to re-project onto the iso-surface after each step.
+At each point:
+  n  = ∇SDF / |∇SDF|                 (surface normal)
+  d  = project(∇φ, tangent plane)     (toward exit, on surface)
+  l  = spiral_dir * cross(n, d)       (along φ iso-contour, on surface)
+  v  = normalize(l + progress_weight * d)
 
-  2. **∇φ** (harmonic map, entry→exit) — progress toward the exit.
-     Weighted by `progress_weight` (small) so channels advance as little as
-     possible, spreading laterally first.
+`l` keeps each path along an iso-contour of φ (neither climbing nor
+descending), giving maximum lateral coverage before advancing.
+`progress_weight * d` is the small drift that eventually carries each
+path to the exit.  `spiral_dir` = ±1 flips the rotation direction.
 
-  3. **Repulsion** from other channels — exponential falloff with radius
-     `channel_d`.  Keeps channels separated and drives lateral coverage.
-     Repulsion is disabled for a channel once it reaches the exit zone
-     (φ ≥ exit_threshold), so converging channels near the tip don't
-     push each other away.
-
-At each RK4 sub-step the combined velocity is projected onto the tangent
-plane of the SDF iso-surface, then the point is snapped back to the
-`channel_depth` iso-surface.
+Seeds are placed evenly (by azimuthal angle) along the entry frontier.
+Channels are integrated independently — no inter-channel coupling.
 """
 function field_coverage_paths(
     hot_surface_sdf,
     entry_sdf,
     exit_sdf,
     n_channels  :: Int;
-    channel_depth   :: Float32,
-    channel_d       :: Float32,
-    bbox_min        :: Vec3,
-    bbox_max        :: Vec3,
-    resolution      :: Float32 = 1.0f0,
-    solid_sdf              = nothing,
-    progress_weight    :: Float32 = 0.15f0,
-    repulsion_strength :: Float32 = 1.0f0,
-    n_steps            :: Int     = 8_000,
+    channel_depth    :: Float32,
+    channel_d        :: Float32,
+    bbox_min         :: Vec3,
+    bbox_max         :: Vec3,
+    resolution       :: Float32 = 1.0f0,
+    solid_sdf               = nothing,
+    progress_weight  :: Float32 = 0.15f0,
+    spiral_dir       :: Float32 = 1.0f0,
+    n_steps          :: Int     = 8_000,
 )
     println("=== Field coverage paths ===")
 
@@ -676,99 +672,95 @@ function field_coverage_paths(
     φ = harmonic_map(mask, entry_mask, exit_mask)
 
     # ── 2. Seed entry frontier, project onto iso-surface ─────────────────────
-    starts   = _sample_entry_points(entry_mask, mask, xs, ys, zs, n_channels)
-    sdf_eps  = max(resolution * 0.5f0, 0.2f0)
-    starts   = [_project_to_level!(hot_surface_sdf, p, channel_depth, sdf_eps; iters=4)
-                for p in starts]
-    n_ch     = length(starts)
+    starts  = _sample_entry_points(entry_mask, mask, xs, ys, zs, n_channels)
+    sdf_eps = max(resolution * 0.5f0, 0.2f0)
+    starts  = [_project_to_level!(hot_surface_sdf, p, channel_depth, sdf_eps; iters=4)
+               for p in starts]
+    n_ch = length(starts)
 
-    # ── 3. Helper: project v onto tangent plane of hot_surface_sdf at p ──────
-    function project_tangent(p::Vec3, v::Vec3)
-        n  = _sdf_grad(hot_surface_sdf, p, sdf_eps)
-        n2 = dot(n, n)
-        n2 < 1f-12 && return v
-        v - (dot(v, n) / n2) * n
+    # ── 3. Velocity: iso-contour following + exit drift (pw = per-path adaptive)
+    sd = spiral_dir
+
+    function velocity(p::Vec3, pw_local::Float32)
+        # Surface normal
+        sn  = _sdf_grad(hot_surface_sdf, p, sdf_eps)
+        sn2 = dot(sn, sn)
+        sn2 < 1f-12 && return Vec3(0f0, 0f0, 0f0)
+        n = sn / sqrt(sn2)
+
+        # ∇φ projected onto tangent plane
+        g  = _grad_at(φ, xs, ys, zs, p)
+        gv = Vec3(Float32(g[1]), Float32(g[2]), Float32(g[3]))
+        d  = gv - dot(gv, n) * n
+        dn = norm(d)
+        dn < 1f-10 && return Vec3(0f0, 0f0, 0f0)
+        d = d / dn
+
+        # Lateral: cross(n, d) → follows iso-contour of φ on the surface
+        l = sd * Vec3(n[2]*d[3] - n[3]*d[2],
+                      n[3]*d[1] - n[1]*d[3],
+                      n[1]*d[2] - n[2]*d[1])
+
+        v  = l + pw_local * d
+        vn = norm(v)
+        vn < 1f-10 ? Vec3(0f0, 0f0, 0f0) : v / vn
     end
 
-    # Repulsion from a set of positions — exponential falloff, cutoff at 3·d
-    function repulsion(p::Vec3, others)
-        f = Vec3(0f0, 0f0, 0f0)
-        for q in others
-            dv   = p - q
-            dist = norm(dv)
-            dist < 1f-6 || dist > 3f0 * channel_d && continue
-            f   += (dv / dist) * repulsion_strength * exp(-dist / channel_d)
-        end
-        f
-    end
+    # ── 4. Independent RK4 integration with adaptive progress weight ──────────
+    dt           = resolution * 0.4f0
+    pos          = copy(starts)
+    paths        = [[p] for p in starts]
+    done         = falses(n_ch)
+    exit_thr     = 0.95f0
+    max_pts      = n_steps   # outer loop is the sole length limit
+    target_depth = channel_depth + shell_half * 0.3f0
 
-    # ── 4. Simultaneous RK4 integration ──────────────────────────────────────
-    dt        = resolution * 0.4f0
-    pos       = copy(starts)
-    paths     = [[p] for p in starts]
-    done      = falses(n_ch)
-    exit_thr  = 0.92f0
-
-    # Max sensible path length: 4× the bbox diagonal / dt
-    max_pts = round(Int, 4f0 * norm(bbox_max - bbox_min) / dt)
+    # Adaptive pw: boost x1.5 when stagnating, recover toward base when progressing.
+    # Cap at 0.5 to avoid RK4 steps overshooting outside the shell.
+    pw_eff       = fill(progress_weight, n_ch)
+    φ_check      = fill(0f0, n_ch)   # φ snapshot at last stall check
+    stall_every  = max(50, n_steps ÷ 100)   # check interval (steps)
+    pw_max       = 0.5f0
 
     for step in 1:n_steps
         all(done) && break
 
-        φ_cur = [_φ_at(φ, xs, ys, zs, pos[i]) for i in 1:n_ch]
+        # Stall check: every stall_every steps, compare φ progress
+        if step % stall_every == 0
+            for i in 1:n_ch
+                done[i] && continue
+                φi = _φ_at(φ, xs, ys, zs, pos[i])
+                φi = isnan(φi) ? 0f0 : Float32(φi)
+                if φi - φ_check[i] < 0.01f0          # less than 1% progress → stalling
+                    pw_eff[i] = min(pw_max, pw_eff[i] * 1.5f0)
+                else                                   # good progress → relax toward base
+                    pw_eff[i] = max(progress_weight, pw_eff[i] * 0.8f0)
+                end
+                φ_check[i] = φi
+            end
+        end
 
         for i in 1:n_ch
             done[i] && continue
-            φi = Float32(isnan(φ_cur[i]) ? 0.0 : φ_cur[i])
+            φi = _φ_at(φ, xs, ys, zs, pos[i])
+            φi = isnan(φi) ? 0f0 : Float32(φi)
             (φi >= exit_thr || length(paths[i]) >= max_pts) && (done[i] = true; continue)
 
-            # Repulsion fades as the channel approaches the exit:
-            # full at φ=0, zero at φ=exit_thr.  Channels near the apex
-            # can converge freely without blocking each other.
-            rep_scale = repulsion_strength * max(0f0, 1f0 - φi / exit_thr)
-
-            active_pos = [pos[j] for j in 1:n_ch if j != i && φ_cur[j] < exit_thr]
-
-            function velocity(p::Vec3)
-                rep  = repulsion(p, active_pos) * rep_scale
-                prog = let g = _grad_at(φ, xs, ys, zs, p)
-                           Vec3(Float32(g[1]), Float32(g[2]), Float32(g[3]))
-                       end
-                # Project both onto surface tangent plane
-                rep_t  = project_tangent(p, rep)
-                prog_t = project_tangent(p, prog)
-                # Remove any anti-progress component from repulsion:
-                # repulsion can only be lateral, never opposing ∇φ.
-                prog_n = norm(prog_t)
-                if prog_n > 1f-10
-                    pd = prog_t / prog_n
-                    rep_t = rep_t - min(0f0, dot(rep_t, pd)) * pd
-                end
-                v = rep_t + progress_weight * prog_t
-                n = norm(v)
-                n < 1f-10 ? Vec3(0f0,0f0,0f0) : v / n
-            end
-
-            k1 = velocity(pos[i])
-            k2 = velocity(pos[i] + 0.5f0*dt*k1)
-            k3 = velocity(pos[i] + 0.5f0*dt*k2)
-            k4 = velocity(pos[i] +       dt*k3)
+            k1 = velocity(pos[i], pw_eff[i])
+            k2 = velocity(pos[i] + 0.5f0*dt*k1, pw_eff[i])
+            k3 = velocity(pos[i] + 0.5f0*dt*k2, pw_eff[i])
+            k4 = velocity(pos[i] +       dt*k3,  pw_eff[i])
             p_new = pos[i] + (dt/6f0)*(k1 + 2f0*k2 + 2f0*k3 + k4)
 
-            # Project onto iso-surface, staying slightly inside the shell.
-            target_depth = channel_depth + shell_half * 0.3f0
             p_new = _project_to_level!(hot_surface_sdf, p_new, target_depth, sdf_eps)
             φ_new = _φ_at(φ, xs, ys, zs, p_new)
 
-            # If projection leaves the shell, back off with smaller sub-steps
             if isnan(φ_new)
                 for scale in (0.5f0, 0.25f0, 0.1f0)
                     p_try = pos[i] + scale * (p_new - pos[i])
                     p_try = _project_to_level!(hot_surface_sdf, p_try, target_depth, sdf_eps)
                     φ_try = _φ_at(φ, xs, ys, zs, p_try)
-                    if !isnan(φ_try)
-                        p_new = p_try; φ_new = φ_try; break
-                    end
+                    if !isnan(φ_try); p_new = p_try; φ_new = φ_try; break; end
                 end
                 isnan(φ_new) && continue
             end
@@ -778,10 +770,9 @@ function field_coverage_paths(
         end
     end
 
-    valid = filter(p -> length(p) >= 2, paths)
-    φ_final = [round(_φ_at(φ, xs, ys, zs, p[end]), digits=3) for p in valid]
-    println("Paths: $(length(valid))  steps: $(join(length.(valid), ", "))")
-    println("φ final: $(join(φ_final, ", "))")
+    valid   = filter(p -> length(p) >= 2, paths)
+    φ_final = [round(Float64(_φ_at(φ, xs, ys, zs, p[end])), digits=3) for p in valid]
+    println("Paths: $(length(valid))  φ_final: $(join(φ_final, ", "))")
     return valid
 end
 
@@ -789,6 +780,14 @@ end
 # VORONOI SURFACE COVERAGE
 # ─────────────────────────────────────────────────────────────
 
+# Note: voronoi_coverage_paths was removed — BFS Voronoi growth on thin shell,
+# disjoint territory per channel.  Produced too few paths on non-convex geometries
+# (e.g. bicone tips) because Poisson-disk seeding was limited by the narrow entry zone.
+
+# The remaining active path methods are :field (harmonic iso-contour) and
+# :surface_revolution (parametric helix).
+
+#=
 """
     voronoi_coverage_paths(hot_surface_sdf, entry_sdf, exit_sdf, n_channels;
                            channel_depth, channel_d, bbox_min, bbox_max,
@@ -834,7 +833,9 @@ function voronoi_coverage_paths(
     println("=== Voronoi surface coverage ===")
 
     # ── 1. Build shell mask ───────────────────────────────────────────────────
-    shell_half = max(channel_d * 0.6f0, resolution * 1.1f0)
+    # One-voxel-thick iso-surface: reduces the 3D volume to a 2D surface,
+    # which makes the BFS geodesic and much faster.
+    shell_half = resolution * 0.55f0
     shell_sdf  = if solid_sdf !== nothing
         let d = channel_depth, r = shell_half, sol = solid_sdf
             p -> Float32(sol(p)) >= 0f0 ? 1f0 :
@@ -856,9 +857,15 @@ function voronoi_coverage_paths(
     entry_mask = BitArray((ge .< 0) .& mask)
     exit_mask  = BitArray((gx .< 0) .& mask)
 
-    count(mask)       == 0 && error("Shell is empty — check hot_surface_sdf / channel_depth")
-    count(entry_mask) == 0 && error("Entry zone is empty inside shell")
-    count(exit_mask)  == 0 && error("Exit  zone is empty inside shell")
+    count(mask) == 0 && error("Shell is empty — check hot_surface_sdf / channel_depth")
+
+    # Dilate entry/exit masks so the thin iso-surface always has some overlap
+    # (the one-voxel shell may not intersect the entry/exit SDF boundary exactly)
+    entry_mask = _dilate_mask(entry_mask, mask, 3)
+    exit_mask  = _dilate_mask(exit_mask,  mask, 3)
+
+    count(entry_mask) == 0 && error("Entry zone is empty inside shell (after dilation)")
+    count(exit_mask)  == 0 && error("Exit  zone is empty inside shell (after dilation)")
     println("Shell voxels : $(count(mask))   Entry : $(count(entry_mask))   Exit : $(count(exit_mask))")
 
     N6 = ((1,0,0),(-1,0,0),(0,1,0),(0,-1,0),(0,0,1),(0,0,-1))
@@ -1022,6 +1029,7 @@ function _poisson_disk_3d(points::Vector{Vec3}, d::Float32; n_max::Int=typemax(I
     end
     result
 end
+=#
 
 # ─────────────────────────────────────────────────────────────
 # SDF GENERATION FROM PATHS
@@ -1044,19 +1052,3 @@ function channels_sdf(paths::Vector{Vector{Vec3}}, radius::Real)
     return p -> mapreduce(f -> f(p), sdf_union, fns)
 end
 
-"""
-    apply_channels(volume_sdf, paths, radius) -> Function (p::Vec3 -> Float32)
-
-Subtract cooling channels from `volume_sdf`.
-Returns a new SDF function ready to voxelize/export.
-
-## Example
-```julia
-vol_with_channels = apply_channels(vol, paths, 1.5)
-grid, xs, ys, zs  = voxelize(vol_with_channels, bbox_min, bbox_max, 0.3f0)
-```
-"""
-function apply_channels(volume_sdf, paths::Vector{Vector{Vec3}}, radius::Real)
-    ch = channels_sdf(paths, radius)
-    return p -> sdf_subtract(volume_sdf(p), ch(p))
-end
