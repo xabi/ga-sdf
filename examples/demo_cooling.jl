@@ -15,18 +15,20 @@ include(joinpath(@__DIR__, "..", "cem", "cem_framework.jl"))
 # Helpers
 # ─────────────────────────────────────────────────────────────
 
-"""Render both the cooled solid and the channels alone."""
+const OUTPUT_DIR = joinpath(@__DIR__, "..", "output")
+
+"""Render both the cooled solid and the channels alone into output/."""
 function render_all(sol::CoolingSolution; prefix="out", resolution=0.5f0)
     resolution = Float32(resolution)
+    mkpath(OUTPUT_DIR)
     render(sol;
-           output     = "$(prefix)_solid.stl",
+           output     = joinpath(OUTPUT_DIR, "$(prefix)_solid.stl"),
            resolution = resolution,
            use_gpu    = false)
 
-    # Channels alone (easier to inspect in slicer)
     (bmin, bmax) = bbox(sol)
     grid, xs, ys, zs = voxelize(sol._channel_sdf, bmin, bmax, resolution; use_gpu=false)
-    _export_stl(grid, xs, ys, zs, "$(prefix)_channels.stl")
+    _export_stl(grid, xs, ys, zs, joinpath(OUTPUT_DIR, "$(prefix)_channels.stl"))
 end
 
 # ─────────────────────────────────────────────────────────────
@@ -287,12 +289,13 @@ function demo_cone(;
 
     # ── Render ────────────────────────────────────────────────
     println("\nRendering combined solid...")
+    mkpath(OUTPUT_DIR)
     grid, xs, ys, zs = voxelize(combined_sdf, bbox_min, bbox_max, resolution; use_gpu=false)
-    _export_stl(grid, xs, ys, zs, "cone_cooling_solid.stl")
+    _export_stl(grid, xs, ys, zs, joinpath(OUTPUT_DIR, "cone_cooling_solid.stl"))
 
     all_ch_sdf = p -> sdf_union(surface_sol._channel_sdf(p), tube_ch(p))
     grid2, xs2, ys2, zs2 = voxelize(all_ch_sdf, bbox_min, bbox_max, resolution; use_gpu=false)
-    _export_stl(grid2, xs2, ys2, zs2, "cone_cooling_channels.stl")
+    _export_stl(grid2, xs2, ys2, zs2, joinpath(OUTPUT_DIR, "cone_cooling_channels.stl"))
 
     return surface_sol
 end
