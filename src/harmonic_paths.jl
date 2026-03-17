@@ -745,16 +745,19 @@ function voronoi_coverage_paths(
                 done[id] = true; continue
             end
 
-            # Find free neighbour with smallest dist (prefer lateral/downhill first)
+            # Prefer the free neighbour with MAXIMUM dist (lateral / same altitude first).
+            # This spreads each channel sideways before ascending toward the exit,
+            # producing serpentine coverage rather than direct meridional paths.
+            # The channel is only forced toward the exit when all lateral cells are claimed.
             best_nb   = nothing
-            best_dist = typemax(Int32)
+            best_dist = Int32(-1)
             for (di,dj,dk) in N6
                 ii,jj,kk = i+di, j+dj, k+dk
                 1<=ii<=nx && 1<=jj<=ny && 1<=kk<=nz || continue
                 mask[ii,jj,kk]    || continue
                 claimed[ii,jj,kk] == 0 || continue
                 d = dist[ii,jj,kk]
-                d < best_dist && (best_dist = d; best_nb = (ii,jj,kk))
+                d > best_dist && (best_dist = d; best_nb = (ii,jj,kk))
             end
 
             if best_nb !== nothing
@@ -763,12 +766,12 @@ function voronoi_coverage_paths(
                 push!(path_voxels[id], best_nb)
                 tips[id] = best_nb
             else
-                # Blocked: scan own cells from tip backward to find one
-                # adjacent to a free cell with maximum dist (closest to exit)
+                # Blocked: scan ALL own cells to find the free neighbour closest to
+                # the exit (minimum dist).  This resumes growth from the most
+                # advanced frontier that still has unclaimed space next to it.
                 rescue_nb   = nothing
-                rescue_dist = -1
-                rescue_from = nothing
-                for own in reverse(path_voxels[id])
+                rescue_dist = typemax(Int32)
+                for own in path_voxels[id]
                     oi, oj, ok = own
                     for (di,dj,dk) in N6
                         ii,jj,kk = oi+di, oj+dj, ok+dk
@@ -776,14 +779,11 @@ function voronoi_coverage_paths(
                         mask[ii,jj,kk]    || continue
                         claimed[ii,jj,kk] == 0 || continue
                         d = dist[ii,jj,kk]
-                        # prefer the free cell closest to exit (smallest BFS dist)
-                        if d < rescue_dist || rescue_nb === nothing
+                        if d < rescue_dist
                             rescue_dist = d
                             rescue_nb   = (ii,jj,kk)
-                            rescue_from = own
                         end
                     end
-                    rescue_nb !== nothing && break  # stop at first own-cell with a free neighbour
                 end
 
                 if rescue_nb !== nothing
