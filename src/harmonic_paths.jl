@@ -598,6 +598,166 @@ function surface_coverage_paths(
 end
 
 # ─────────────────────────────────────────────────────────────
+# FIELD COVERAGE — continuous multi-field integration
+# ─────────────────────────────────────────────────────────────
+
+"""
+    field_coverage_paths(hot_surface_sdf, entry_sdf, exit_sdf, n_channels;
+                         channel_depth, channel_d, bbox_min, bbox_max,
+                         resolution, solid_sdf,
+                         progress_weight, n_steps)
+    -> Vector{Vector{Vec3}}
+
+Surface coverage via simultaneous integration of three vector fields:
+
+  1. **∇(hot_surface_sdf)** — surface normal.  Used to project the velocity
+     onto the tangent plane (constrains every channel to its iso-depth shell)
+     and to re-project onto the iso-surface after each step.
+
+  2. **∇φ** (harmonic map, entry→exit) — progress toward the exit.
+     Weighted by `progress_weight` (small) so channels advance as little as
+     possible, spreading laterally first.
+
+  3. **Repulsion** from other channels — exponential falloff with radius
+     `channel_d`.  Keeps channels separated and drives lateral coverage.
+     Repulsion is disabled for a channel once it reaches the exit zone
+     (φ ≥ exit_threshold), so converging channels near the tip don't
+     push each other away.
+
+At each RK4 sub-step the combined velocity is projected onto the tangent
+plane of the SDF iso-surface, then the point is snapped back to the
+`channel_depth` iso-surface.
+"""
+function field_coverage_paths(
+    hot_surface_sdf,
+    entry_sdf,
+    exit_sdf,
+    n_channels  :: Int;
+    channel_depth   :: Float32,
+    channel_d       :: Float32,
+    bbox_min        :: Vec3,
+    bbox_max        :: Vec3,
+    resolution      :: Float32 = 1.0f0,
+    solid_sdf              = nothing,
+    progress_weight :: Float32 = 0.15f0,
+    n_steps         :: Int     = 8_000,
+)
+    println("=== Field coverage paths ===")
+
+    # ── 1. Shell mask + harmonic map ─────────────────────────────────────────
+    shell_half = max(channel_d * 0.6f0, resolution * 1.1f0)
+    shell_sdf  = if solid_sdf !== nothing
+        let d = channel_depth, r = shell_half, sol = solid_sdf
+            p -> Float32(sol(p)) >= 0f0 ? 1f0 :
+                 abs(Float32(hot_surface_sdf(p)) - d) - r
+        end
+    else
+        let d = channel_depth, r = shell_half
+            p -> abs(Float32(hot_surface_sdf(p)) - d) - r
+        end
+    end
+
+    println("Voxelizing shell...")
+    gv, xs, ys, zs = voxelize(shell_sdf, bbox_min, bbox_max, resolution, use_gpu=false)
+    ge, _,  _,  _  = voxelize(entry_sdf, bbox_min, bbox_max, resolution, use_gpu=false)
+    gx, _,  _,  _  = voxelize(exit_sdf,  bbox_min, bbox_max, resolution, use_gpu=false)
+
+    mask       = BitArray(gv .< 0)
+    entry_mask = BitArray((ge .< 0) .& mask)
+    exit_mask  = BitArray((gx .< 0) .& mask)
+
+    count(mask)       == 0 && error("Shell is empty")
+    count(entry_mask) == 0 && error("Entry zone is empty inside shell")
+    count(exit_mask)  == 0 && error("Exit zone is empty inside shell")
+    println("Shell: $(count(mask)) vox   Entry: $(count(entry_mask))   Exit: $(count(exit_mask))")
+
+    println("Solving Laplace ∇²φ = 0...")
+    φ = harmonic_map(mask, entry_mask, exit_mask)
+
+    # ── 2. Seed entry frontier, project onto iso-surface ─────────────────────
+    starts   = _sample_entry_points(entry_mask, mask, xs, ys, zs, n_channels)
+    sdf_eps  = max(resolution * 0.5f0, 0.2f0)
+    starts   = [_project_to_level!(hot_surface_sdf, p, channel_depth, sdf_eps; iters=4)
+                for p in starts]
+    n_ch     = length(starts)
+
+    # ── 3. Helper: project v onto tangent plane of hot_surface_sdf at p ──────
+    function project_tangent(p::Vec3, v::Vec3)
+        n  = _sdf_grad(hot_surface_sdf, p, sdf_eps)
+        n2 = dot(n, n)
+        n2 < 1f-12 && return v
+        v - (dot(v, n) / n2) * n
+    end
+
+    # Repulsion from a set of positions — exponential falloff, cutoff at 3·d
+    function repulsion(p::Vec3, others)
+        f = Vec3(0f0, 0f0, 0f0)
+        for q in others
+            dv   = p - q
+            dist = norm(dv)
+            dist < 1f-6 || dist > 3f0 * channel_d && continue
+            f   += (dv / dist) * exp(-dist / channel_d)
+        end
+        f
+    end
+
+    # ── 4. Simultaneous RK4 integration ──────────────────────────────────────
+    dt        = resolution * 0.4f0
+    pos       = copy(starts)
+    paths     = [[p] for p in starts]
+    done      = falses(n_ch)
+    exit_thr  = 0.95f0
+
+    for step in 1:n_steps
+        all(done) && break
+
+        # Pre-compute φ at each tip
+        φ_cur = [_φ_at(φ, xs, ys, zs, pos[i]) for i in 1:n_ch]
+
+        for i in 1:n_ch
+            done[i] && continue
+            φi = Float32(isnan(φ_cur[i]) ? 0.0 : φ_cur[i])
+            φi >= exit_thr && (done[i] = true; continue)
+
+            # Channels that have reached exit don't contribute repulsion
+            active_pos = [pos[j] for j in 1:n_ch if j != i && φ_cur[j] < exit_thr]
+
+            function velocity(p::Vec3)
+                rep  = repulsion(p, active_pos)
+                prog = let g = _grad_at(φ, xs, ys, zs, p)
+                           Vec3(Float32(g[1]), Float32(g[2]), Float32(g[3]))
+                       end
+                v    = rep + progress_weight * prog
+                v    = project_tangent(p, v)
+                n    = norm(v)
+                n < 1f-10 ? Vec3(0f0,0f0,0f0) : v / n
+            end
+
+            # RK4
+            k1 = velocity(pos[i])
+            k2 = velocity(pos[i] + 0.5f0*dt*k1)
+            k3 = velocity(pos[i] + 0.5f0*dt*k2)
+            k4 = velocity(pos[i] +       dt*k3)
+            p_new = pos[i] + (dt/6f0)*(k1 + 2f0*k2 + 2f0*k3 + k4)
+
+            # Snap back onto iso-surface
+            p_new = _project_to_level!(hot_surface_sdf, p_new, channel_depth, sdf_eps)
+
+            # Bounds check
+            φ_new = _φ_at(φ, xs, ys, zs, p_new)
+            isnan(φ_new) && continue
+
+            pos[i] = p_new
+            push!(paths[i], p_new)
+        end
+    end
+
+    valid = filter(p -> length(p) >= 2, paths)
+    println("Paths: $(length(valid))  steps each: $(join(length.(valid), ", "))")
+    return valid
+end
+
+# ─────────────────────────────────────────────────────────────
 # VORONOI SURFACE COVERAGE
 # ─────────────────────────────────────────────────────────────
 
