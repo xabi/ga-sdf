@@ -639,8 +639,9 @@ function field_coverage_paths(
     bbox_max        :: Vec3,
     resolution      :: Float32 = 1.0f0,
     solid_sdf              = nothing,
-    progress_weight :: Float32 = 0.15f0,
-    n_steps         :: Int     = 8_000,
+    progress_weight    :: Float32 = 0.15f0,
+    repulsion_strength :: Float32 = 1.0f0,
+    n_steps            :: Int     = 8_000,
 )
     println("=== Field coverage paths ===")
 
@@ -696,7 +697,7 @@ function field_coverage_paths(
             dv   = p - q
             dist = norm(dv)
             dist < 1f-6 || dist > 3f0 * channel_d && continue
-            f   += (dv / dist) * exp(-dist / channel_d)
+            f   += (dv / dist) * repulsion_strength * exp(-dist / channel_d)
         end
         f
     end
@@ -706,46 +707,71 @@ function field_coverage_paths(
     pos       = copy(starts)
     paths     = [[p] for p in starts]
     done      = falses(n_ch)
-    exit_thr  = 0.95f0
+    exit_thr  = 0.92f0
+
+    # Max sensible path length: 4× the bbox diagonal / dt
+    max_pts = round(Int, 4f0 * norm(bbox_max - bbox_min) / dt)
 
     for step in 1:n_steps
         all(done) && break
 
-        # Pre-compute φ at each tip
         φ_cur = [_φ_at(φ, xs, ys, zs, pos[i]) for i in 1:n_ch]
 
         for i in 1:n_ch
             done[i] && continue
             φi = Float32(isnan(φ_cur[i]) ? 0.0 : φ_cur[i])
-            φi >= exit_thr && (done[i] = true; continue)
+            (φi >= exit_thr || length(paths[i]) >= max_pts) && (done[i] = true; continue)
 
-            # Channels that have reached exit don't contribute repulsion
+            # Repulsion fades as the channel approaches the exit:
+            # full at φ=0, zero at φ=exit_thr.  Channels near the apex
+            # can converge freely without blocking each other.
+            rep_scale = repulsion_strength * max(0f0, 1f0 - φi / exit_thr)
+
             active_pos = [pos[j] for j in 1:n_ch if j != i && φ_cur[j] < exit_thr]
 
             function velocity(p::Vec3)
-                rep  = repulsion(p, active_pos)
+                rep  = repulsion(p, active_pos) * rep_scale
                 prog = let g = _grad_at(φ, xs, ys, zs, p)
                            Vec3(Float32(g[1]), Float32(g[2]), Float32(g[3]))
                        end
-                v    = rep + progress_weight * prog
-                v    = project_tangent(p, v)
-                n    = norm(v)
+                # Project both onto surface tangent plane
+                rep_t  = project_tangent(p, rep)
+                prog_t = project_tangent(p, prog)
+                # Remove any anti-progress component from repulsion:
+                # repulsion can only be lateral, never opposing ∇φ.
+                prog_n = norm(prog_t)
+                if prog_n > 1f-10
+                    pd = prog_t / prog_n
+                    rep_t = rep_t - min(0f0, dot(rep_t, pd)) * pd
+                end
+                v = rep_t + progress_weight * prog_t
+                n = norm(v)
                 n < 1f-10 ? Vec3(0f0,0f0,0f0) : v / n
             end
 
-            # RK4
             k1 = velocity(pos[i])
             k2 = velocity(pos[i] + 0.5f0*dt*k1)
             k3 = velocity(pos[i] + 0.5f0*dt*k2)
             k4 = velocity(pos[i] +       dt*k3)
             p_new = pos[i] + (dt/6f0)*(k1 + 2f0*k2 + 2f0*k3 + k4)
 
-            # Snap back onto iso-surface
-            p_new = _project_to_level!(hot_surface_sdf, p_new, channel_depth, sdf_eps)
-
-            # Bounds check
+            # Project onto iso-surface, staying slightly inside the shell.
+            target_depth = channel_depth + shell_half * 0.3f0
+            p_new = _project_to_level!(hot_surface_sdf, p_new, target_depth, sdf_eps)
             φ_new = _φ_at(φ, xs, ys, zs, p_new)
-            isnan(φ_new) && continue
+
+            # If projection leaves the shell, back off with smaller sub-steps
+            if isnan(φ_new)
+                for scale in (0.5f0, 0.25f0, 0.1f0)
+                    p_try = pos[i] + scale * (p_new - pos[i])
+                    p_try = _project_to_level!(hot_surface_sdf, p_try, target_depth, sdf_eps)
+                    φ_try = _φ_at(φ, xs, ys, zs, p_try)
+                    if !isnan(φ_try)
+                        p_new = p_try; φ_new = φ_try; break
+                    end
+                end
+                isnan(φ_new) && continue
+            end
 
             pos[i] = p_new
             push!(paths[i], p_new)
@@ -753,7 +779,9 @@ function field_coverage_paths(
     end
 
     valid = filter(p -> length(p) >= 2, paths)
-    println("Paths: $(length(valid))  steps each: $(join(length.(valid), ", "))")
+    φ_final = [round(_φ_at(φ, xs, ys, zs, p[end]), digits=3) for p in valid]
+    println("Paths: $(length(valid))  steps: $(join(length.(valid), ", "))")
+    println("φ final: $(join(φ_final, ", "))")
     return valid
 end
 

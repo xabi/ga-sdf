@@ -567,14 +567,15 @@ function solve(prob::CoolingProblem; verbose::Bool = true)
     elseif prob.path_method === :field
         field_coverage_paths(
             hot_sdf, entry_fn, exit_fn, n_ch;
-            channel_depth   = Float32(prob.channel_depth_mm),
-            channel_d       = Float32(d_mm),
-            bbox_min        = bmin,
-            bbox_max        = bmax,
-            resolution      = prob.resolution,
-            solid_sdf       = solid_fn,
-            progress_weight = Float32(clamp(prob.spiral_strength, 0.05, 0.5)),
-            n_steps         = 8_000)
+            channel_depth      = Float32(prob.channel_depth_mm),
+            channel_d          = Float32(d_mm),
+            bbox_min           = bmin,
+            bbox_max           = bmax,
+            resolution         = prob.resolution,
+            solid_sdf          = solid_fn,
+            progress_weight    = Float32(clamp(prob.spiral_strength, 0.02, 0.5)),
+            repulsion_strength = Float32(max(prob.spiral_dir, 0.1)),
+            n_steps            = 8_000)
     elseif prob.path_method === :voronoi
         voronoi_coverage_paths(
             hot_sdf, entry_fn, exit_fn, n_ch;
