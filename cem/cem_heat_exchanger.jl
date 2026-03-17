@@ -16,7 +16,7 @@
 #    pkg> add Metal   # optional
 # ============================================================
 
-include("voxelizer.jl")    # → ga_sdf.jl + gpu_backend.jl
+include(joinpath(@__DIR__, "..", "src", "voxelizer.jl"))    # → ga_sdf.jl + gpu_backend.jl
 
 using Meshing
 using GeometryBasics
@@ -315,13 +315,16 @@ end
 
 function _run_pipeline(scene_fn, output::String;
                        bbox_min::Vec3, bbox_max::Vec3,
-                       resolution::Float32, use_gpu::Bool)
+                       resolution::Float32, use_gpu::Bool,
+                       tolerance::Float32=0f0)
     println("\n=== SDF → Voxels → Marching Cubes → STL ===")
     println("Volume     : $bbox_min → $bbox_max mm")
     println("Resolution : $resolution mm")
+    tolerance != 0f0 && @printf("Tolerance  : %+.3f mm\n", tolerance)
     t0 = time()
     grid, xs, ys, zs = voxelize(scene_fn, bbox_min, bbox_max, resolution; use_gpu=use_gpu)
     println("Voxelization   : $(round(time()-t0, digits=2))s")
+    tolerance != 0f0 && (grid = offset(grid, tolerance))
     t1 = time()
     _export_stl(grid, xs, ys, zs, output)
     println("Marching Cubes : $(round(time()-t1, digits=2))s")
@@ -355,10 +358,11 @@ render_hx(5000, 1e-4, 50_000, 150)
 ```
 """
 function render_hx(Q_W, flow_m3s, dp_max_Pa, length_mm;
-                   resolution = 0.3,
-                   output     = "hx.stl",
-                   use_gpu    = true,
-                   dT_lm      = 40.0)
+                   resolution    = 0.3,
+                   output        = "hx.stl",
+                   use_gpu       = true,
+                   dT_lm         = 40.0,
+                   tolerance_mm  = 0.0)
 
     params = size_hx(Float64(Q_W), Float64(flow_m3s),
                      Float64(dp_max_Pa), Float64(length_mm);
@@ -409,5 +413,6 @@ function render_hx(Q_W, flow_m3s, dp_max_Pa, length_mm;
         bbox_min   = Vec3(-margin, -margin, -Lh),
         bbox_max   = Vec3( margin,  margin,  Lh),
         resolution = Float32(resolution),
-        use_gpu    = use_gpu)
+        use_gpu    = use_gpu,
+        tolerance  = Float32(tolerance_mm))
 end

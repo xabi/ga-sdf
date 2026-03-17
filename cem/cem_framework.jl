@@ -1,0 +1,736 @@
+# ============================================================
+#  cem_framework.jl — Composable CEM problem/solution framework
+#
+#  Design philosophy:
+#    - Problems  describe *what* to achieve (physical constraints)
+#    - Solutions describe *how*  (dimensions + SDF geometry)
+#    - Solutions can be inputs to other problems (composability)
+#
+#  Usage:
+#    include("cem_framework.jl")
+#
+#    spike_sol   = solve(SpikeProblem(10_000.0, 5e6))
+#    struct_sol  = solve(StructuralProblem(10e6, spike_sol))
+#    # hot_surface: SDF = 0 on hot face, > 0 in wall, < 0 in hot zone
+#    hot_fn      = p -> -geometry_sdf(struct_sol)(p)     # wall material side
+#    cool_sol    = solve(CoolingProblem(1e-4, 300.0, 50_000.0, hot_fn;
+#                        solid=struct_sol, channel_depth_mm=2.0,
+#                        entry_zone=my_entry, exit_zone=my_exit,
+#                        bbox_min=bmin, bbox_max=bmax))
+#    in_mani     = solve(ManifoldProblem(:distribute, 1e-4, Vec3(0,0,200), cool_sol))
+#    out_mani    = solve(ManifoldProblem(:collect,    1e-4, Vec3(0,0,-10), cool_sol))
+#
+#    render(cool_sol; output="cooled_spike.stl", resolution=0.4f0)
+# ============================================================
+
+include(joinpath(@__DIR__, "..", "src", "harmonic_paths.jl"))     # → voxelizer.jl → ga_sdf.jl
+using Printf
+using Statistics: mean
+using Meshing
+using GeometryBasics
+using FileIO
+using MeshIO
+
+# ─────────────────────────────────────────────────────────────
+# ABSTRACT ROOTS
+# ─────────────────────────────────────────────────────────────
+
+abstract type CEMProblem  end
+abstract type CEMSolution end
+
+# ─────────────────────────────────────────────────────────────
+# SOLUTION PROTOCOL
+#
+# Every CEMSolution is expected to implement these functions.
+# Fallbacks return `nothing`; downstream solvers check and error.
+# ─────────────────────────────────────────────────────────────
+
+"""
+    geometry_sdf(sol) → p::Vec3 → Float32
+
+The solid SDF of the part (walls, body).  Negative inside material.
+"""
+geometry_sdf(sol::CEMSolution) = error("geometry_sdf not implemented for $(typeof(sol))")
+
+"""
+    bbox(sol) → (Vec3, Vec3)   [mm, mm]
+
+Axis-aligned bounding box, inferred from the sizing.
+"""
+bbox(sol::CEMSolution) = error("bbox not implemented for $(typeof(sol))")
+
+"""
+    entry_sdf(sol) → (p::Vec3 → Float32) or nothing
+
+SDF of the entry/inlet zone (φ = 0 for harmonic map).
+"""
+entry_sdf(::CEMSolution) = nothing
+
+"""
+    exit_sdf(sol) → (p::Vec3 → Float32) or nothing
+
+SDF of the exit/outlet zone (φ = 1 for harmonic map).
+"""
+exit_sdf(::CEMSolution)  = nothing
+
+"""
+    port_positions(sol) → Vector{Vec3}
+
+Physical connection points (channel inlets or outlets).
+Used by ManifoldProblem to know where to route pipes.
+"""
+port_positions(::CEMSolution) = Vec3[]
+
+"""
+    channel_radius(sol) → Float32 or nothing
+
+Radius of coolant channels [mm].  Used by ManifoldProblem to size pipes.
+"""
+channel_radius(::CEMSolution) = nothing
+
+"""
+    physics(sol) → NamedTuple
+
+All scalar physics results (Isp, h, dp, wall thickness...).
+"""
+physics(sol::CEMSolution) = error("physics not implemented for $(typeof(sol))")
+
+# ─────────────────────────────────────────────────────────────
+# FLUID PRESETS
+# ─────────────────────────────────────────────────────────────
+
+"""
+Named tuple describing a coolant fluid.
+Fields: ρ [kg/m³], μ [Pa·s], k [W/mK], Pr [-], cp [J/kgK]
+"""
+const WATER_60C = (name=:water, ρ=983.2,   μ=4.67e-4, k=0.654, Pr=2.98, cp=4185.0)
+const LOX       = (name=:lox,   ρ=1141.0,  μ=1.95e-4, k=0.152, Pr=2.30, cp=1700.0)
+const RP1       = (name=:rp1,   ρ=810.0,   μ=1.6e-3,  k=0.130, Pr=25.0, cp=2000.0)
+const LH2       = (name=:lh2,   ρ=70.8,    μ=1.3e-5,  k=0.099, Pr=1.25, cp=9668.0)
+
+# ─────────────────────────────────────────────────────────────
+# MATERIAL PRESETS
+# ─────────────────────────────────────────────────────────────
+
+"""
+Named tuple describing a structural material.
+Fields: name, σ_y_Pa [yield strength], safety_factor [-]
+"""
+const INCONEL718 = (name=:inconel718, σ_y_Pa=900e6, safety_factor=1.5)
+const STEEL316L  = (name=:steel316L,  σ_y_Pa=170e6, safety_factor=2.0)
+const AL6061     = (name=:al6061,     σ_y_Pa= 55e6, safety_factor=2.5)
+
+# ─────────────────────────────────────────────────────────────
+# PROBLEM TYPES
+# ─────────────────────────────────────────────────────────────
+
+"""
+    SpikeProblem(thrust_N, p_c_Pa; kwargs...)
+
+Size an aerospike nozzle from thrust and chamber pressure.
+Shape (Angelino MOC contour) is already known; this determines scale.
+
+# Keyword arguments
+- `gamma`             : specific heat ratio (default 1.22)
+- `T_c_K`             : chamber temperature [K] (default 3500)
+- `M_mol`             : propellant molar mass [kg/mol] (default 0.022)
+- `expansion_ratio`   : A_exit/A_throat (default 25)
+- `truncation`        : spike truncation fraction 0–1 (default 0.40)
+- `wall_t_mm`         : wall thickness [mm] (default 2.0)
+"""
+struct SpikeProblem <: CEMProblem
+    thrust_N          :: Float64
+    p_c_Pa            :: Float64
+    gamma             :: Float64
+    T_c_K             :: Float64
+    M_mol             :: Float64
+    expansion_ratio   :: Float64
+    truncation        :: Float64
+    wall_t_mm         :: Float64
+    L_star_m          :: Float64
+    contraction_ratio :: Float64
+end
+
+function SpikeProblem(thrust_N, p_c_Pa;
+                      gamma=1.22, T_c_K=3500.0, M_mol=0.022,
+                      expansion_ratio=25.0, truncation=0.40,
+                      wall_t_mm=2.0, L_star_m=1.2, contraction_ratio=5.0)
+    SpikeProblem(Float64(thrust_N), Float64(p_c_Pa),
+                 gamma, T_c_K, M_mol, expansion_ratio,
+                 truncation, wall_t_mm, L_star_m, contraction_ratio)
+end
+
+# ─────────────────────────────────────────────────────────────
+
+"""
+    CoolingProblem(Q_flow_m3s, T_fluid_K, dp_max_Pa, hot_surface_sdf; kwargs...)
+
+Place cooling channels that uniformly **cover a surface** using geodesic harmonic
+coverage paths.
+
+Unlike volume-traversal cooling, the harmonic map is solved on a thin shell at
+constant `channel_depth_mm` below the hot surface.  The paths therefore follow
+the surface contour (geodesic flow), giving the best thermal coverage.
+
+## Convention for `hot_surface_sdf`
+
+    hot_surface_sdf(p) = 0     on the hot surface to cool
+    hot_surface_sdf(p) > 0     in the wall material (channel side)
+    hot_surface_sdf(p) < 0     in the hot zone (gas / combustion products)
+
+Examples:
+  - Combustion chamber (hot inside sphere of radius R):
+      `p -> sdf_sphere(p, R)`   — naturally satisfies the convention
+  - Aerospike spike (hot gas outside, material inside):
+      `p -> -geometry_sdf(spike_sol)(p)` — flip sign so wall = positive
+
+## Required keyword arguments
+- `entry_zone`    : SDF of coolant inlet region on the shell (< 0 inside)
+- `exit_zone`     : SDF of coolant outlet region on the shell (< 0 inside)
+
+## Optional keyword arguments
+- `solid`            : SDF or CEMSolution of the body to carve channels into
+                       (default: `hot_surface_sdf` if it is a CEMSolution,
+                        otherwise required)
+- `fluid`            : coolant NamedTuple (default `WATER_60C`)
+- `channel_d_mm`     : channel inner diameter [mm] (default 1.5)
+- `channel_depth_mm` : depth of channel CL below hot surface [mm]
+                       (default = channel_d/2 + 0.5 mm)
+- `n_channels`       : minimum channels; auto-increased if dp > dp_max (default 8)
+- `bbox_min/max`     : bounding box (required when hot_surface_sdf is a raw function)
+    - `resolution`       : voxel size [mm] (default 1.0)
+    - `entry_dilate`     : entry zone dilation in voxels (default 1)
+    - `exit_dilate`      : exit zone dilation in voxels (default 1)
+    - `spiral_strength` : tangential bias along the surface (default 0)
+    - `spiral_dir`      : spiral direction (+1 or -1) (default 1)
+"""
+struct CoolingProblem <: CEMProblem
+    Q_flow_m3s       :: Float64       # total volumetric flow [m³/s]
+    T_fluid_K        :: Float64       # inlet temperature [K]
+    dp_max_Pa        :: Float64       # max pressure drop [Pa]
+    channel_d_mm     :: Float64       # channel inner diameter [mm]
+    channel_depth_mm :: Float64       # depth of channel CL below hot surface [mm]
+    fluid            :: NamedTuple
+    hot_surface_sdf  :: Any           # SDF or CEMSolution — hot surface convention above
+    solid            :: Any           # SDF or CEMSolution to carve (nothing → hot_surface_sdf)
+    n_channels       :: Int
+    entry_zone       :: Any           # SDF of inlet region
+    exit_zone        :: Any           # SDF of outlet region
+    bbox_min         :: Union{Vec3,Nothing}
+    bbox_max         :: Union{Vec3,Nothing}
+    resolution       :: Float32
+    entry_dilate     :: Int
+    exit_dilate      :: Int
+    spiral_strength  :: Float32
+    spiral_dir       :: Float32
+end
+
+function CoolingProblem(Q_flow_m3s, T_fluid_K, dp_max_Pa, hot_surface_sdf;
+                        channel_d_mm     = 1.5,
+                        channel_depth_mm = nothing,
+                        fluid            = WATER_60C,
+                        solid            = nothing,
+                        n_channels       = 8,
+                        entry_zone       = nothing,
+                        exit_zone        = nothing,
+                        bbox_min         = nothing,
+                        bbox_max         = nothing,
+                        resolution       = 1.0f0,
+                        entry_dilate     = 1,
+                        exit_dilate      = 1,
+                        spiral_strength  = 0.0,
+                        spiral_dir       = 1.0)
+    depth = channel_depth_mm !== nothing ? Float64(channel_depth_mm) :
+            Float64(channel_d_mm) / 2.0 + 0.5
+    CoolingProblem(Float64(Q_flow_m3s), Float64(T_fluid_K), Float64(dp_max_Pa),
+                   Float64(channel_d_mm), depth, fluid,
+                   hot_surface_sdf, solid, n_channels,
+                   entry_zone, exit_zone,
+                   bbox_min isa Vec3 ? bbox_min : nothing,
+                   bbox_max isa Vec3 ? bbox_max : nothing,
+                   Float32(resolution),
+                   Int(entry_dilate), Int(exit_dilate),
+                   Float32(spiral_strength), Float32(spiral_dir))
+end
+
+# ─────────────────────────────────────────────────────────────
+
+"""
+    ManifoldProblem(direction, flow_rate_m3s, trunk_pos, sinks; kwargs...)
+
+Route fluid from one trunk point to/from N branch points via straight pipes.
+
+- `direction = :distribute` : one inlet → N outlets
+- `direction = :collect`    : N inlets → one outlet
+
+`sinks` can be a `CoolingSolution` (port positions extracted automatically)
+or a `Vector{Vec3}`.
+
+# Keyword arguments
+- `pipe_wall_t`  : pipe wall thickness [mm] (default 0.5)
+- `dp_max_Pa`    : pressure drop budget per branch [Pa] (default 50 000)
+"""
+struct ManifoldProblem <: CEMProblem
+    direction     :: Symbol        # :distribute or :collect
+    flow_rate_m3s :: Float64
+    trunk_pos     :: Vec3
+    sinks         :: Any           # CoolingSolution | Vector{Vec3}
+    pipe_wall_t   :: Float64
+    dp_max_Pa     :: Float64
+end
+
+function ManifoldProblem(direction, flow_rate_m3s, trunk_pos, sinks;
+                         pipe_wall_t=0.5, dp_max_Pa=50_000.0)
+    direction ∈ (:distribute, :collect) ||
+        error("ManifoldProblem direction must be :distribute or :collect")
+    ManifoldProblem(direction, Float64(flow_rate_m3s), Vec3(trunk_pos),
+                    sinks, Float64(pipe_wall_t), Float64(dp_max_Pa))
+end
+
+# ─────────────────────────────────────────────────────────────
+
+"""
+    StructuralProblem(internal_pressure_Pa, volume; material=INCONEL718)
+
+Compute minimum wall thickness to withstand `internal_pressure_Pa`
+using Lamé's thin-wall formula, then return the thickened geometry.
+`volume` must be a `CEMSolution` (to read bbox and inner radius).
+"""
+struct StructuralProblem <: CEMProblem
+    internal_pressure_Pa :: Float64
+    material             :: NamedTuple
+    volume               :: CEMSolution
+end
+
+function StructuralProblem(internal_pressure_Pa, volume::CEMSolution;
+                           material=INCONEL718)
+    StructuralProblem(Float64(internal_pressure_Pa), material, volume)
+end
+
+# ─────────────────────────────────────────────────────────────
+# SOLUTION TYPES
+# ─────────────────────────────────────────────────────────────
+
+struct SpikeSolution <: CEMSolution
+    problem      :: SpikeProblem
+    params       :: NamedTuple       # output of size_aerospike
+    _sdf         :: Function         # full aerospike geometry
+    _wall_sdf    :: Function         # wall layer only (to be cooled)
+    _entry_sdf   :: Function         # outer surface of wall (φ = 0)
+    _exit_sdf    :: Function         # inner surface of wall (φ = 1)
+    _bbox_min    :: Vec3
+    _bbox_max    :: Vec3
+end
+
+geometry_sdf(s::SpikeSolution) = s._sdf
+entry_sdf(s::SpikeSolution)    = s._entry_sdf
+exit_sdf(s::SpikeSolution)     = s._exit_sdf
+bbox(s::SpikeSolution)         = (s._bbox_min, s._bbox_max)
+physics(s::SpikeSolution)      = s.params
+
+# ─────────────────────────────────────────────────────────────
+
+struct CoolingSolution <: CEMSolution
+    problem            :: CoolingProblem
+    channel_radius_mm  :: Float32
+    n_channels         :: Int
+    dp_Pa              :: Float64
+    h_W_m2K            :: Float64
+    paths              :: Vector{Vector{Vec3}}
+    _geometry_sdf      :: Function    # cooled volume (original − channels)
+    _channel_sdf       :: Function    # channels alone
+    _bbox_min          :: Vec3
+    _bbox_max          :: Vec3
+    _ports_entry       :: Vector{Vec3}
+    _ports_exit        :: Vector{Vec3}
+end
+
+geometry_sdf(s::CoolingSolution)   = s._geometry_sdf
+bbox(s::CoolingSolution)           = (s._bbox_min, s._bbox_max)
+port_positions(s::CoolingSolution) = s._ports_entry   # inlets by convention
+channel_radius(s::CoolingSolution) = s.channel_radius_mm
+physics(s::CoolingSolution)        = (channel_radius_mm = s.channel_radius_mm,
+                                      n_channels        = s.n_channels,
+                                      dp_Pa             = s.dp_Pa,
+                                      h_W_m2K           = s.h_W_m2K)
+
+# ManifoldProblem can also ask for exit positions
+port_exits(s::CoolingSolution) = s._ports_exit
+
+# ─────────────────────────────────────────────────────────────
+
+struct ManifoldSolution <: CEMSolution
+    problem         :: ManifoldProblem
+    pipe_radius_mm  :: Float32
+    branches        :: Vector{Tuple{Vec3,Vec3}}   # (from, to) per branch
+    _geometry_sdf   :: Function
+    _bbox_min       :: Vec3
+    _bbox_max       :: Vec3
+end
+
+geometry_sdf(s::ManifoldSolution) = s._geometry_sdf
+bbox(s::ManifoldSolution)         = (s._bbox_min, s._bbox_max)
+physics(s::ManifoldSolution)      = (n_branches     = length(s.branches),
+                                     pipe_radius_mm = s.pipe_radius_mm)
+
+# ─────────────────────────────────────────────────────────────
+
+struct StructuralSolution <: CEMSolution
+    problem           :: StructuralProblem
+    wall_thickness_mm :: Float32
+    _source           :: CEMSolution   # original solution, unthickened
+    _geometry_sdf     :: Function      # thickened geometry
+    _bbox_min         :: Vec3
+    _bbox_max         :: Vec3
+end
+
+geometry_sdf(s::StructuralSolution)   = s._geometry_sdf
+bbox(s::StructuralSolution)           = (s._bbox_min, s._bbox_max)
+# Delegate port protocol to the wrapped source
+entry_sdf(s::StructuralSolution)      = entry_sdf(s._source)
+exit_sdf(s::StructuralSolution)       = exit_sdf(s._source)
+port_positions(s::StructuralSolution) = port_positions(s._source)
+channel_radius(s::StructuralSolution) = channel_radius(s._source)
+physics(s::StructuralSolution)        = (wall_thickness_mm = s.wall_thickness_mm,
+                                         safety_factor     = s.problem.material.safety_factor)
+
+# ─────────────────────────────────────────────────────────────
+# PRIVATE HELPERS
+# ─────────────────────────────────────────────────────────────
+
+# Extract SDF from any source: CEMSolution or raw function
+_as_sdf(s::CEMSolution) = geometry_sdf(s)
+_as_sdf(f)              = f
+
+# Inner radius representative of the part (for Lamé's formula)
+_inner_radius_mm(s::SpikeSolution)      = Float64(s.params.R_c)
+_inner_radius_mm(s::StructuralSolution) = _inner_radius_mm(s._source)
+_inner_radius_mm(::CEMSolution)         = error("Cannot infer inner radius from this solution type")
+
+# ─── Cooling channel sizing ───────────────────────────────────────────────────
+# D is a design choice (from CoolingProblem.channel_d_mm).
+# n_ch is increased from n_ch_min until dp ≤ dp_max.
+# Returns (d_mm, n_ch, dp_Pa, h_W_m2K).
+function _size_cooling_channels(Q_flow_m3s, dp_max_Pa, n_ch_min,
+                                 D_m, ρ, μ, k_f, Pr, L_m)
+    n_ch = n_ch_min
+    for _ in 1:200
+        Q_ch = Q_flow_m3s / n_ch
+        v    = Q_ch / (π * (D_m / 2)^2)
+        Re   = ρ * v * D_m / μ
+        f    = Re > 2300 ? 0.316 * Re^(-0.25) : 64 / max(Re, 1.0)
+        dp   = f * (L_m / D_m) * (ρ * v^2 / 2)
+        if dp <= dp_max_Pa
+            Nu = 0.023 * max(Re, 10.0)^0.8 * Pr^0.4
+            h  = Nu * k_f / D_m
+            return D_m * 1e3, n_ch, dp, h
+        end
+        n_ch += 1
+    end
+    error("Cannot satisfy dp_max with ≤200 channels — increase channel_d_mm or dp_max_Pa")
+end
+
+# ─── Manifold pipe sizing ─────────────────────────────────────────────────────
+# Returns inner radius [mm] satisfying dp ≤ dp_max_Pa.
+function _size_manifold_pipe(Q_m3s, dp_max_Pa, L_m, ρ, μ)
+    # Darcy-Weisbach: ΔP = f L/D · ρv²/2,  v = Q/(π R²)
+    # Iterate R for dp = dp_max_Pa
+    R = 1e-3  # start at 1 mm
+    for _ in 1:50
+        v  = Q_m3s / (π * R^2)
+        Re = 2 * ρ * v * R / μ
+        f  = Re < 2300 ? 64 / Re : 0.316 * Re^(-0.25)
+        D  = 2R
+        dp = f * (L_m / D) * (ρ * v^2 / 2)
+        dp <= dp_max_Pa && break
+        R *= 1.1
+    end
+    return Float32(R * 1e3)
+end
+
+# ─────────────────────────────────────────────────────────────
+# SOLVERS
+# ─────────────────────────────────────────────────────────────
+
+"""
+    solve(::SpikeProblem; verbose=true) → SpikeSolution
+
+Sizes the aerospike and builds its SDF geometry.
+Requires `cem_aerospike.jl` to be included.
+"""
+function solve(prob::SpikeProblem; verbose=true)
+    isdefined(Main, :size_aerospike) ||
+        error("Include cem_aerospike.jl before solving a SpikeProblem")
+
+    params = size_aerospike(prob.thrust_N, prob.p_c_Pa;
+                            gamma             = prob.gamma,
+                            T_c               = prob.T_c_K,
+                            M_mol             = prob.M_mol,
+                            expansion_ratio   = prob.expansion_ratio,
+                            truncation        = prob.truncation,
+                            wall_t            = prob.wall_t_mm,
+                            L_star            = prob.L_star_m,
+                            contraction_ratio = prob.contraction_ratio)
+
+    sdf_full = aerospike_scene(params)
+
+    # Wall layer: spike body minus its inner core (shrunk by wall_t)
+    wt       = Float32(prob.wall_t_mm)
+    entry_fn = p -> aerospike_spike(p, params)
+    # Inner core: spike with a smaller plug radius
+    shrunk   = merge(params, (
+        R_t         = params.R_t - wt / 1000f0,
+        R_cowl_in   = params.R_cowl_in - wt / 1000f0,
+    ))
+    exit_fn  = p -> aerospike_spike(p, shrunk)
+    wall_fn  = p -> sdf_subtract(entry_fn(p), exit_fn(p))
+
+    margin = Float32(params.R_c + params.wall_t + 5.0)
+    bmin   = Vec3(-margin, -margin,
+                  Float32(-(params.L_spike + params.L_conv + 5.0)))
+    bmax   = Vec3( margin,  margin,
+                  Float32(params.L_c + params.wall_t + 5.0))
+
+    verbose && @printf(
+        "SpikeProblem solved\n  R_throat = %.2f mm  L_spike = %.2f mm  Isp = %.1f s\n",
+        params.R_t * 1000, params.L_spike * 1000, params.Isp)
+
+    SpikeSolution(prob, params, sdf_full, wall_fn, entry_fn, exit_fn, bmin, bmax)
+end
+
+# ─────────────────────────────────────────────────────────────
+
+"""
+    solve(::CoolingProblem; verbose) → CoolingSolution
+
+Sizes channels (Dittus-Boelter / Darcy-Weisbach) then places them as geodesic
+surface-coverage paths via harmonic map on a thin shell.
+"""
+function solve(prob::CoolingProblem; verbose::Bool = true)
+
+    # ── Entry / exit zones ────────────────────────────────────────────────────
+    entry_fn = prob.entry_zone !== nothing ? prob.entry_zone :
+               prob.hot_surface_sdf isa CEMSolution ? entry_sdf(prob.hot_surface_sdf) : nothing
+    exit_fn  = prob.exit_zone  !== nothing ? prob.exit_zone :
+               prob.hot_surface_sdf isa CEMSolution ? exit_sdf(prob.hot_surface_sdf)  : nothing
+
+    entry_fn !== nothing || error("CoolingProblem: no entry zone — provide entry_zone=")
+    exit_fn  !== nothing || error("CoolingProblem: no exit zone  — provide exit_zone=")
+
+    # ── Bounding box ──────────────────────────────────────────────────────────
+    (bmin, bmax) = if prob.bbox_min !== nothing
+        (prob.bbox_min, prob.bbox_max)
+    elseif prob.hot_surface_sdf isa CEMSolution
+        bbox(prob.hot_surface_sdf)
+    else
+        error("bbox_min/bbox_max required when hot_surface_sdf is a raw SDF function")
+    end
+
+    # ── Channel sizing ────────────────────────────────────────────────────────
+    fl   = prob.fluid
+    D_m  = prob.channel_d_mm * 1e-3
+    L_m  = Float64(norm(bmax - bmin)) * 1e-3   # rough path length estimate
+    d_mm, n_ch, dp, h = _size_cooling_channels(
+        prob.Q_flow_m3s, prob.dp_max_Pa, prob.n_channels,
+        D_m, fl.ρ, fl.μ, fl.k, fl.Pr, L_m)
+
+    verbose && @printf(
+        "CoolingProblem — d=%.2f mm  depth=%.1f mm  n=%d  dp=%.0f Pa  h=%.0f W/m²K\n",
+        d_mm, prob.channel_depth_mm, n_ch, dp, h)
+
+    # ── Surface coverage paths (geodesic on thin shell) ───────────────────────
+    hot_sdf = _as_sdf(prob.hot_surface_sdf)
+    paths   = surface_coverage_paths(
+        hot_sdf, entry_fn, exit_fn, n_ch;
+        channel_depth = Float32(prob.channel_depth_mm),
+        channel_d     = Float32(d_mm),
+        bbox_min      = bmin,
+        bbox_max      = bmax,
+        resolution    = prob.resolution,
+        entry_dilate  = prob.entry_dilate,
+        exit_dilate   = prob.exit_dilate,
+        spiral_strength = prob.spiral_strength,
+        spiral_dir      = prob.spiral_dir)
+
+    # ── Carve channels into solid ─────────────────────────────────────────────
+    solid_sdf = if prob.solid !== nothing
+        _as_sdf(prob.solid)
+    elseif prob.hot_surface_sdf isa CEMSolution
+        geometry_sdf(prob.hot_surface_sdf)
+    else
+        error("solid= required to carve channels when hot_surface_sdf is a raw function")
+    end
+
+    ch_sdf    = channels_sdf(paths, Float32(d_mm / 2))
+    cooled    = p -> sdf_subtract(solid_sdf(p), ch_sdf(p))
+
+    ports_in  = [path[1]   for path in paths]
+    ports_out = [path[end] for path in paths]
+
+    CoolingSolution(prob, Float32(d_mm / 2), n_ch, dp, h,
+                    paths, cooled, ch_sdf, bmin, bmax,
+                    ports_in, ports_out)
+end
+
+# ─────────────────────────────────────────────────────────────
+
+"""
+    solve(::ManifoldProblem; verbose=true) → ManifoldSolution
+
+Routes straight hollow pipe segments from trunk to each sink port.
+"""
+function solve(prob::ManifoldProblem; verbose=true)
+    # Extract sink positions
+    raw_sinks = if prob.sinks isa CoolingSolution
+        prob.direction == :distribute ? prob.sinks._ports_entry :
+                                        prob.sinks._ports_exit
+    elseif prob.sinks isa CEMSolution
+        port_positions(prob.sinks)
+    else
+        collect(Vec3, prob.sinks)
+    end
+    isempty(raw_sinks) && error("ManifoldProblem: no sink positions found")
+
+    # Pipe sizing: each branch carries flow/N
+    n     = length(raw_sinks)
+    Q_ch  = prob.flow_rate_m3s / n
+    # Approximate branch length
+    L_mean = Float64(mean(norm(s - prob.trunk_pos) for s in raw_sinks)) * 1e-3
+    r_in   = _size_manifold_pipe(Q_ch, prob.dp_max_Pa, L_mean, 1000.0, 1e-3)
+    r_out  = Float32(r_in + Float32(prob.pipe_wall_t))
+
+    branches = [(prob.trunk_pos, s) for s in raw_sinks]
+
+    sdf_fn = let branches=branches, r_in=r_in, r_out=r_out
+        p -> begin
+            d = typemax(Float32)
+            for (A, B) in branches
+                outer = sdf_capsule(p, A, B, r_out)
+                inner = sdf_capsule(p, A, B, r_in)
+                pipe  = sdf_subtract(outer, inner)
+                d = sdf_union(d, pipe)
+            end
+            d
+        end
+    end
+
+    # Bbox: envelop all branch endpoints
+    all_pts = vcat([prob.trunk_pos], raw_sinks)
+    pad     = r_out + 2f0
+    bmin    = Vec3(minimum(p[1] for p in all_pts) - pad,
+                   minimum(p[2] for p in all_pts) - pad,
+                   minimum(p[3] for p in all_pts) - pad)
+    bmax    = Vec3(maximum(p[1] for p in all_pts) + pad,
+                   maximum(p[2] for p in all_pts) + pad,
+                   maximum(p[3] for p in all_pts) + pad)
+
+    verbose && @printf(
+        "ManifoldProblem (%s) — %d branches  pipe r=%.2f mm\n",
+        prob.direction, n, r_in)
+
+    ManifoldSolution(prob, r_in, branches, sdf_fn, bmin, bmax)
+end
+
+# ─────────────────────────────────────────────────────────────
+
+"""
+    solve(::StructuralProblem; verbose=true) → StructuralSolution
+
+Computes minimum wall thickness (Lamé thin-wall) and returns the
+thickened geometry.  The thickening is an SDF offset: sdf(p) - t_mm.
+"""
+function solve(prob::StructuralProblem; verbose=true)
+    mat   = prob.material
+    σ_adm = mat.σ_y_Pa / mat.safety_factor               # [Pa]
+    R_mm  = _inner_radius_mm(prob.volume)
+    R_m   = R_mm * 1e-3
+    t_m   = prob.internal_pressure_Pa * R_m / σ_adm      # Lamé thin-wall
+    t_mm  = Float32(t_m * 1e3)
+
+    verbose && @printf(
+        "StructuralProblem — wall t=%.3f mm  (P=%.1f MPa  σ_y=%.0f MPa  SF=%.1f)\n",
+        t_mm, prob.internal_pressure_Pa / 1e6,
+        mat.σ_y_Pa / 1e6, mat.safety_factor)
+
+    base_sdf   = geometry_sdf(prob.volume)
+    # SDF offset: expanding outward by t_mm thickens the walls
+    thick_sdf  = p -> base_sdf(p) - t_mm
+
+    (bmin, bmax) = bbox(prob.volume)
+    margin = Vec3(t_mm + 1f0, t_mm + 1f0, t_mm + 1f0)
+
+    StructuralSolution(prob, t_mm, prob.volume,
+                       thick_sdf, bmin - margin, bmax + margin)
+end
+
+# ─────────────────────────────────────────────────────────────
+# RENDERING
+# ─────────────────────────────────────────────────────────────
+
+function _export_stl(grid, xs, ys, zs, filename::String)
+    verts, tris = isosurface(grid, MarchingCubes(iso=0.0f0), xs, ys, zs)
+    mesh = GeometryBasics.Mesh(
+        [Point3f(v...) for v in verts],
+        [TriangleFace{Int}(t...) for t in tris]
+    )
+    save(filename, mesh)
+    println("STL : $filename  ($(length(coordinates(mesh))) vertices, $(length(faces(mesh))) faces)")
+end
+
+"""
+    render(sol; output, resolution, use_gpu)
+
+Voxelize a `CEMSolution` and export to STL.
+"""
+function render(sol::CEMSolution;
+                output::String      = "output.stl",
+                resolution::Float32 = 0.5f0,
+                use_gpu::Bool       = true,
+                tolerance::Float32  = 0f0)
+    (bmin, bmax) = bbox(sol)
+    sdf = geometry_sdf(sol)
+    println("\n=== render $(typeof(sol)) → $output ===")
+    println("Volume     : $bmin → $bmax mm")
+    println("Resolution : $resolution mm")
+    t0 = time()
+    grid, xs, ys, zs = voxelize(sdf, bmin, bmax, resolution; use_gpu=use_gpu)
+    println("Voxelization   : $(round(time()-t0, digits=2))s")
+    tolerance != 0f0 && (grid = offset(grid, tolerance))
+    t1 = time()
+    _export_stl(grid, xs, ys, zs, output)
+    println("Marching Cubes : $(round(time()-t1, digits=2))s")
+    println("Total          : $(round(time()-t0, digits=2))s")
+end
+
+"""
+    render(prob; kwargs...)
+
+Convenience: solve then render.
+"""
+function render(prob::CEMProblem; solve_kwargs=(), render_kwargs...)
+    sol = solve(prob; solve_kwargs...)
+    render(sol; render_kwargs...)
+    sol
+end
+
+# ─────────────────────────────────────────────────────────────
+# PRETTY-PRINT
+# ─────────────────────────────────────────────────────────────
+
+function Base.show(io::IO, s::SpikeSolution)
+    p = s.params
+    @printf(io, "SpikeSolution  R_t=%.2fmm  L_spike=%.1fmm  Isp=%.1fs",
+            p.R_t * 1000, p.L_spike * 1000, p.Isp)
+end
+function Base.show(io::IO, s::CoolingSolution)
+    @printf(io, "CoolingSolution  r=%.2fmm  n=%d  h=%.0fW/m²K  dp=%.0fPa",
+            s.channel_radius_mm, s.n_channels, s.h_W_m2K, s.dp_Pa)
+end
+function Base.show(io::IO, s::ManifoldSolution)
+    @printf(io, "ManifoldSolution  %d branches  r_pipe=%.2fmm",
+            length(s.branches), s.pipe_radius_mm)
+end
+function Base.show(io::IO, s::StructuralSolution)
+    @printf(io, "StructuralSolution  wall_t=%.3fmm  SF=%.1f",
+            s.wall_thickness_mm, s.problem.material.safety_factor)
+end

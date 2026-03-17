@@ -1,0 +1,623 @@
+# ============================================================
+#  harmonic_paths.jl — Coverage path planning via harmonic maps
+#
+#  Algorithm:
+#    1. Voxelize volume, entry and exit SDFs → binary masks
+#    2. Solve ∇²φ = 0 with φ=0 on entry, φ=1 on exit,
+#       ∂φ/∂n = 0 on volume boundary  (Neumann — no flux through walls)
+#    3. Sample n_channels start points on entry zone
+#    4. Integrate ∇φ with RK4 from each start → polyligne 3D
+#
+#  Dependencies:
+#    pkg> add SparseArrays LinearAlgebra
+# ============================================================
+
+include(joinpath(@__DIR__, "voxelizer.jl"))
+using SparseArrays
+using LinearAlgebra
+using Random
+
+# ─────────────────────────────────────────────────────────────
+# LAPLACE SOLVER
+# ─────────────────────────────────────────────────────────────
+
+"""
+    harmonic_map(mask, entry_mask, exit_mask) -> φ::Array{Float64,3}
+
+Solves the discrete Laplace equation on the voxel graph defined by `mask`:
+  - φ = 0 on entry_mask ∩ mask
+  - φ = 1 on exit_mask  ∩ mask
+  - ∂φ/∂n = 0 on the boundary of mask  (Neumann — no flux through walls)
+
+Returns φ on the full grid; NaN outside mask.
+"""
+function harmonic_map(mask::BitArray{3}, entry_mask::BitArray{3}, exit_mask::BitArray{3})
+    nx, ny, nz = size(mask)
+
+    # ── Assign a linear index to every voxel inside mask ──────────────────────
+    idx = zeros(Int, nx, ny, nz)
+    n = 0
+    for k in 1:nz, j in 1:ny, i in 1:nx
+        mask[i, j, k] || continue
+        n += 1
+        idx[i, j, k] = n
+    end
+
+    # ── Build sparse system A·φ = b ───────────────────────────────────────────
+    rows = Int[]
+    cols = Int[]
+    vals = Float64[]
+    b    = zeros(Float64, n)
+
+    neighbors6 = ((1,0,0),(-1,0,0),(0,1,0),(0,-1,0),(0,0,1),(0,0,-1))
+
+    for k in 1:nz, j in 1:ny, i in 1:nx
+        mask[i, j, k] || continue
+        row = idx[i, j, k]
+
+        if entry_mask[i, j, k]
+            # Dirichlet φ = 0
+            push!(rows, row); push!(cols, row); push!(vals, 1.0)
+            # b[row] already 0
+
+        elseif exit_mask[i, j, k]
+            # Dirichlet φ = 1
+            push!(rows, row); push!(cols, row); push!(vals, 1.0)
+            b[row] = 1.0
+
+        else
+            # Laplace stencil — Neumann BC: skip neighbors outside mask
+            # (ghost cell = same value → term cancels from diagonal)
+            n_valid = 0
+            for (di, dj, dk) in neighbors6
+                ii, jj, kk = i + di, j + dj, k + dk
+                1 <= ii <= nx && 1 <= jj <= ny && 1 <= kk <= nz || continue
+                mask[ii, jj, kk] || continue
+                push!(rows, row); push!(cols, idx[ii,jj,kk]); push!(vals, 1.0)
+                n_valid += 1
+            end
+            if n_valid == 0
+                # Isolated voxel — set to 0 (degenerate, shouldn't happen)
+                push!(rows, row); push!(cols, row); push!(vals, 1.0)
+            else
+                push!(rows, row); push!(cols, row); push!(vals, -Float64(n_valid))
+            end
+        end
+    end
+
+    A = sparse(rows, cols, vals, n, n)
+    φ_flat = A \ b
+
+    # ── Rebuild 3D field ──────────────────────────────────────────────────────
+    φ = fill(NaN, nx, ny, nz)
+    for k in 1:nz, j in 1:ny, i in 1:nx
+        mask[i, j, k] || continue
+        φ[i, j, k] = φ_flat[idx[i, j, k]]
+    end
+    return φ
+end
+
+function _dilate_mask(mask::BitArray{3}, inside::BitArray{3}, niter::Int)
+    neighbors6 = ((1,0,0),(-1,0,0),(0,1,0),(0,-1,0),(0,0,1),(0,0,-1))
+    out = copy(mask)
+    tmp = similar(mask)
+    for _ in 1:niter
+        tmp .= out
+        for k in 1:size(mask,3), j in 1:size(mask,2), i in 1:size(mask,1)
+            (tmp[i,j,k] && inside[i,j,k]) || continue
+            for (di, dj, dk) in neighbors6
+                ii, jj, kk = i+di, j+dj, k+dk
+                1 <= ii <= size(mask,1) && 1 <= jj <= size(mask,2) && 1 <= kk <= size(mask,3) || continue
+                inside[ii,jj,kk] || continue
+                out[ii,jj,kk] = true
+            end
+        end
+    end
+    out
+end
+
+# ─────────────────────────────────────────────────────────────
+# GRADIENT (trilinear sampling + central differences)
+# ─────────────────────────────────────────────────────────────
+
+function _φ_trilinear(φ, xs, ys, zs, p::Vec3)
+    nx, ny, nz = size(φ)
+    dx = xs[2] - xs[1]; dy = ys[2] - ys[1]; dz = zs[2] - zs[1]
+
+    tx = (p[1] - xs[1]) / dx
+    ty = (p[2] - ys[1]) / dy
+    tz = (p[3] - zs[1]) / dz
+    i0 = floor(Int, tx) + 1
+    j0 = floor(Int, ty) + 1
+    k0 = floor(Int, tz) + 1
+    i0 < 1 || j0 < 1 || k0 < 1 || i0 >= nx || j0 >= ny || k0 >= nz || return NaN
+
+    fx = tx - (i0 - 1)
+    fy = ty - (j0 - 1)
+    fz = tz - (k0 - 1)
+
+    acc = 0.0
+    wsum = 0.0
+    for dk in 0:1, dj in 0:1, di in 0:1
+        v = φ[i0 + di, j0 + dj, k0 + dk]
+        isnan(v) && continue
+        wx = di == 0 ? (1 - fx) : fx
+        wy = dj == 0 ? (1 - fy) : fy
+        wz = dk == 0 ? (1 - fz) : fz
+        w = wx * wy * wz
+        acc += w * v
+        wsum += w
+    end
+    wsum > 0 ? acc / wsum : NaN
+end
+
+function _φ_nearest(φ, xs, ys, zs, p::Vec3)
+    nx, ny, nz = size(φ)
+    dx = xs[2] - xs[1]; dy = ys[2] - ys[1]; dz = zs[2] - zs[1]
+    i = clamp(round(Int, (p[1] - xs[1]) / dx) + 1, 1, nx)
+    j = clamp(round(Int, (p[2] - ys[1]) / dy) + 1, 1, ny)
+    k = clamp(round(Int, (p[3] - zs[1]) / dz) + 1, 1, nz)
+    φ[i, j, k]
+end
+
+function _grad_at(φ, xs, ys, zs, p::Vec3)
+    dx = xs[2] - xs[1]; dy = ys[2] - ys[1]; dz = zs[2] - zs[1]
+
+    φc = _φ_at(φ, xs, ys, zs, p)
+    isnan(φc) && return Vec3(0f0, 0f0, 0f0)
+
+    # Use one-sided differences when a neighbor is NaN (wall boundary)
+    function d1(pa, pc, pb, h)
+        !isnan(pa) && !isnan(pb) && return (pb - pa) / (2h)   # central
+        !isnan(pb)               && return (pb - pc) / h      # forward
+        !isnan(pa)               && return (pc - pa) / h      # backward
+        return 0.0
+    end
+
+    φx1 = _φ_at(φ, xs, ys, zs, p - Vec3(dx, 0f0, 0f0))
+    φx2 = _φ_at(φ, xs, ys, zs, p + Vec3(dx, 0f0, 0f0))
+    φy1 = _φ_at(φ, xs, ys, zs, p - Vec3(0f0, dy, 0f0))
+    φy2 = _φ_at(φ, xs, ys, zs, p + Vec3(0f0, dy, 0f0))
+    φz1 = _φ_at(φ, xs, ys, zs, p - Vec3(0f0, 0f0, dz))
+    φz2 = _φ_at(φ, xs, ys, zs, p + Vec3(0f0, 0f0, dz))
+
+    gx = d1(φx1, φc, φx2, dx)
+    gy = d1(φy1, φc, φy2, dy)
+    gz = d1(φz1, φc, φz2, dz)
+
+    Vec3(gx, gy, gz)
+end
+
+function _φ_at(φ, xs, ys, zs, p::Vec3)
+    v = _φ_trilinear(φ, xs, ys, zs, p)
+    isnan(v) ? _φ_nearest(φ, xs, ys, zs, p) : v
+end
+
+function _grad_at_voxel(φ, xs, ys, zs, p::Vec3)
+    nx, ny, nz = size(φ)
+    dx = xs[2] - xs[1]; dy = ys[2] - ys[1]; dz = zs[2] - zs[1]
+
+    i = clamp(round(Int, (p[1] - xs[1]) / dx) + 1, 2, nx - 1)
+    j = clamp(round(Int, (p[2] - ys[1]) / dy) + 1, 2, ny - 1)
+    k = clamp(round(Int, (p[3] - zs[1]) / dz) + 1, 2, nz - 1)
+
+    φc = φ[i, j, k]
+    isnan(φc) && return Vec3(0f0, 0f0, 0f0)
+
+    function d1(a, c, b, h)
+        !isnan(a) && !isnan(b) && return (b - a) / (2h)
+        !isnan(b)               && return (b - c) / h
+        !isnan(a)               && return (c - a) / h
+        return 0.0
+    end
+
+    gx = d1(φ[i-1,j,k], φc, φ[i+1,j,k], dx)
+    gy = d1(φ[i,j-1,k], φc, φ[i,j+1,k], dy)
+    gz = d1(φ[i,j,k-1], φc, φ[i,j,k+1], dz)
+
+    Vec3(gx, gy, gz)
+end
+
+function _sdf_grad(sdf, p::Vec3, eps::Float32)
+    ex = Vec3(eps, 0f0, 0f0)
+    ey = Vec3(0f0, eps, 0f0)
+    ez = Vec3(0f0, 0f0, eps)
+    gx = (sdf(p + ex) - sdf(p - ex)) / (2f0 * eps)
+    gy = (sdf(p + ey) - sdf(p - ey)) / (2f0 * eps)
+    gz = (sdf(p + ez) - sdf(p - ez)) / (2f0 * eps)
+    Vec3(Float32(gx), Float32(gy), Float32(gz))
+end
+
+function _project_to_level!(sdf, p::Vec3, level::Float32, eps::Float32; iters::Int=2)
+    q = p
+    for _ in 1:iters
+        d = Float32(sdf(q)) - level
+        g = _sdf_grad(sdf, q, eps)
+        n2 = dot(g, g)
+        n2 < 1f-10 && break
+        q = q - (d / n2) * g
+    end
+    q
+end
+
+# ─────────────────────────────────────────────────────────────
+# RK4 PATH INTEGRATION
+# ─────────────────────────────────────────────────────────────
+
+function _integrate_path(φ, xs, ys, zs, start::Vec3; max_steps=10_000,
+                         project_sdf=nothing, project_level::Float32=0f0,
+                         project_eps::Float32=1f0,
+                         spiral_strength::Float32=0f0,
+                         spiral_dir::Float32=1f0)
+    h = Float32(xs[2] - xs[1]) * 0.5f0   # step = half a voxel
+
+    path = Vec3[start]
+    p    = start
+
+    for _ in 1:max_steps
+        φp = _φ_at(φ, xs, ys, zs, p)
+        # Termination: reached exit zone or left the volume
+        isnan(φp)    && break
+        φp >= 0.999  && break
+
+        # RK4 along ∇φ (normalised so step size is constant)
+        function dir(q)
+            g = _grad_at(φ, xs, ys, zs, q)
+            n = norm(g)
+            if n < 1f-10
+                g = _grad_at_voxel(φ, xs, ys, zs, q)
+                n = norm(g)
+            end
+            if n < 1f-10
+                nx, ny, nz = size(φ)
+                dx = xs[2] - xs[1]; dy = ys[2] - ys[1]; dz = zs[2] - zs[1]
+                i = clamp(round(Int, (q[1] - xs[1]) / dx) + 1, 2, nx - 1)
+                j = clamp(round(Int, (q[2] - ys[1]) / dy) + 1, 2, ny - 1)
+                k = clamp(round(Int, (q[3] - zs[1]) / dz) + 1, 2, nz - 1)
+                φc = φ[i, j, k]
+                if !isnan(φc)
+                    best = φc
+                    best_dir = Vec3(0f0, 0f0, 0f0)
+                    for (di, dj, dk) in ((1,0,0),(-1,0,0),(0,1,0),(0,-1,0),(0,0,1),(0,0,-1))
+                        v = φ[i+di, j+dj, k+dk]
+                        if !isnan(v) && v > best
+                            best = v
+                            best_dir = Vec3(Float32(di), Float32(dj), Float32(dk))
+                        end
+                    end
+                    if best_dir != Vec3(0f0, 0f0, 0f0)
+                        return best_dir
+                    end
+                end
+                return zero(Vec3)
+            end
+            g = g / n
+
+            if project_sdf !== nothing && spiral_strength > 0f0
+                ng = _sdf_grad(project_sdf, q, project_eps)
+                nn = norm(ng)
+                if nn > 1f-8
+                    nrm = ng / nn
+                    t = cross(nrm, g)
+                    tn = norm(t)
+                    if tn > 1f-8
+                        t = t / tn
+                        g = g + (spiral_dir * spiral_strength) * t
+                        gn = norm(g)
+                        gn > 1f-8 && (g = g / gn)
+                    end
+                end
+            end
+
+            g
+        end
+
+        k1 = dir(p)
+        k1 == Vec3(0,0,0) && break  # stuck at critical point
+        k2 = dir(p + 0.5f0 * h * k1)
+        k3 = dir(p + 0.5f0 * h * k2)
+        k4 = dir(p + h * k3)
+
+        p_new = p + (h / 6f0) * (k1 + 2f0*k2 + 2f0*k3 + k4)
+
+        if project_sdf !== nothing
+            p_new = _project_to_level!(project_sdf, p_new, project_level, project_eps)
+        end
+
+        # If the step exits the volume, try smaller sub-steps along k1 only
+        if isnan(_φ_at(φ, xs, ys, zs, p_new))
+            p_new = p + h * k1
+            isnan(_φ_at(φ, xs, ys, zs, p_new)) && break
+        end
+
+        push!(path, p_new)
+        p = p_new
+    end
+
+    return path
+end
+
+# ─────────────────────────────────────────────────────────────
+# ENTRY POINT SAMPLING
+# ─────────────────────────────────────────────────────────────
+
+"""
+Sample `n` evenly-spaced points from the *frontier* of the entry zone:
+voxels in entry_mask that have at least one volume-interior neighbor
+outside the entry zone (i.e., where ∇φ > 0 just ahead).
+
+Points are sorted by azimuthal angle around the centroid of the frontier,
+so the `n` samples are distributed uniformly around the entry perimeter.
+"""
+function _entry_frontier_points(entry_mask, mask, xs, ys, zs)
+    nx, ny, nz = size(entry_mask)
+    neighbors6 = ((1,0,0),(-1,0,0),(0,1,0),(0,-1,0),(0,0,1),(0,0,-1))
+
+    # Start from the FIRST FREE voxels (mask=true, NOT entry) adjacent to entry.
+    # At these points φ > 0 and ∇φ is well-defined, unlike entry-zone voxels
+    # where φ=0 on all sides and the gradient may be zero or ill-conditioned.
+    pts = Vec3[]
+    for k in 1:nz, j in 1:ny, i in 1:nx
+        (mask[i, j, k] && !entry_mask[i, j, k]) || continue
+        for (di, dj, dk) in neighbors6
+            ii, jj, kk = i+di, j+dj, k+dk
+            1 <= ii <= nx && 1 <= jj <= ny && 1 <= kk <= nz || continue
+            if entry_mask[ii, jj, kk]
+                push!(pts, Vec3(xs[i], ys[j], zs[k]))
+                break
+            end
+        end
+    end
+    return pts
+end
+
+function _sample_entry_points(entry_mask, mask, xs, ys, zs, n::Int)
+    pts = _entry_frontier_points(entry_mask, mask, xs, ys, zs)
+    isempty(pts) && error("Entry frontier is empty — entry zone may cover the whole volume")
+    n > length(pts) && @warn "Requested $n channels but only $(length(pts)) frontier voxels; clamping"
+    n = min(n, length(pts))
+
+    # Sort by azimuthal angle in the best-fit plane (PCA) for 3D fairness
+    c = Vec3(sum(p[1] for p in pts) / length(pts),
+             sum(p[2] for p in pts) / length(pts),
+             sum(p[3] for p in pts) / length(pts))
+
+    C = zeros(Float64, 3, 3)
+    for p in pts
+        d = Float64.(p - c)
+        C .+= d * d'
+    end
+    C ./= length(pts)
+    eig = eigen(Symmetric(C))
+    order = sortperm(eig.values, rev=true)
+    u = Vec3(eig.vectors[:, order[1]]...)
+    v = Vec3(eig.vectors[:, order[2]]...)
+
+    sort!(pts, by = p -> begin
+        d = p - c
+        atan(dot(d, v), dot(d, u))
+    end)
+
+    idx = round.(Int, range(1, length(pts), length=n))
+    idx = unique(clamp.(idx, 1, length(pts)))
+
+    if length(idx) < n
+        used = falses(length(pts))
+        for i in idx
+            used[i] = true
+        end
+        for i in 1:length(pts)
+            used[i] && continue
+            push!(idx, i)
+            length(idx) >= n && break
+        end
+    end
+
+    return pts[idx]
+end
+
+# ─────────────────────────────────────────────────────────────
+# PUBLIC API
+# ─────────────────────────────────────────────────────────────
+
+"""
+    coverage_paths(volume_sdf, entry_sdf, exit_sdf, n_channels;
+                   bbox_min, bbox_max, resolution=1f0)
+    -> Vector{Vector{Vec3}}
+
+Computes `n_channels` coverage paths through `volume_sdf` flowing from
+the `entry_sdf` zone (φ=0) to the `exit_sdf` zone (φ=1).
+
+Each path is a polyligne Vec3[] that can be fed to `sdf_sweep`.
+
+## Example
+```julia
+include("src/harmonic_paths.jl")  # from project root
+
+# Hollow cylinder layer: outer radius 20, inner 15, height 5
+vol   = p -> max(sdf_cylinder(p, 20f0, 5f0), -sdf_cylinder(p, 15f0, 5f0))
+entry = p -> sdf_cylinder(p, 20f0, 1f0)   # top ring
+exit  = p -> sdf_cylinder(p, 15f0, 1f0)   # inner ring
+
+paths = coverage_paths(vol, entry, exit, 8;
+    bbox_min=Vec3(-22,-22,-3), bbox_max=Vec3(22,22,3), resolution=0.5f0)
+```
+"""
+function coverage_paths(
+    volume_sdf, entry_sdf, exit_sdf,
+    n_channels::Int;
+    bbox_min::Vec3,
+    bbox_max::Vec3,
+    resolution::Float32 = 1.0f0,
+    entry_dilate::Int = 1,
+    exit_dilate::Int = 1,
+    project_sdf = nothing,
+    project_level::Float32 = 0f0,
+    project_eps::Float32 = resolution,
+    spiral_strength::Float32 = 0f0,
+    spiral_dir::Float32 = 1f0
+)
+    println("=== Harmonic coverage paths ===")
+
+    # 1. Voxelize
+    println("Voxelizing...")
+    gv, xs, ys, zs = voxelize(volume_sdf, bbox_min, bbox_max, resolution, use_gpu=false)
+    ge, _,  _,  _  = voxelize(entry_sdf,  bbox_min, bbox_max, resolution, use_gpu=false)
+    gx, _,  _,  _  = voxelize(exit_sdf,   bbox_min, bbox_max, resolution, use_gpu=false)
+
+    mask       = BitArray(gv .< 0)
+    entry_mask = BitArray((ge .< 0) .& mask)
+    exit_mask  = BitArray((gx .< 0) .& mask)
+
+    entry_dilate > 0 && (entry_mask = _dilate_mask(entry_mask, mask, entry_dilate))
+    exit_dilate  > 0 && (exit_mask  = _dilate_mask(exit_mask,  mask, exit_dilate))
+
+    println("Volume voxels : $(count(mask))")
+    println("Entry voxels  : $(count(entry_mask))")
+    println("Exit voxels   : $(count(exit_mask))")
+
+    count(entry_mask) == 0 && error("Entry zone is empty inside volume")
+    count(exit_mask)  == 0 && error("Exit  zone is empty inside volume")
+
+    # 2. Solve Laplace
+    println("Solving Laplace ∇²φ = 0...")
+    φ = harmonic_map(mask, entry_mask, exit_mask)
+    println("φ range: $(round(minimum(filter(!isnan, φ)), digits=3)) … $(round(maximum(filter(!isnan, φ)), digits=3))")
+
+    # 3. Sample entry points (frontier of entry zone)
+    starts = _sample_entry_points(entry_mask, mask, xs, ys, zs, n_channels)
+
+    # 4. Integrate ∇φ with retry if all paths are degenerate
+    frontier = _entry_frontier_points(entry_mask, mask, xs, ys, zs)
+    attempts = 5
+    for attempt in 1:attempts
+        println("Integrating $(length(starts)) paths... (attempt $attempt/$attempts)")
+        paths = [_integrate_path(φ, xs, ys, zs, p;
+                                 project_sdf=project_sdf,
+                                 project_level=project_level,
+                                 project_eps=project_eps,
+                                 spiral_strength=spiral_strength,
+                                 spiral_dir=spiral_dir) for p in starts]
+        valid = filter(path -> length(path) >= 2, paths)
+        if !isempty(valid)
+            dropped = length(paths) - length(valid)
+            dropped > 0 && @warn "coverage_paths: $dropped path(s) with < 2 points dropped"
+            for (i, path) in enumerate(valid)
+                println("  Path $i : $(length(path)) points")
+            end
+            return valid
+        end
+
+        if attempt < attempts
+            n = min(n_channels, length(frontier))
+            starts = frontier[randperm(length(frontier))[1:n]]
+        end
+    end
+
+    error("coverage_paths: no valid paths (all < 2 points) — check entry/exit zones or resolution")
+end
+
+# ─────────────────────────────────────────────────────────────
+# SURFACE COVERAGE PATHS  (geodesic, not volumetric)
+# ─────────────────────────────────────────────────────────────
+
+"""
+    surface_coverage_paths(hot_surface_sdf, entry_sdf, exit_sdf, n_channels;
+                           channel_depth, channel_d, bbox_min, bbox_max, resolution,
+                           entry_dilate, exit_dilate)
+    -> Vector{Vector{Vec3}}
+
+Coverage paths that run ALONG a surface rather than through a volume.
+
+The harmonic map is solved on a **thin shell** at constant `channel_depth` from
+the hot surface, so the gradient flow is geodesic (surface-following), not radial.
+This gives uniform thermal coverage with no wall-to-wall traversal.
+
+## Convention for `hot_surface_sdf`
+
+    hot_surface_sdf(p) = 0     on the hot surface to cool
+    hot_surface_sdf(p) > 0     in the wall material (where channels sit)
+    hot_surface_sdf(p) < 0     in the hot zone (gas, fluid, …)
+
+For a combustion chamber (hot inside a sphere of radius R):
+    `hot_surface_sdf = p -> sdf_sphere(p, R)`
+
+For a spike (hot gas outside, spike body cooled from within):
+    `hot_surface_sdf = p -> -geometry_sdf_spike(p)`
+
+## Parameters
+- `channel_depth` : depth of channel CL below hot surface (same units as SDF)
+- `channel_d`     : channel diameter (same units); determines shell thickness
+"""
+function surface_coverage_paths(
+    hot_surface_sdf,
+    entry_sdf,
+    exit_sdf,
+    n_channels::Int;
+    channel_depth :: Float32,
+    channel_d     :: Float32,
+    bbox_min      :: Vec3,
+    bbox_max      :: Vec3,
+    resolution    :: Float32 = 1.0f0,
+    entry_dilate  :: Int = 1,
+    exit_dilate   :: Int = 1,
+    spiral_strength::Float32 = 0f0,
+    spiral_dir::Float32 = 1f0
+)
+    # Thin shell: voxels within ±shell_half of the channel centerline iso-surface.
+    # The iso-surface  hot_surface_sdf = channel_depth  lives at depth `channel_depth`
+    # inside the wall material (positive side). Use a narrow band around that level set.
+    # We use 60 % of channel_d as margin so the shell has at least ~1 voxel of thickness
+    # at the given resolution.
+    shell_half = max(channel_d * 0.6f0, resolution * 1.1f0)
+    shell_sdf  = let d = channel_depth, r = shell_half
+        p -> abs(Float32(hot_surface_sdf(p)) - d) - r
+    end
+
+    coverage_paths(shell_sdf, entry_sdf, exit_sdf, n_channels;
+                   bbox_min = bbox_min, bbox_max = bbox_max, resolution = resolution,
+                   entry_dilate = entry_dilate, exit_dilate = exit_dilate,
+                   project_sdf = hot_surface_sdf,
+                   project_level = channel_depth,
+                   project_eps = max(resolution * 0.75f0, 0.2f0),
+                   spiral_strength = spiral_strength,
+                   spiral_dir = spiral_dir)
+end
+
+# ─────────────────────────────────────────────────────────────
+# SDF GENERATION FROM PATHS
+# ─────────────────────────────────────────────────────────────
+
+"""
+    channels_sdf(paths, radius) -> Function (p::Vec3 -> Float32)
+
+Build a SDF for all channels: union of sdf_sweep along each polyligne.
+`radius` is the channel cross-section radius (from the CEM).
+"""
+function channels_sdf(paths::Vector{Vector{Vec3}}, radius::Real)
+    r     = Float32(radius)
+    valid = filter(path -> length(path) >= 2, paths)
+    if length(valid) < length(paths)
+        @warn "channels_sdf: $(length(paths) - length(valid)) path(s) with < 2 points dropped"
+    end
+    isempty(valid) && error("channels_sdf: no valid paths (all have < 2 points)")
+    fns = [(p -> sdf_sweep(p, Frames(path), profile_circle(r))) for path in valid]
+    return p -> mapreduce(f -> f(p), sdf_union, fns)
+end
+
+"""
+    apply_channels(volume_sdf, paths, radius) -> Function (p::Vec3 -> Float32)
+
+Subtract cooling channels from `volume_sdf`.
+Returns a new SDF function ready to voxelize/export.
+
+## Example
+```julia
+vol_with_channels = apply_channels(vol, paths, 1.5)
+grid, xs, ys, zs  = voxelize(vol_with_channels, bbox_min, bbox_max, 0.3f0)
+```
+"""
+function apply_channels(volume_sdf, paths::Vector{Vector{Vec3}}, radius::Real)
+    ch = channels_sdf(paths, radius)
+    return p -> sdf_subtract(volume_sdf(p), ch(p))
+end

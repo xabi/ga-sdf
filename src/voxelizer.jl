@@ -9,8 +9,8 @@
 #    pkg> add Metal   # Apple Silicon / AMD Mac
 # ============================================================
 
-include("ga_sdf.jl")
-include("gpu_backend.jl")
+include(joinpath(@__DIR__, "ga_sdf.jl"))
+include(joinpath(@__DIR__, "gpu_backend.jl"))
 
 # ─────────────────────────────────────────────────────────────
 # KERNELS  (defined only when the corresponding backend is loaded)
