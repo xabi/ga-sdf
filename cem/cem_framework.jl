@@ -24,6 +24,7 @@
 # ============================================================
 
 include(joinpath(@__DIR__, "..", "src", "harmonic_paths.jl"))     # → voxelizer.jl → ga_sdf.jl
+include(joinpath(@__DIR__, "..", "src", "surface_paths.jl"))
 using Printf
 using Statistics: mean
 using Meshing
@@ -223,7 +224,10 @@ struct CoolingProblem <: CEMProblem
     exit_dilate      :: Int
     spiral_strength  :: Float32
     spiral_dir       :: Float32
-    path_method      :: Symbol           # :harmonic (default) or :voronoi
+    path_method      :: Symbol           # :harmonic | :voronoi | :surface_revolution
+    profile_fn       :: Any              # R(z) for :surface_revolution (nothing otherwise)
+    z_base           :: Union{Float64,Nothing}   # entry z for :surface_revolution
+    z_tip            :: Union{Float64,Nothing}   # exit  z for :surface_revolution
 end
 
 function CoolingProblem(Q_flow_m3s, T_fluid_K, dp_max_Pa, hot_surface_sdf;
@@ -241,7 +245,10 @@ function CoolingProblem(Q_flow_m3s, T_fluid_K, dp_max_Pa, hot_surface_sdf;
                         exit_dilate      = 1,
                         spiral_strength  = 0.0,
                         spiral_dir       = 1.0,
-                        path_method      = :harmonic)
+                        path_method      = :harmonic,
+                        profile_fn       = nothing,
+                        z_base           = nothing,
+                        z_tip            = nothing)
     depth = channel_depth_mm !== nothing ? Float64(channel_depth_mm) :
             Float64(channel_d_mm) / 2.0 + 0.5
     CoolingProblem(Float64(Q_flow_m3s), Float64(T_fluid_K), Float64(dp_max_Pa),
@@ -253,7 +260,10 @@ function CoolingProblem(Q_flow_m3s, T_fluid_K, dp_max_Pa, hot_surface_sdf;
                    Float32(resolution),
                    Int(entry_dilate), Int(exit_dilate),
                    Float32(spiral_strength), Float32(spiral_dir),
-                   Symbol(path_method))
+                   Symbol(path_method),
+                   profile_fn,
+                   z_base !== nothing ? Float64(z_base) : nothing,
+                   z_tip  !== nothing ? Float64(z_tip)  : nothing)
 end
 
 # ─────────────────────────────────────────────────────────────
@@ -546,7 +556,15 @@ function solve(prob::CoolingProblem; verbose::Bool = true)
     solid_fn  = prob.solid !== nothing             ? _as_sdf(prob.solid) :
                 prob.hot_surface_sdf isa CEMSolution ? geometry_sdf(prob.hot_surface_sdf) :
                 nothing
-    paths = if prob.path_method === :voronoi
+    paths = if prob.path_method === :surface_revolution
+        prob.profile_fn !== nothing ||
+            error("CoolingProblem: profile_fn= required for path_method=:surface_revolution")
+        zb = prob.z_base !== nothing ? prob.z_base : Float64(bmin[3])
+        zt = prob.z_tip  !== nothing ? prob.z_tip  : Float64(bmax[3])
+        surface_revolution_channels(prob.profile_fn, zb, zt, d_mm;
+            n_channels   = n_ch,
+            spiral_turns = Float64(prob.spiral_strength) * Float64(prob.spiral_dir))
+    elseif prob.path_method === :voronoi
         voronoi_coverage_paths(
             hot_sdf, entry_fn, exit_fn, n_ch;
             channel_depth = Float32(prob.channel_depth_mm),

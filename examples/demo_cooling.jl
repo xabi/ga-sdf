@@ -138,7 +138,11 @@ function demo_cylinder(;
         exit_zone        = exit_fn,
         bbox_min         = bbox_min,
         bbox_max         = bbox_max,
-        resolution       = resolution))
+        resolution       = resolution,
+        path_method      = :surface_revolution,
+        profile_fn       = _ -> Float32(R),
+        z_base           = Float64(-h/2 + cap_h),
+        z_tip            = Float64( h/2 - cap_h)))
 
     println(cool_sol)
     render_all(cool_sol; prefix="cylinder_cooling", resolution=resolution)
@@ -261,10 +265,12 @@ function demo_cone(;
         bbox_min         = bbox_min,
         bbox_max         = bbox_max,
         resolution       = resolution,
-        entry_dilate     = entry_dilate,
-        exit_dilate      = exit_dilate,
         spiral_strength  = spiral_strength,
-        spiral_dir       = spiral_dir))
+        spiral_dir       = spiral_dir,
+        path_method      = :surface_revolution,
+        profile_fn       = z -> Float32(R * (H - z) / H),
+        z_base           = Float64(cap_h),
+        z_tip            = Float64(z_exit)))
 
     println(surface_sol)
     println("Physics (surface) : ", physics(surface_sol))
