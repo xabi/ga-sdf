@@ -19,7 +19,8 @@ const OUTPUT_DIR = joinpath(@__DIR__, "..", "output")
 
 """Render both the cooled solid and the channels alone into output/."""
 function render_all(sol::CoolingSolution; prefix="out", resolution=0.5f0,
-                    carved_manifolds::Vector{ManifoldSolution}=ManifoldSolution[])
+                    carved_manifolds::Vector{ManifoldSolution}=ManifoldSolution[],
+                    infill::Union{InfillSolution,Nothing}=nothing)
     resolution = Float32(resolution)
     mkpath(OUTPUT_DIR)
     (bmin, bmax) = bbox(sol)
@@ -54,11 +55,17 @@ function render_all(sol::CoolingSolution; prefix="out", resolution=0.5f0,
     carve_channels!(grid, ch_grid, xs, ys, zs, sol.paths, sol.channel_radius_mm)
     carve_channels!(grid, ch_grid, xs, ys, zs, connectors, sol.channel_radius_mm)
 
-    # 3. Carve plenum manifolds into the solid
+    # 3. Carve plenum/annular manifolds into the solid
     for mani in carved_manifolds
         mani.carved || continue
         (mbmin, mbmax) = bbox(mani)
         carve_sdf!(grid, xs, ys, zs, mani._geometry_sdf, mbmin, mbmax)
+    end
+
+    # 4. Carve infill (hollow out untouched interior)
+    if infill !== nothing
+        (ibmin, ibmax) = bbox(infill)
+        carve_sdf!(grid, xs, ys, zs, infill._cavity_sdf, ibmin, ibmax)
     end
 
     t1 = time()
@@ -435,12 +442,13 @@ function demo_bicone_full(;
         R               = 20f0,
         H               = 25f0,
         d               =  2f0,
-        cap_h           = 10f0,
+        cap_h_entry     = 10f0,
+        cap_h_exit      = 5f0,
         n_ch            =  8,
         resolution      =  1.0f0,
         progress_weight =  0.1f0,
         spiral_dir      =  1f0,
-        topology        = :mst)
+        topology        = :plenum)
 
     resolution = Float32(resolution)
     H          = Float32(H)
@@ -449,8 +457,8 @@ function demo_bicone_full(;
     bicone_hot   = p -> -sdf_bicone(p, R, H)
     bicone_solid = p ->  sdf_bicone(p, R, H)
 
-    entry_fn = p ->  p[3] - cap_h
-    exit_fn  = p -> -(p[3] - (2f0*H - cap_h))
+    entry_fn = p ->  p[3] - cap_h_entry
+    exit_fn  = p -> -(p[3] - (2f0*H - cap_h_exit))
 
     pad      = R + 3f0
     bbox_min = Vec3(-pad, -pad,         -3f0)
@@ -461,7 +469,7 @@ function demo_bicone_full(;
         2e-5, 293.0, 50_000.0, bicone_hot;
         solid            = bicone_solid,
         channel_depth_mm = Float64(d),
-        channel_d_mm     = 1.5,
+        channel_d_mm     = 1.0,
         fluid            = LOX,
         n_channels       = n_ch,
         entry_zone       = entry_fn,
@@ -477,21 +485,21 @@ function demo_bicone_full(;
 
     # ── 2. Inlet manifold (trunk below, distributes to entry ports) ──
     # ── 2. Outlet manifold first (constrains inlet manifold space) ───
-    trunk_out = Vec3(0f0, 0f0, 2f0*H + Float32(H) * 0.4f0)
+    trunk_out = Vec3(0f0, 0f0, -Float32(H) * 0.4f0)
     mani_out  = solve(ManifoldProblem(:collect, 2e-5, trunk_out, cool_sol;
                       topology=topology, dp_max_Pa=20_000.0))
 
-    # ── 3. Inlet manifold — upstream = mani_out (constrained by outlet plenum)
+    # ── 3. Inlet manifold — annular collector to avoid the outlet axial tube
     trunk_in  = Vec3(0f0, 0f0, -Float32(H) * 0.4f0)
     mani_in   = solve(ManifoldProblem(:distribute, 2e-5, trunk_in, cool_sol;
-                      topology=topology, dp_max_Pa=20_000.0, upstream=mani_out))
+                      topology=:annular, dp_max_Pa=20_000.0, upstream=mani_out))
 
     # ── 4. Render ────────────────────────────────────────────
     # Bicone brut (sans canaux) pour référence
     grid0, xs0, ys0, zs0 = voxelize(bicone_solid, bbox_min, bbox_max, resolution; use_gpu=false)
     _export_stl(grid0, xs0, ys0, zs0, joinpath(OUTPUT_DIR, "bicone_full_raw.stl"))
 
-    # Cooling solid + canaux + plenums creusés dedans
+    # Cooling solid + canaux + plenums creusés
     render_all(cool_sol; prefix="bicone_full_cooling", resolution=resolution,
                carved_manifolds=ManifoldSolution[mani_in, mani_out])
 

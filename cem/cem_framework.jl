@@ -449,6 +449,35 @@ base_solid(s::ManifoldSolution) = s.problem.upstream !== nothing ? base_solid(s.
 
 # ─────────────────────────────────────────────────────────────
 
+"""
+    InfillProblem(upstream, wall_margin_mm)
+
+Hollow out all material that is more than `wall_margin_mm` away from any
+surface (outer wall, cooling channels, manifold cavities).
+
+Produces a cavity SDF covering the solid interior that is untouched by any
+upstream solution.  Apply with `carve_sdf!` in render.
+"""
+struct InfillProblem <: CEMProblem
+    upstream       :: CEMSolution
+    wall_margin_mm :: Float32
+end
+
+InfillProblem(upstream, margin) = InfillProblem(upstream, Float32(margin))
+
+struct InfillSolution <: CEMSolution
+    problem      :: InfillProblem
+    _cavity_sdf  :: Function    # negative inside region to carve
+    _bbox_min    :: Vec3
+    _bbox_max    :: Vec3
+end
+
+geometry_sdf(s::InfillSolution) = s._cavity_sdf
+bbox(s::InfillSolution)         = (s._bbox_min, s._bbox_max)
+physics(s::InfillSolution)      = (wall_margin_mm = s.problem.wall_margin_mm,)
+
+# ─────────────────────────────────────────────────────────────
+
 struct StructuralSolution <: CEMSolution
     problem           :: StructuralProblem
     wall_thickness_mm :: Float32
@@ -699,25 +728,33 @@ function solve(prob::ManifoldProblem; verbose=true)
 
     # ── 3. Topology ───────────────────────────────────────────────────────────
     topo   = prob.topology
-    carved = topo === :plenum
+    carved = topo === :plenum || topo === :annular
 
-    if topo === :plenum
+    if topo === :plenum || topo === :annular
         # Trunk tube radius (sized for full flow through the axial tube)
         L_trunk = Float64(norm(prob.trunk_pos - Vec3(0f0, 0f0,
                       Float32(sum(s[3] for s in raw_sinks) / n)))) * 1e-3
         r_in  = _size_manifold_pipe(prob.flow_rate_m3s, prob.dp_max_Pa, max(L_trunk, 1e-3), 1000.0, 1e-3)
-        r_out = Float32(r_in)   # plenum has no wall (it's carved)
+        r_out = Float32(r_in)   # carved topology: no separate wall
 
-        # Use base_solid (not remaining_solid) so the sphere can overlap channels
+        # Use base_solid so the collector can overlap channels
         # but is still prevented from breaking through the outer wall.
         up_base = prob.upstream !== nothing ? base_solid(prob.upstream) : nothing
-        plenum_sdf, branches, pcenter, r_coll = manifold_plenum(prob.trunk_pos, raw_sinks, Float32(r_in);
-                                                                 solid_sdf=up_base,
-                                                                 wall_margin=prob.wall_margin)
-        sdf_fn = plenum_sdf
 
-        all_pts = vcat([prob.trunk_pos, pcenter], raw_sinks)
-        pad     = r_coll + 2f0
+        if topo === :plenum
+            cavity_sdf, branches, pcenter, r_coll = manifold_plenum(prob.trunk_pos, raw_sinks, Float32(r_in);
+                                                                     solid_sdf=up_base,
+                                                                     wall_margin=prob.wall_margin)
+            all_pts = vcat([prob.trunk_pos, pcenter], raw_sinks)
+            pad     = r_coll + 2f0
+        else  # :annular
+            cavity_sdf, branches, ring_center, R_ring = manifold_annular(prob.trunk_pos, raw_sinks, Float32(r_in);
+                                                                          solid_sdf=up_base,
+                                                                          wall_margin=prob.wall_margin)
+            all_pts = vcat([prob.trunk_pos, ring_center], raw_sinks)
+            pad     = R_ring + r_in + 2f0
+        end
+        sdf_fn = cavity_sdf
 
     else
         branches = if topo === :star
@@ -762,6 +799,33 @@ function solve(prob::ManifoldProblem; verbose=true)
         prob.direction, prob.topology, n, length(branches), r_in)
 
     ManifoldSolution(prob, Float32(r_in), branches, sdf_fn, bmin, bmax, carved)
+end
+
+# ─────────────────────────────────────────────────────────────
+
+"""
+    solve(::InfillProblem; verbose=true) → InfillSolution
+
+Builds a cavity SDF covering the interior of the upstream solid that is
+more than `wall_margin_mm` away from any surface.
+
+The shell SDF: `max(d, -d - m)` where `d = remaining_solid(upstream)(p)`.
+  - d > 0             : outside solid → positive (void, unchanged)
+  - -m < d < 0        : wall shell    → negative (kept as material)
+  - d < -m            : deep interior → positive (to be carved)
+
+The cavity to pass to `carve_sdf!` is the negation: `min(-d, d + m)`.
+"""
+function solve(prob::InfillProblem; verbose=true)
+    rs = remaining_solid(prob.upstream)
+    m  = prob.wall_margin_mm
+    # Cavity SDF: negative inside the region to hollow out
+    cavity_sdf = let rs=rs, m=m
+        p -> let d = rs(p); min(-d, d + m); end
+    end
+    (bmin, bmax) = bbox(prob.upstream)
+    verbose && @printf("InfillProblem — wall_margin=%.1f mm\n", m)
+    InfillSolution(prob, cavity_sdf, bmin, bmax)
 end
 
 # ─────────────────────────────────────────────────────────────
