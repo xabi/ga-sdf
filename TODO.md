@@ -9,6 +9,7 @@
 ## CEM framework
 
 - [ ] Étude paramétrique sur chaque problem du CEM framework — objectif : minimiser le nombre de paramètres exposés en déduisant le maximum depuis des données physiques précalculées (e.g. dimensions caractéristiques, débits, températures nominales → rayons, espacements, épaisseurs calculés automatiquement)
+- [ ] Détection automatique des zones éligibles dans une pièce en cours de conception — analyser le volume SDF de la pièce pour identifier les sous-volumes suffisamment grands pour accueillir une solution CEM (lattice, canaux, remplissage) ; critères : volume local, épaisseur de paroi minimale, accessibilité entrée/sortie
 
 ## Démos
 
