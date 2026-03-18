@@ -355,6 +355,49 @@ end
 @inline sdf_plane(p::Vec3, n::Vec3, d::Float32=0f0) = p ⋅ normalize(n) - d
 
 """
+    sdf_cone_iq(p, half_angle, H) -> Float32
+
+Signed distance to a solid cone (Inigo Quilez formula), Z-axis:
+- apex at z = H, base at z = 0 (radius R = H·tan(half_angle))
+- negative inside, positive outside
+
+Adapted from IQ's sdCone (Y-axis, apex at origin).
+"""
+@inline function sdf_cone_iq(p::Vec3, half_angle::Float32, H::Float32)
+    R   = H * tan(half_angle)
+    qx  = R;  qy = -H
+    wx  = sqrt(p[1]^2 + p[2]^2)
+    wy  = p[3] - H
+    dqq = qx^2 + qy^2
+    t_a = clamp((wx * qx + wy * qy) / dqq, 0f0, 1f0)
+    ax  = wx - qx * t_a;  ay = wy - qy * t_a
+    t_b = clamp(wx / qx, 0f0, 1f0)
+    bx  = wx - qx * t_b;  by = wy - qy
+    k   = sign(qy)
+    d   = min(ax^2 + ay^2, bx^2 + by^2)
+    s   = max(k * (wx * qy - wy * qx), k * (wy - qy))
+    sqrt(d) * sign(s)
+end
+sdf_cone_iq(p::Vec3, half_angle::Real, H::Real) = sdf_cone_iq(p, Float32(half_angle), Float32(H))
+
+"""
+    sdf_bicone(p, R, H) -> Float32
+
+Signed distance to a bicone (two cones joined at their equator):
+- bottom tip at z = 0, equator (radius R) at z = H, top tip at z = 2H
+- negative inside, positive outside
+"""
+@inline function sdf_bicone(p::Vec3, R::Float32, H::Float32)
+    r  = sqrt(p[1]^2 + p[2]^2)
+    z  = p[3]
+    L  = sqrt(R^2 + H^2)
+    d_bot = (r * H - z         * R) / L
+    d_top = (r * H - (2f0*H-z) * R) / L
+    max(d_bot, d_top, -z, z - 2f0*H)
+end
+sdf_bicone(p::Vec3, R::Real, H::Real) = sdf_bicone(p, Float32(R), Float32(H))
+
+"""
     sdf_lens(p, r, d)
 
 Biconvex lens of half-height `d` and lens-circle radius `r`.

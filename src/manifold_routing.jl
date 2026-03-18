@@ -5,8 +5,9 @@
 #  directed segments (from, to) forming the pipe network.
 #
 #  Public API:
-#    manifold_star(trunk, sinks)          → segments
-#    manifold_mst(trunk, sinks)           → segments
+#    manifold_star(trunk, sinks)              → segments
+#    manifold_mst(trunk, sinks)              → segments
+#    manifold_plenum(trunk, sinks, r_tube)   → (sdf_fn, segments)
 # ============================================================
 
 # ─────────────────────────────────────────────────────────────
@@ -98,4 +99,67 @@ function manifold_mst(trunk::Vec3, sinks::Vector{Vec3})
     end
 
     return segments
+end
+
+# ─────────────────────────────────────────────────────────────
+# PLENUM — spherical collector + axial trunk tube (carved into solid)
+# ─────────────────────────────────────────────────────────────
+
+"""
+    manifold_plenum(trunk, sinks, r_tube) → (sdf_fn, segments)
+
+Plenum topology: a spherical collector centered on-axis at the mean z of the
+sinks, sized to encompass all port positions, connected to `trunk` by a single
+axial tube of radius `r_tube`.
+
+Returns:
+- `sdf_fn` : SDF of the plenum cavity (negative inside) — to be subtracted
+  from the solid with `carve_sdf!`
+- `segments` : [(center, trunk)] for pipe sizing bookkeeping
+"""
+function manifold_plenum(trunk::Vec3, sinks::Vector{Vec3}, r_tube::Float32;
+                         solid_sdf=nothing, wall_margin::Float32=1.0f0)
+    isempty(sinks) && error("manifold_plenum: no sinks")
+
+    # Collector center: on axis (x=0, y=0) at mean z of ports
+    z_mean  = Float32(sum(s[3] for s in sinks) / length(sinks))
+    center  = Vec3(0f0, 0f0, z_mean)
+
+    # Collector radius: encompasses all sinks + margin
+    r_geom  = maximum(norm(s - center) for s in sinks) + 1.5f0 * r_tube
+
+    # If solid_sdf provided: shrink sphere until it fits inside the remaining solid.
+    # Binary search on r ∈ [r_tube, r_geom]: find largest r such that sphere
+    # doesn't carve outside the solid (solid_sdf < 0 at all sphere surface points).
+    r_coll = if solid_sdf !== nothing
+        # Sample sphere surface at 26 directions and check solid_sdf
+        dirs = [Vec3(x,y,z) for x in (-1f0,0f0,1f0) for y in (-1f0,0f0,1f0) for z in (-1f0,0f0,1f0)
+                if x != 0f0 || y != 0f0 || z != 0f0]
+        dirs = [d / norm(d) for d in dirs]
+        r_lo, r_hi = r_tube, r_geom
+        for _ in 1:12   # 12 bisection steps → ~0.03% precision
+            r_mid = (r_lo + r_hi) / 2f0
+            # Sphere must stay at least wall_margin inside the solid at all sample directions
+            fits  = all(solid_sdf(center + r_mid * d) < -wall_margin for d in dirs)
+            fits ? (r_lo = r_mid) : (r_hi = r_mid)
+        end
+        r_lo
+    else
+        r_geom
+    end
+
+    # SDF: union of sphere (collector) + capsule (trunk tube)
+    sdf_fn = let center=center, r_coll=r_coll, trunk=trunk, r_tube=r_tube
+        function(p::Vec3)
+            d_sphere = norm(p - center) - r_coll
+            ab  = trunk - center
+            ab2 = dot(ab, ab)
+            t   = ab2 > 1f-12 ? clamp(dot(p - center, ab) / ab2, 0f0, 1f0) : 0f0
+            d_tube = norm(p - center - t * ab) - r_tube
+            min(d_sphere, d_tube)
+        end
+    end
+
+    segments = [(center, trunk)]
+    return sdf_fn, segments, center, r_coll
 end

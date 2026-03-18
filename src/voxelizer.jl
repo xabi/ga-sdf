@@ -98,6 +98,37 @@ offset(grid::Array{Float32,3}, δ::Float32) = grid .- δ
 offset(grid::Array{Float32,3}, δ::Real)    = offset(grid, Float32(δ))
 
 """
+    carve_sdf!(solid_grid, xs, ys, zs, sdf_fn, bbox_min, bbox_max)
+
+Subtract an arbitrary SDF cavity from a voxel solid grid.
+Equivalent to `solid = sdf_subtract(solid, cavity_sdf)` in voxel space:
+  `grid[i,j,k] = max(grid[i,j,k], -sdf_fn(p))`
+
+Only iterates over voxels within [bbox_min, bbox_max] for efficiency.
+"""
+function carve_sdf!(solid_grid::Array{Float32,3}, xs, ys, zs,
+                    sdf_fn, bbox_min::Vec3, bbox_max::Vec3)
+    nx, ny, nz = size(solid_grid)
+    i0 = max(1, searchsortedfirst(xs, bbox_min[1]))
+    i1 = min(nx, searchsortedlast(xs,  bbox_max[1]))
+    j0 = max(1, searchsortedfirst(ys, bbox_min[2]))
+    j1 = min(ny, searchsortedlast(ys,  bbox_max[2]))
+    k0 = max(1, searchsortedfirst(zs, bbox_min[3]))
+    k1 = min(nz, searchsortedlast(zs,  bbox_max[3]))
+    Threads.@threads for k in k0:k1
+        for j in j0:j1, i in i0:i1
+            @inbounds sval = solid_grid[i, j, k]
+            sval >= 0f0 && continue   # already void — cavity constrained to solid
+            p   = Vec3(xs[i], ys[j], zs[k])
+            val = Float32(sdf_fn(p))
+            if val < 0f0
+                @inbounds solid_grid[i, j, k] = max(sval, -val)
+            end
+        end
+    end
+end
+
+"""
     port_connectors(ports, solid_sdf, r_mm; step=nothing, max_steps=60)
 
 For each port (a point inside the solid), march along ∇solid_sdf until outside,
@@ -175,10 +206,9 @@ function carve_channels!(solid_grid::Array{Float32,3},
                 dist = norm(p - a - t * ab)
                 if dist < r_mm
                     sval = @inbounds solid_grid[i, j, k]
+                    sval >= 0f0 && continue   # already void — don't carve outside solid
                     @inbounds solid_grid[i, j, k] = max(sval, r_mm - dist)
-                    if sval < 0f0   # only mark channel voxels that were inside the solid
-                        @inbounds ch_grid[i, j, k] = min(ch_grid[i, j, k], dist - r_mm)
-                    end
+                    @inbounds ch_grid[i, j, k]    = min(ch_grid[i, j, k], dist - r_mm)
                 end
             end
         end

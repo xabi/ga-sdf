@@ -18,7 +18,8 @@ include(joinpath(@__DIR__, "..", "cem", "cem_framework.jl"))
 const OUTPUT_DIR = joinpath(@__DIR__, "..", "output")
 
 """Render both the cooled solid and the channels alone into output/."""
-function render_all(sol::CoolingSolution; prefix="out", resolution=0.5f0)
+function render_all(sol::CoolingSolution; prefix="out", resolution=0.5f0,
+                    carved_manifolds::Vector{ManifoldSolution}=ManifoldSolution[])
     resolution = Float32(resolution)
     mkpath(OUTPUT_DIR)
     (bmin, bmax) = bbox(sol)
@@ -35,11 +36,30 @@ function render_all(sol::CoolingSolution; prefix="out", resolution=0.5f0)
     println("Voxelization   : $(round(time()-t0, digits=2))s")
 
     # 2. Carve channels + port connectors (through-holes at entry/exit)
-    ch_grid    = fill(1f0, size(grid)...)
-    connectors = port_connectors(vcat(sol._ports_entry, sol._ports_exit),
-                                 sol._solid_sdf, sol.channel_radius_mm)
+    ch_grid = fill(1f0, size(grid)...)
+
+    # Ports covered by a plenum manifold don't need individual connectors —
+    # the plenum tube already opens the path from the solid to the trunk.
+    plenum_covered = Set{Vec3}()
+    for m in carved_manifolds
+        m.carved || continue
+        for p in covered_ports(m)
+            push!(plenum_covered, p)
+        end
+    end
+    free_ports = filter(p -> !any(q -> norm(p - q) < 0.5f0, plenum_covered),
+                        vcat(sol._ports_entry, sol._ports_exit))
+
+    connectors = port_connectors(free_ports, sol._solid_sdf, sol.channel_radius_mm)
     carve_channels!(grid, ch_grid, xs, ys, zs, sol.paths, sol.channel_radius_mm)
     carve_channels!(grid, ch_grid, xs, ys, zs, connectors, sol.channel_radius_mm)
+
+    # 3. Carve plenum manifolds into the solid
+    for mani in carved_manifolds
+        mani.carved || continue
+        (mbmin, mbmax) = bbox(mani)
+        carve_sdf!(grid, xs, ys, zs, mani._geometry_sdf, mbmin, mbmax)
+    end
 
     t1 = time()
     _export_stl(grid, xs, ys, zs, solid_path)
@@ -174,43 +194,6 @@ end
 # ── Problem 3 : True cone, fluid enters at base, exits at apex
 # ─────────────────────────────────────────────────────────────
 
-"""
-    sdf_cone_iq(p, half_angle, H) -> Float32
-
-Signed distance to the INTERIOR of a cone (IQ formula, Z-axis):
-  - apex    at z = H  (tip)
-  - base    at z = 0  (open circle of radius R = H*tan(half_angle))
-  - H       : height [same units as coordinates]
-  - half_angle : half-opening angle [radians]
-
-Returns negative inside (hot zone), positive outside (wall material).
-Satisfies the hot_surface_sdf convention for CoolingProblem.
-
-Adapted from Inigo Quilez's sdCone (Y-axis, apex at origin).
-Substitution: IQ's w.y -> p[3] - H  (shifts apex to z = H).
-"""
-function sdf_cone_iq(p::Vec3, half_angle::Float32, H::Float32)
-    R   = H * tan(half_angle)      # base radius
-    qx  = R;  qy = -H             # IQ's q = (R, -H)
-    wx  = sqrt(p[1]^2 + p[2]^2)   # radial distance
-    wy  = p[3] - H                 # 0 at apex, -H at base
-
-    dqq = qx^2 + qy^2
-
-    # Closest point on the lateral slant
-    t_a = clamp((wx * qx + wy * qy) / dqq, 0f0, 1f0)
-    ax  = wx - qx * t_a;  ay = wy - qy * t_a
-
-    # Closest point on the base cap
-    t_b = clamp(wx / qx, 0f0, 1f0)
-    bx  = wx - qx * t_b;  by = wy - qy   # wy + H = p[3]
-
-    k = sign(qy)   # = -1
-    d = min(ax^2 + ay^2, bx^2 + by^2)
-    s = max(k * (wx * qy - wy * qx), k * (wy - qy))
-
-    sqrt(d) * sign(s)
-end
 
 """
     demo_cone(; R, H, d, tube_r, n_ch, resolution, entry_dilate, exit_dilate, spiral_strength, spiral_dir)
@@ -394,7 +377,7 @@ function demo_bicone_field(;
         R               = 20f0,
         H               = 25f0,    # half-height (each cone is H tall)
         d               =  2f0,
-        cap_h           =  5f0,
+        cap_h           =  10f0,
         n_ch            = 20,
         resolution      = 1.0f0,
         progress_weight = 0.1f0,
@@ -405,24 +388,8 @@ function demo_bicone_field(;
     H          = Float32(H)
     println("\n══ Bicone field coverage ══\n")
 
-    # Proper bicone SDF — no base-cap singularity.
-    # In (r,z) space the bicone is a diamond with vertices (0,0),(R,H),(0,2H).
-    # The 4 half-plane inequalities define the interior; max of their signed
-    # distances gives the correct SDF (negative inside, positive outside).
-    L  = sqrt(R^2 + H^2)
-    bicone_sdf = let R=R, H=H, L=L
-        function(p::Vec3)
-            r    = sqrt(p[1]^2 + p[2]^2)
-            z    = Float32(p[3])
-            # signed distance to each bounding half-plane (< 0 inside)
-            d_bot = (r * H - z         * R) / L   # bottom slant
-            d_top = (r * H - (2f0*H-z) * R) / L   # top slant
-            max(d_bot, d_top, -z, z - 2f0*H)
-        end
-    end
-
-    bicone_hot   = p -> -bicone_sdf(p)   # > 0 in solid (metal), < 0 outside (hot zone)
-    bicone_solid = p ->  bicone_sdf(p)   # < 0 in metal (allowed), >= 0 outside (excluded)
+    bicone_hot   = p -> -sdf_bicone(p, R, H)
+    bicone_solid = p ->  sdf_bicone(p, R, H)
 
     # Entry: near bottom tip (z < cap_h)
     entry_fn = p ->  p[3] - cap_h
@@ -468,7 +435,7 @@ function demo_bicone_full(;
         R               = 20f0,
         H               = 25f0,
         d               =  2f0,
-        cap_h           =  5f0,
+        cap_h           = 10f0,
         n_ch            =  8,
         resolution      =  1.0f0,
         progress_weight =  0.1f0,
@@ -479,16 +446,8 @@ function demo_bicone_full(;
     H          = Float32(H)
     println("\n══ Bicone complet : cooling + manifolds ══\n")
 
-    # ── Bicone SDF ────────────────────────────────────────────
-    L = sqrt(R^2 + H^2)
-    bicone_sdf = let R=R, H=H, L=L
-        function(p::Vec3)
-            r = sqrt(p[1]^2 + p[2]^2); z = Float32(p[3])
-            max((r*H - z*R)/L, (r*H - (2f0*H-z)*R)/L, -z, z - 2f0*H)
-        end
-    end
-    bicone_hot   = p -> -bicone_sdf(p)
-    bicone_solid = p ->  bicone_sdf(p)
+    bicone_hot   = p -> -sdf_bicone(p, R, H)
+    bicone_solid = p ->  sdf_bicone(p, R, H)
 
     entry_fn = p ->  p[3] - cap_h
     exit_fn  = p -> -(p[3] - (2f0*H - cap_h))
@@ -517,25 +476,33 @@ function demo_bicone_full(;
     println(cool_sol)
 
     # ── 2. Inlet manifold (trunk below, distributes to entry ports) ──
-    trunk_in  = Vec3(0f0, 0f0, -Float32(H) * 0.4f0)
-    mani_in   = solve(ManifoldProblem(:distribute, 2e-5, trunk_in, cool_sol;
-                      topology=topology, dp_max_Pa=20_000.0))
-
-    # ── 3. Outlet manifold (trunk above, collects from exit ports) ───
+    # ── 2. Outlet manifold first (constrains inlet manifold space) ───
     trunk_out = Vec3(0f0, 0f0, 2f0*H + Float32(H) * 0.4f0)
     mani_out  = solve(ManifoldProblem(:collect, 2e-5, trunk_out, cool_sol;
                       topology=topology, dp_max_Pa=20_000.0))
 
-    # ── 4. Render ────────────────────────────────────────────
-    render_all(cool_sol; prefix="bicone_full_cooling", resolution=resolution)
+    # ── 3. Inlet manifold — upstream = mani_out (constrained by outlet plenum)
+    trunk_in  = Vec3(0f0, 0f0, -Float32(H) * 0.4f0)
+    mani_in   = solve(ManifoldProblem(:distribute, 2e-5, trunk_in, cool_sol;
+                      topology=topology, dp_max_Pa=20_000.0, upstream=mani_out))
 
+    # ── 4. Render ────────────────────────────────────────────
+    # Bicone brut (sans canaux) pour référence
+    grid0, xs0, ys0, zs0 = voxelize(bicone_solid, bbox_min, bbox_max, resolution; use_gpu=false)
+    _export_stl(grid0, xs0, ys0, zs0, joinpath(OUTPUT_DIR, "bicone_full_raw.stl"))
+
+    # Cooling solid + canaux + plenums creusés dedans
+    render_all(cool_sol; prefix="bicone_full_cooling", resolution=resolution,
+               carved_manifolds=ManifoldSolution[mani_in, mani_out])
+
+    # Manifolds additifs (MST/star) : rendu séparé dans leur propre bbox
     mkpath(OUTPUT_DIR)
-    (bmin_in,  bmax_in)  = bbox(mani_in)
-    (bmin_out, bmax_out) = bbox(mani_out)
-    grid, xs, ys, zs = voxelize(mani_in._geometry_sdf,  bmin_in,  bmax_in,  resolution; use_gpu=false)
-    _export_stl(grid, xs, ys, zs, joinpath(OUTPUT_DIR, "bicone_full_manifold_in.stl"))
-    grid, xs, ys, zs = voxelize(mani_out._geometry_sdf, bmin_out, bmax_out, resolution; use_gpu=false)
-    _export_stl(grid, xs, ys, zs, joinpath(OUTPUT_DIR, "bicone_full_manifold_out.stl"))
+    for (mani, name) in [(mani_in, "manifold_in"), (mani_out, "manifold_out")]
+        mani.carved && continue   # plenum : pas de pièce séparée
+        (mbmin, mbmax) = bbox(mani)
+        grid, xs, ys, zs = voxelize(mani._geometry_sdf, mbmin, mbmax, resolution; use_gpu=false)
+        _export_stl(grid, xs, ys, zs, joinpath(OUTPUT_DIR, "bicone_full_$(name).stl"))
+    end
 
     println("\nDone.")
     return cool_sol, mani_in, mani_out

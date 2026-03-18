@@ -99,6 +99,25 @@ Radius of coolant channels [mm].  Used by ManifoldProblem to size pipes.
 channel_radius(::CEMSolution) = nothing
 
 """
+    remaining_solid(sol) → Function (p::Vec3 → Float32)
+
+SDF of the solid after applying this solution's carvings.
+Used by downstream problems to know the available space.
+
+Default: delegates to geometry_sdf (no additional carving).
+"""
+remaining_solid(sol::CEMSolution) = geometry_sdf(sol)
+
+"""
+    base_solid(sol) → Function (p::Vec3 → Float32)
+
+SDF of the original solid before any carving (channels, manifolds…).
+Used to constrain geometry so it never breaks through the outer wall,
+without being restricted by upstream carvings (channels, other manifolds).
+"""
+base_solid(sol::CEMSolution) = geometry_sdf(sol)
+
+"""
     physics(sol) → NamedTuple
 
 All scalar physics results (Isp, h, dp, wall thickness...).
@@ -293,23 +312,29 @@ or a `Vector{Vec3}`.
 - `dp_max_Pa`    : pressure drop budget per branch [Pa] (default 50 000)
 """
 struct ManifoldProblem <: CEMProblem
-    direction     :: Symbol        # :distribute or :collect
+    direction     :: Symbol                      # :distribute or :collect
     flow_rate_m3s :: Float64
     trunk_pos     :: Vec3
-    sinks         :: Any           # CoolingSolution | Vector{Vec3}
+    sinks         :: Any                         # CoolingSolution | Vector{Vec3}
     pipe_wall_t   :: Float64
     dp_max_Pa     :: Float64
-    topology      :: Symbol        # :star | :mst | :steiner | :annular | :auto
+    topology      :: Symbol                      # :star | :mst | :plenum | :annular | :auto
+    upstream      :: Union{CEMSolution, Nothing} # previous solution constraining available space
+    wall_margin   :: Float32                     # min wall thickness to preserve [mm] (plenum only)
 end
 
 function ManifoldProblem(direction, flow_rate_m3s, trunk_pos, sinks;
-                         pipe_wall_t=0.5, dp_max_Pa=50_000.0, topology=:mst)
+                         pipe_wall_t=0.5, dp_max_Pa=50_000.0, topology=:mst,
+                         upstream=nothing, wall_margin=1.0)
     direction ∈ (:distribute, :collect) ||
         error("ManifoldProblem direction must be :distribute or :collect")
-    topology ∈ (:star, :mst, :steiner, :annular, :auto) ||
-        error("ManifoldProblem topology must be :star | :mst | :steiner | :annular | :auto")
+    topology ∈ (:star, :mst, :steiner, :annular, :plenum, :auto) ||
+        error("ManifoldProblem topology must be :star | :mst | :steiner | :annular | :plenum | :auto")
+    # Default upstream: the sinks solution itself (if it's a CEMSolution)
+    up = upstream !== nothing ? upstream :
+         sinks isa CEMSolution ? sinks : nothing
     ManifoldProblem(direction, Float64(flow_rate_m3s), Vec3(trunk_pos),
-                    sinks, Float64(pipe_wall_t), Float64(dp_max_Pa), topology)
+                    sinks, Float64(pipe_wall_t), Float64(dp_max_Pa), topology, up, Float32(wall_margin))
 end
 
 # ─────────────────────────────────────────────────────────────
@@ -380,7 +405,11 @@ physics(s::CoolingSolution)        = (channel_radius_mm = s.channel_radius_mm,
                                       dp_Pa             = s.dp_Pa,
                                       h_W_m2K           = s.h_W_m2K)
 
-port_exits(s::CoolingSolution) = s._ports_exit
+port_exits(s::CoolingSolution)      = s._ports_exit
+base_solid(s::CoolingSolution)      = s._solid_sdf
+remaining_solid(s::CoolingSolution) = let solid=s._solid_sdf, ch=s._channel_sdf
+    p -> sdf_subtract(solid(p), ch(p))
+end
 
 # ─────────────────────────────────────────────────────────────
 
@@ -391,12 +420,32 @@ struct ManifoldSolution <: CEMSolution
     _geometry_sdf   :: Function
     _bbox_min       :: Vec3
     _bbox_max       :: Vec3
+    carved          :: Bool     # true = subtract from solid; false = additive pipe
 end
 
 geometry_sdf(s::ManifoldSolution) = s._geometry_sdf
 bbox(s::ManifoldSolution)         = (s._bbox_min, s._bbox_max)
 physics(s::ManifoldSolution)      = (n_branches     = length(s.branches),
                                      pipe_radius_mm = s.pipe_radius_mm)
+
+# Ports covered by this manifold (used to skip port_connectors in render_all)
+function covered_ports(s::ManifoldSolution)
+    prob = s.problem
+    if prob.sinks isa CoolingSolution
+        prob.direction == :distribute ? prob.sinks._ports_entry : prob.sinks._ports_exit
+    elseif prob.sinks isa CEMSolution
+        prob.direction == :distribute ? port_positions(prob.sinks) : port_exits(prob.sinks)
+    else
+        Vec3[]
+    end
+end
+
+function remaining_solid(s::ManifoldSolution)
+    up_sdf = s.problem.upstream !== nothing ? remaining_solid(s.problem.upstream) : nothing
+    up_sdf === nothing && return geometry_sdf(s)
+    s.carved ? (let u=up_sdf, g=s._geometry_sdf; p -> sdf_subtract(u(p), g(p)); end) : up_sdf
+end
+base_solid(s::ManifoldSolution) = s.problem.upstream !== nothing ? base_solid(s.problem.upstream) : geometry_sdf(s)
 
 # ─────────────────────────────────────────────────────────────
 
@@ -414,9 +463,11 @@ bbox(s::StructuralSolution)           = (s._bbox_min, s._bbox_max)
 # Delegate port protocol to the wrapped source
 entry_sdf(s::StructuralSolution)      = entry_sdf(s._source)
 exit_sdf(s::StructuralSolution)       = exit_sdf(s._source)
-port_positions(s::StructuralSolution) = port_positions(s._source)
-port_exits(s::StructuralSolution)     = port_exits(s._source)
-channel_radius(s::StructuralSolution) = channel_radius(s._source)
+port_positions(s::StructuralSolution)  = port_positions(s._source)
+port_exits(s::StructuralSolution)      = port_exits(s._source)
+channel_radius(s::StructuralSolution)  = channel_radius(s._source)
+remaining_solid(s::StructuralSolution) = s._geometry_sdf
+base_solid(s::StructuralSolution)      = s._geometry_sdf
 physics(s::StructuralSolution)        = (wall_thickness_mm = s.wall_thickness_mm,
                                          safety_factor     = s.problem.material.safety_factor)
 
@@ -642,54 +693,75 @@ function solve(prob::ManifoldProblem; verbose=true)
     end
     isempty(raw_sinks) && error("ManifoldProblem: no sink positions found")
 
-    # ── 2. Topology ───────────────────────────────────────────────────────────
-    topo = prob.topology
-    branches = if topo === :star
-        manifold_star(prob.trunk_pos, raw_sinks)
-    elseif topo === :mst || topo === :auto
-        manifold_mst(prob.trunk_pos, raw_sinks)
+    # ── 2. Pipe sizing ────────────────────────────────────────────────────────
+    n    = length(raw_sinks)
+    Q_ch = prob.flow_rate_m3s / n
+
+    # ── 3. Topology ───────────────────────────────────────────────────────────
+    topo   = prob.topology
+    carved = topo === :plenum
+
+    if topo === :plenum
+        # Trunk tube radius (sized for full flow through the axial tube)
+        L_trunk = Float64(norm(prob.trunk_pos - Vec3(0f0, 0f0,
+                      Float32(sum(s[3] for s in raw_sinks) / n)))) * 1e-3
+        r_in  = _size_manifold_pipe(prob.flow_rate_m3s, prob.dp_max_Pa, max(L_trunk, 1e-3), 1000.0, 1e-3)
+        r_out = Float32(r_in)   # plenum has no wall (it's carved)
+
+        # Use base_solid (not remaining_solid) so the sphere can overlap channels
+        # but is still prevented from breaking through the outer wall.
+        up_base = prob.upstream !== nothing ? base_solid(prob.upstream) : nothing
+        plenum_sdf, branches, pcenter, r_coll = manifold_plenum(prob.trunk_pos, raw_sinks, Float32(r_in);
+                                                                 solid_sdf=up_base,
+                                                                 wall_margin=prob.wall_margin)
+        sdf_fn = plenum_sdf
+
+        all_pts = vcat([prob.trunk_pos, pcenter], raw_sinks)
+        pad     = r_coll + 2f0
+
     else
-        # :steiner and :annular fall back to MST until implemented
-        @warn "ManifoldProblem: topology :$topo not yet implemented, falling back to :mst"
-        manifold_mst(prob.trunk_pos, raw_sinks)
-    end
-
-    # ── 3. Pipe sizing: each branch carries flow/N ────────────────────────────
-    n      = length(raw_sinks)
-    Q_ch   = prob.flow_rate_m3s / n
-    L_mean = Float64(mean(norm(b - a) for (a, b) in branches)) * 1e-3
-    r_in   = _size_manifold_pipe(Q_ch, prob.dp_max_Pa, L_mean, 1000.0, 1e-3)
-    r_out  = Float32(r_in + Float32(prob.pipe_wall_t))
-
-    # ── 4. SDF: union of hollow capsules ──────────────────────────────────────
-    sdf_fn = let branches=branches, r_in=r_in, r_out=r_out
-        p -> begin
-            d = typemax(Float32)
-            for (A, B) in branches
-                outer = sdf_capsule(p, A, B, r_out)
-                inner = sdf_capsule(p, A, B, r_in)
-                pipe  = sdf_subtract(outer, inner)
-                d = sdf_union(d, pipe)
-            end
-            d
+        branches = if topo === :star
+            manifold_star(prob.trunk_pos, raw_sinks)
+        elseif topo === :mst || topo === :auto
+            manifold_mst(prob.trunk_pos, raw_sinks)
+        else
+            @warn "ManifoldProblem: topology :$topo not yet implemented, falling back to :mst"
+            manifold_mst(prob.trunk_pos, raw_sinks)
         end
+
+        L_mean = Float64(mean(norm(b - a) for (a, b) in branches)) * 1e-3
+        r_in   = _size_manifold_pipe(Q_ch, prob.dp_max_Pa, L_mean, 1000.0, 1e-3)
+        r_out  = Float32(r_in + Float32(prob.pipe_wall_t))
+
+        sdf_fn = let branches=branches, r_in=r_in, r_out=r_out
+            p -> begin
+                d = typemax(Float32)
+                for (A, B) in branches
+                    outer = sdf_capsule(p, A, B, r_out)
+                    inner = sdf_capsule(p, A, B, r_in)
+                    d = sdf_union(d, sdf_subtract(outer, inner))
+                end
+                d
+            end
+        end
+
+        all_pts = vcat([prob.trunk_pos], raw_sinks)
+        pad     = r_out + 2f0
     end
 
-    # ── 5. Bbox ───────────────────────────────────────────────────────────────
-    all_pts = vcat([prob.trunk_pos], raw_sinks)
-    pad     = r_out + 2f0
-    bmin    = Vec3(minimum(p[1] for p in all_pts) - pad,
-                   minimum(p[2] for p in all_pts) - pad,
-                   minimum(p[3] for p in all_pts) - pad)
-    bmax    = Vec3(maximum(p[1] for p in all_pts) + pad,
-                   maximum(p[2] for p in all_pts) + pad,
-                   maximum(p[3] for p in all_pts) + pad)
+    # ── 4. Bbox ───────────────────────────────────────────────────────────────
+    bmin = Vec3(minimum(p[1] for p in all_pts) - pad,
+                minimum(p[2] for p in all_pts) - pad,
+                minimum(p[3] for p in all_pts) - pad)
+    bmax = Vec3(maximum(p[1] for p in all_pts) + pad,
+                maximum(p[2] for p in all_pts) + pad,
+                maximum(p[3] for p in all_pts) + pad)
 
     verbose && @printf(
         "ManifoldProblem (%s, :%s) — %d sinks  %d segments  pipe r=%.2f mm\n",
         prob.direction, prob.topology, n, length(branches), r_in)
 
-    ManifoldSolution(prob, r_in, branches, sdf_fn, bmin, bmax)
+    ManifoldSolution(prob, Float32(r_in), branches, sdf_fn, bmin, bmax, carved)
 end
 
 # ─────────────────────────────────────────────────────────────
