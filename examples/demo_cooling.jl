@@ -34,9 +34,12 @@ function render_all(sol::CoolingSolution; prefix="out", resolution=0.5f0)
     grid, xs, ys, zs = voxelize(sol._solid_sdf, bmin, bmax, resolution; use_gpu=false)
     println("Voxelization   : $(round(time()-t0, digits=2))s")
 
-    # 2. Carve channels in voxel space — only touches local bbox of each capsule
-    ch_grid = fill(1f0, size(grid)...)
+    # 2. Carve channels + port connectors (through-holes at entry/exit)
+    ch_grid    = fill(1f0, size(grid)...)
+    connectors = port_connectors(vcat(sol._ports_entry, sol._ports_exit),
+                                 sol._solid_sdf, sol.channel_radius_mm)
     carve_channels!(grid, ch_grid, xs, ys, zs, sol.paths, sol.channel_radius_mm)
+    carve_channels!(grid, ch_grid, xs, ys, zs, connectors, sol.channel_radius_mm)
 
     t1 = time()
     _export_stl(grid, xs, ys, zs, solid_path)
@@ -449,6 +452,93 @@ function demo_bicone_field(;
     println(sol)
     render_all(sol; prefix="bicone_$(path_method)", resolution=resolution)
     return sol
+end
+
+# ─────────────────────────────────────────────────────────────
+# ── Problem 5 : Bicone complet — cooling + manifolds inlet/outlet
+# ─────────────────────────────────────────────────────────────
+
+"""
+    demo_bicone_full(; kwargs...)
+
+Bicone with cooling channels + inlet manifold (trunk below) + outlet manifold (trunk above).
+Chains: CoolingProblem → ManifoldProblem(:distribute) + ManifoldProblem(:collect).
+"""
+function demo_bicone_full(;
+        R               = 20f0,
+        H               = 25f0,
+        d               =  2f0,
+        cap_h           =  5f0,
+        n_ch            =  8,
+        resolution      =  1.0f0,
+        progress_weight =  0.1f0,
+        spiral_dir      =  1f0,
+        topology        = :mst)
+
+    resolution = Float32(resolution)
+    H          = Float32(H)
+    println("\n══ Bicone complet : cooling + manifolds ══\n")
+
+    # ── Bicone SDF ────────────────────────────────────────────
+    L = sqrt(R^2 + H^2)
+    bicone_sdf = let R=R, H=H, L=L
+        function(p::Vec3)
+            r = sqrt(p[1]^2 + p[2]^2); z = Float32(p[3])
+            max((r*H - z*R)/L, (r*H - (2f0*H-z)*R)/L, -z, z - 2f0*H)
+        end
+    end
+    bicone_hot   = p -> -bicone_sdf(p)
+    bicone_solid = p ->  bicone_sdf(p)
+
+    entry_fn = p ->  p[3] - cap_h
+    exit_fn  = p -> -(p[3] - (2f0*H - cap_h))
+
+    pad      = R + 3f0
+    bbox_min = Vec3(-pad, -pad,         -3f0)
+    bbox_max = Vec3( pad,  pad, 2f0*H + 3f0)
+
+    # ── 1. Cooling channels ───────────────────────────────────
+    cool_sol = solve(CoolingProblem(
+        2e-5, 293.0, 50_000.0, bicone_hot;
+        solid            = bicone_solid,
+        channel_depth_mm = Float64(d),
+        channel_d_mm     = 1.5,
+        fluid            = LOX,
+        n_channels       = n_ch,
+        entry_zone       = entry_fn,
+        exit_zone        = exit_fn,
+        bbox_min         = bbox_min,
+        bbox_max         = bbox_max,
+        resolution       = resolution,
+        path_method      = :field,
+        spiral_strength  = Float64(progress_weight),
+        spiral_dir       = Float64(spiral_dir)))
+
+    println(cool_sol)
+
+    # ── 2. Inlet manifold (trunk below, distributes to entry ports) ──
+    trunk_in  = Vec3(0f0, 0f0, -Float32(H) * 0.4f0)
+    mani_in   = solve(ManifoldProblem(:distribute, 2e-5, trunk_in, cool_sol;
+                      topology=topology, dp_max_Pa=20_000.0))
+
+    # ── 3. Outlet manifold (trunk above, collects from exit ports) ───
+    trunk_out = Vec3(0f0, 0f0, 2f0*H + Float32(H) * 0.4f0)
+    mani_out  = solve(ManifoldProblem(:collect, 2e-5, trunk_out, cool_sol;
+                      topology=topology, dp_max_Pa=20_000.0))
+
+    # ── 4. Render ────────────────────────────────────────────
+    render_all(cool_sol; prefix="bicone_full_cooling", resolution=resolution)
+
+    mkpath(OUTPUT_DIR)
+    (bmin_in,  bmax_in)  = bbox(mani_in)
+    (bmin_out, bmax_out) = bbox(mani_out)
+    grid, xs, ys, zs = voxelize(mani_in._geometry_sdf,  bmin_in,  bmax_in,  resolution; use_gpu=false)
+    _export_stl(grid, xs, ys, zs, joinpath(OUTPUT_DIR, "bicone_full_manifold_in.stl"))
+    grid, xs, ys, zs = voxelize(mani_out._geometry_sdf, bmin_out, bmax_out, resolution; use_gpu=false)
+    _export_stl(grid, xs, ys, zs, joinpath(OUTPUT_DIR, "bicone_full_manifold_out.stl"))
+
+    println("\nDone.")
+    return cool_sol, mani_in, mani_out
 end
 
 # ─────────────────────────────────────────────────────────────

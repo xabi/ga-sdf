@@ -9,12 +9,13 @@
 #    4. Integrate ∇φ with RK4 from each start → polyligne 3D
 #
 #  Dependencies:
-#    pkg> add SparseArrays LinearAlgebra
+#    pkg> add SparseArrays LinearAlgebra LinearSolve
 # ============================================================
 
 include(joinpath(@__DIR__, "voxelizer.jl"))
 using SparseArrays
 using LinearAlgebra
+using LinearSolve
 using Random
 
 # ─────────────────────────────────────────────────────────────
@@ -85,8 +86,12 @@ function harmonic_map(mask::BitArray{3}, entry_mask::BitArray{3}, exit_mask::Bit
         end
     end
 
-    A = sparse(rows, cols, vals, n, n)
-    φ_flat = A \ b
+    A    = sparse(rows, cols, vals, n, n)
+    prob = LinearProblem(A, b)
+    # Small systems: direct LU (fast, exact)
+    # Large systems: GMRES (no full factorization, O(n·k) memory)
+    alg    = n < 200_000 ? LUFactorization() : KrylovJL_GMRES()
+    φ_flat = LinearSolve.solve(prob, alg).u
 
     # ── Rebuild 3D field ──────────────────────────────────────────────────────
     φ = fill(NaN, nx, ny, nz)

@@ -98,6 +98,43 @@ offset(grid::Array{Float32,3}, δ::Float32) = grid .- δ
 offset(grid::Array{Float32,3}, δ::Real)    = offset(grid, Float32(δ))
 
 """
+    port_connectors(ports, solid_sdf, r_mm; step=nothing, max_steps=60)
+
+For each port (a point inside the solid), march along ∇solid_sdf until outside,
+returning a Vector of 2-point paths [[port, surface_exit], ...].
+
+These paths can be passed directly to `carve_channels!` to open through-holes
+in the solid wall at each cooling channel entry/exit.
+"""
+function port_connectors(ports::Vector{Vec3}, solid_sdf,
+                         r_mm::Float32;
+                         step::Union{Float32,Nothing} = nothing,
+                         max_steps::Int = 60)
+    eps_fd = max(r_mm * 0.3f0, 0.1f0)   # finite-difference step for gradient
+    ds     = something(step, r_mm * 0.5f0)
+
+    connectors = Vector{Vec3}[]
+    for p0 in ports
+        solid_sdf(p0) >= 0f0 && continue   # already outside — no connector needed
+        pos = p0
+        path = [p0]
+        for _ in 1:max_steps
+            # Central-difference gradient of solid_sdf
+            gx = solid_sdf(pos + Vec3(eps_fd, 0f0, 0f0)) - solid_sdf(pos - Vec3(eps_fd, 0f0, 0f0))
+            gy = solid_sdf(pos + Vec3(0f0, eps_fd, 0f0)) - solid_sdf(pos - Vec3(0f0, eps_fd, 0f0))
+            gz = solid_sdf(pos + Vec3(0f0, 0f0, eps_fd)) - solid_sdf(pos - Vec3(0f0, 0f0, eps_fd))
+            gn = sqrt(gx*gx + gy*gy + gz*gz)
+            gn < 1f-8 && break
+            pos = pos + Vec3(gx, gy, gz) * (ds / gn)
+            push!(path, pos)
+            solid_sdf(pos) >= -r_mm * 0.5f0 && break   # close enough to surface
+        end
+        length(path) >= 2 && push!(connectors, path)
+    end
+    return connectors
+end
+
+"""
     carve_channels!(solid_grid, ch_grid, xs, ys, zs, paths, r_mm)
 
 Voxel-space boolean subtraction of cylindrical channels from a solid voxel grid.

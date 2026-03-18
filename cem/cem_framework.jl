@@ -25,6 +25,7 @@
 
 include(joinpath(@__DIR__, "..", "src", "harmonic_paths.jl"))     # → voxelizer.jl → ga_sdf.jl
 include(joinpath(@__DIR__, "..", "src", "surface_paths.jl"))
+include(joinpath(@__DIR__, "..", "src", "manifold_routing.jl"))
 using Printf
 using Statistics: mean
 using Meshing
@@ -77,10 +78,18 @@ exit_sdf(::CEMSolution)  = nothing
 """
     port_positions(sol) → Vector{Vec3}
 
-Physical connection points (channel inlets or outlets).
+Physical connection points (channel inlets).
 Used by ManifoldProblem to know where to route pipes.
 """
 port_positions(::CEMSolution) = Vec3[]
+
+"""
+    port_exits(sol) → Vector{Vec3}
+
+Physical connection points (channel outlets).
+Used by ManifoldProblem(:collect, ...) to route the return manifold.
+"""
+port_exits(::CEMSolution) = Vec3[]
 
 """
     channel_radius(sol) → Float32 or nothing
@@ -290,14 +299,17 @@ struct ManifoldProblem <: CEMProblem
     sinks         :: Any           # CoolingSolution | Vector{Vec3}
     pipe_wall_t   :: Float64
     dp_max_Pa     :: Float64
+    topology      :: Symbol        # :star | :mst | :steiner | :annular | :auto
 end
 
 function ManifoldProblem(direction, flow_rate_m3s, trunk_pos, sinks;
-                         pipe_wall_t=0.5, dp_max_Pa=50_000.0)
+                         pipe_wall_t=0.5, dp_max_Pa=50_000.0, topology=:mst)
     direction ∈ (:distribute, :collect) ||
         error("ManifoldProblem direction must be :distribute or :collect")
+    topology ∈ (:star, :mst, :steiner, :annular, :auto) ||
+        error("ManifoldProblem topology must be :star | :mst | :steiner | :annular | :auto")
     ManifoldProblem(direction, Float64(flow_rate_m3s), Vec3(trunk_pos),
-                    sinks, Float64(pipe_wall_t), Float64(dp_max_Pa))
+                    sinks, Float64(pipe_wall_t), Float64(dp_max_Pa), topology)
 end
 
 # ─────────────────────────────────────────────────────────────
@@ -368,7 +380,6 @@ physics(s::CoolingSolution)        = (channel_radius_mm = s.channel_radius_mm,
                                       dp_Pa             = s.dp_Pa,
                                       h_W_m2K           = s.h_W_m2K)
 
-# ManifoldProblem can also ask for exit positions
 port_exits(s::CoolingSolution) = s._ports_exit
 
 # ─────────────────────────────────────────────────────────────
@@ -404,6 +415,7 @@ bbox(s::StructuralSolution)           = (s._bbox_min, s._bbox_max)
 entry_sdf(s::StructuralSolution)      = entry_sdf(s._source)
 exit_sdf(s::StructuralSolution)       = exit_sdf(s._source)
 port_positions(s::StructuralSolution) = port_positions(s._source)
+port_exits(s::StructuralSolution)     = port_exits(s._source)
 channel_radius(s::StructuralSolution) = channel_radius(s._source)
 physics(s::StructuralSolution)        = (wall_thickness_mm = s.wall_thickness_mm,
                                          safety_factor     = s.problem.material.safety_factor)
@@ -618,27 +630,38 @@ end
 Routes straight hollow pipe segments from trunk to each sink port.
 """
 function solve(prob::ManifoldProblem; verbose=true)
-    # Extract sink positions
+    # ── 1. Extract sink positions ─────────────────────────────────────────────
     raw_sinks = if prob.sinks isa CoolingSolution
         prob.direction == :distribute ? prob.sinks._ports_entry :
                                         prob.sinks._ports_exit
     elseif prob.sinks isa CEMSolution
-        port_positions(prob.sinks)
+        prob.direction == :distribute ? port_positions(prob.sinks) :
+                                        port_exits(prob.sinks)
     else
         collect(Vec3, prob.sinks)
     end
     isempty(raw_sinks) && error("ManifoldProblem: no sink positions found")
 
-    # Pipe sizing: each branch carries flow/N
-    n     = length(raw_sinks)
-    Q_ch  = prob.flow_rate_m3s / n
-    # Approximate branch length
-    L_mean = Float64(mean(norm(s - prob.trunk_pos) for s in raw_sinks)) * 1e-3
+    # ── 2. Topology ───────────────────────────────────────────────────────────
+    topo = prob.topology
+    branches = if topo === :star
+        manifold_star(prob.trunk_pos, raw_sinks)
+    elseif topo === :mst || topo === :auto
+        manifold_mst(prob.trunk_pos, raw_sinks)
+    else
+        # :steiner and :annular fall back to MST until implemented
+        @warn "ManifoldProblem: topology :$topo not yet implemented, falling back to :mst"
+        manifold_mst(prob.trunk_pos, raw_sinks)
+    end
+
+    # ── 3. Pipe sizing: each branch carries flow/N ────────────────────────────
+    n      = length(raw_sinks)
+    Q_ch   = prob.flow_rate_m3s / n
+    L_mean = Float64(mean(norm(b - a) for (a, b) in branches)) * 1e-3
     r_in   = _size_manifold_pipe(Q_ch, prob.dp_max_Pa, L_mean, 1000.0, 1e-3)
     r_out  = Float32(r_in + Float32(prob.pipe_wall_t))
 
-    branches = [(prob.trunk_pos, s) for s in raw_sinks]
-
+    # ── 4. SDF: union of hollow capsules ──────────────────────────────────────
     sdf_fn = let branches=branches, r_in=r_in, r_out=r_out
         p -> begin
             d = typemax(Float32)
@@ -652,7 +675,7 @@ function solve(prob::ManifoldProblem; verbose=true)
         end
     end
 
-    # Bbox: envelop all branch endpoints
+    # ── 5. Bbox ───────────────────────────────────────────────────────────────
     all_pts = vcat([prob.trunk_pos], raw_sinks)
     pad     = r_out + 2f0
     bmin    = Vec3(minimum(p[1] for p in all_pts) - pad,
@@ -663,8 +686,8 @@ function solve(prob::ManifoldProblem; verbose=true)
                    maximum(p[3] for p in all_pts) + pad)
 
     verbose && @printf(
-        "ManifoldProblem (%s) — %d branches  pipe r=%.2f mm\n",
-        prob.direction, n, r_in)
+        "ManifoldProblem (%s, :%s) — %d sinks  %d segments  pipe r=%.2f mm\n",
+        prob.direction, prob.topology, n, length(branches), r_in)
 
     ManifoldSolution(prob, r_in, branches, sdf_fn, bmin, bmax)
 end
