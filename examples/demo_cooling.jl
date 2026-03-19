@@ -62,10 +62,12 @@ function render_all(sol::CoolingSolution; prefix="out", resolution=0.5f0,
         carve_sdf!(grid, xs, ys, zs, mani._geometry_sdf, mbmin, mbmax)
     end
 
-    # 4. Carve infill (hollow out untouched interior)
+    # 4. Renorm + infill
     if infill !== nothing
-        (ibmin, ibmax) = bbox(infill)
-        carve_sdf!(grid, xs, ys, zs, infill._cavity_sdf, ibmin, ibmax)
+        # Recompute SDF from the carved binary grid so eligibility check
+        # correctly reflects all cavity surfaces (channels + manifolds).
+        recompute_sdf!(grid, resolution)
+        _apply_infill!(grid, xs, ys, zs, infill)
     end
 
     t1 = time()
@@ -483,25 +485,34 @@ function demo_bicone_full(;
 
     println(cool_sol)
 
-    # ── 2. Inlet manifold (trunk below, distributes to entry ports) ──
-    # ── 2. Outlet manifold first (constrains inlet manifold space) ───
+    # ── 2. Outlet manifold (collect) — renorm après cooling
+    renorm1   = solve(RenormProblem(cool_sol))
     trunk_out = Vec3(0f0, 0f0, -Float32(H) * 0.4f0)
     mani_out  = solve(ManifoldProblem(:collect, 2e-5, trunk_out, cool_sol;
-                      topology=topology, dp_max_Pa=20_000.0))
+                      topology=topology, dp_max_Pa=20_000.0, upstream=renorm1))
 
-    # ── 3. Inlet manifold — annular collector to avoid the outlet axial tube
+    # ── 3. Inlet manifold (distribute) — renorm après mani_out
+    renorm2   = solve(RenormProblem(mani_out))
     trunk_in  = Vec3(0f0, 0f0, -Float32(H) * 0.4f0)
     mani_in   = solve(ManifoldProblem(:distribute, 2e-5, trunk_in, cool_sol;
-                      topology=:annular, dp_max_Pa=20_000.0, upstream=mani_out))
+                      topology=:annular, dp_max_Pa=20_000.0, upstream=renorm2))
 
     # ── 4. Render ────────────────────────────────────────────
     # Bicone brut (sans canaux) pour référence
     grid0, xs0, ys0, zs0 = voxelize(bicone_solid, bbox_min, bbox_max, resolution; use_gpu=false)
     _export_stl(grid0, xs0, ys0, zs0, joinpath(OUTPUT_DIR, "bicone_full_raw.stl"))
 
-    # Cooling solid + canaux + plenums creusés
+    # Infill — gyroid dans les zones profondes
+    renorm3    = solve(RenormProblem(mani_in))
+    infill_sol = solve(InfillProblem(renorm3, 2.0;
+                       min_volume_mm3 = 300,
+                       lattice_fn     = (p, t) -> sdf_gyroid(p, 0.25f0, t),
+                       lattice_t      = 0.3f0))
+
+    # Cooling solid + canaux + plenums creusés + infill
     render_all(cool_sol; prefix="bicone_full_cooling", resolution=resolution,
-               carved_manifolds=ManifoldSolution[mani_in, mani_out])
+               carved_manifolds=ManifoldSolution[mani_in, mani_out],
+               infill=infill_sol)
 
     # Manifolds additifs (MST/star) : rendu séparé dans leur propre bbox
     mkpath(OUTPUT_DIR)
@@ -513,7 +524,7 @@ function demo_bicone_full(;
     end
 
     println("\nDone.")
-    return cool_sol, mani_in, mani_out
+    return cool_sol, mani_in, mani_out, infill_sol
 end
 
 # ─────────────────────────────────────────────────────────────

@@ -215,6 +215,58 @@ function carve_channels!(solid_grid::Array{Float32,3},
     end
 end
 
+"""
+    recompute_sdf!(grid, res)
+
+Recompute a proper signed distance field from the binary solid/void state of
+`grid` after carvings, using multi-source BFS from all surface voxels.
+
+After `carve_channels!` / `carve_sdf!`, voxels outside carved regions don't
+reflect proximity to new cavity surfaces.  This restores a consistent SDF so
+downstream steps (infill eligibility, manifold bisection) work correctly.
+"""
+function recompute_sdf!(grid::Array{Float32,3}, res::Float32)
+    nx, ny, nz = size(grid)
+
+    dist  = fill(-1f0, nx, ny, nz)
+    queue = Tuple{Int,Int,Int}[]
+
+    # Seed: voxels adjacent to a solid/void sign change
+    for k in 1:nz, j in 1:ny, i in 1:nx
+        solid = @inbounds grid[i,j,k] < 0f0
+        for (di,dj,dk) in ((1,0,0),(-1,0,0),(0,1,0),(0,-1,0),(0,0,1),(0,0,-1))
+            ii, jj, kk = i+di, j+dj, k+dk
+            (ii<1||ii>nx||jj<1||jj>ny||kk<1||kk>nz) && continue
+            if (@inbounds grid[ii,jj,kk] < 0f0) != solid
+                @inbounds dist[i,j,k] = 0f0
+                push!(queue, (i, j, k))
+                break
+            end
+        end
+    end
+
+    # BFS propagation
+    idx = 1
+    while idx <= length(queue)
+        i, j, k = queue[idx]; idx += 1
+        d = @inbounds dist[i,j,k]
+        for (di,dj,dk) in ((1,0,0),(-1,0,0),(0,1,0),(0,-1,0),(0,0,1),(0,0,-1))
+            ii, jj, kk = i+di, j+dj, k+dk
+            (ii<1||ii>nx||jj<1||jj>ny||kk<1||kk>nz) && continue
+            @inbounds dist[ii,jj,kk] >= 0f0 && continue
+            @inbounds dist[ii,jj,kk] = d + res
+            push!(queue, (ii, jj, kk))
+        end
+    end
+
+    # Write back signed distances
+    for k in 1:nz, j in 1:ny, i in 1:nx
+        d = max(@inbounds(dist[i,j,k]), 0f0)
+        @inbounds grid[i,j,k] = @inbounds(grid[i,j,k]) < 0f0 ? -d : d
+    end
+    println("recompute_sdf! done")
+end
+
 # ─────────────────────────────────────────────────────────────
 # BACKENDS
 # ─────────────────────────────────────────────────────────────

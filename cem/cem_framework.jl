@@ -450,31 +450,86 @@ base_solid(s::ManifoldSolution) = s.problem.upstream !== nothing ? base_solid(s.
 # ─────────────────────────────────────────────────────────────
 
 """
-    InfillProblem(upstream, wall_margin_mm)
+    RenormProblem(upstream)
 
-Hollow out all material that is more than `wall_margin_mm` away from any
-surface (outer wall, cooling channels, manifold cavities).
+Marker problem: tells the renderer to call `recompute_sdf!` on the voxel grid
+after all upstream carvings, before the next problem uses it.
 
-Produces a cavity SDF covering the solid interior that is untouched by any
-upstream solution.  Apply with `carve_sdf!` in render.
+Lazy at solve time — no voxelization performed until render.
+Delegates all protocol methods (bbox, remaining_solid, base_solid, …) to upstream.
+"""
+struct RenormProblem <: CEMProblem
+    upstream :: CEMSolution
+end
+
+struct RenormSolution <: CEMSolution
+    problem   :: RenormProblem
+    _bbox_min :: Vec3
+    _bbox_max :: Vec3
+end
+
+geometry_sdf(s::RenormSolution)    = geometry_sdf(s.problem.upstream)
+bbox(s::RenormSolution)            = (s._bbox_min, s._bbox_max)
+remaining_solid(s::RenormSolution) = remaining_solid(s.problem.upstream)
+base_solid(s::RenormSolution)      = base_solid(s.problem.upstream)
+port_positions(s::RenormSolution)  = port_positions(s.problem.upstream)
+port_exits(s::RenormSolution)      = port_exits(s.problem.upstream)
+channel_radius(s::RenormSolution)  = channel_radius(s.problem.upstream)
+physics(s::RenormSolution)         = physics(s.problem.upstream)
+
+function solve(prob::RenormProblem; verbose=true)
+    verbose && println("RenormProblem — SDF will be recomputed at render time")
+    (bmin, bmax) = bbox(prob.upstream)
+    RenormSolution(prob, bmin, bmax)
+end
+
+# ─────────────────────────────────────────────────────────────
+
+"""
+    InfillProblem(upstream, wall_margin_mm; min_volume_mm3, lattice_fn, lattice_t)
+
+Fill the deep interior of the upstream solid with a lattice structure.
+Only fills connected volumes that are:
+  - entirely more than `wall_margin_mm` away from all surfaces
+    (outer wall, channels, manifold cavities)
+  - of total volume ≥ `min_volume_mm3` (filters out slivers)
+
+The lattice is applied in voxel-space after all other carvings, so the
+analysis is done on the actual remaining solid — no need for an analytical
+`remaining_solid` SDF.
+
+# Keyword arguments
+- `min_volume_mm3` : minimum eligible zone volume [mm³] (default 500)
+- `lattice_fn`     : `(p::Vec3, t::Float32) -> Float32`, negative inside
+                     strut material.  Default: octet truss with L=4mm.
+- `lattice_t`      : lattice thickness parameter (default 0f0)
 """
 struct InfillProblem <: CEMProblem
     upstream       :: CEMSolution
     wall_margin_mm :: Float32
+    min_volume_mm3 :: Float32
+    lattice_fn     :: Any     # (p::Vec3, t::Float32) -> Float32
+    lattice_t      :: Float32
 end
 
-InfillProblem(upstream, margin) = InfillProblem(upstream, Float32(margin))
+function InfillProblem(upstream, wall_margin;
+                       min_volume_mm3 = 500.0,
+                       lattice_fn     = (p, t) -> sdf_octet_truss(p, 4f0, t),
+                       lattice_t      = 0.0)
+    InfillProblem(upstream, Float32(wall_margin), Float32(min_volume_mm3),
+                  lattice_fn, Float32(lattice_t))
+end
 
 struct InfillSolution <: CEMSolution
-    problem      :: InfillProblem
-    _cavity_sdf  :: Function    # negative inside region to carve
-    _bbox_min    :: Vec3
-    _bbox_max    :: Vec3
+    problem   :: InfillProblem
+    _bbox_min :: Vec3
+    _bbox_max :: Vec3
 end
 
-geometry_sdf(s::InfillSolution) = s._cavity_sdf
+geometry_sdf(s::InfillSolution) = error("InfillSolution has no analytical SDF — use _apply_infill!")
 bbox(s::InfillSolution)         = (s._bbox_min, s._bbox_max)
-physics(s::InfillSolution)      = (wall_margin_mm = s.problem.wall_margin_mm,)
+physics(s::InfillSolution)      = (wall_margin_mm  = s.problem.wall_margin_mm,
+                                   min_volume_mm3  = s.problem.min_volume_mm3)
 
 # ─────────────────────────────────────────────────────────────
 
@@ -806,26 +861,93 @@ end
 """
     solve(::InfillProblem; verbose=true) → InfillSolution
 
-Builds a cavity SDF covering the interior of the upstream solid that is
-more than `wall_margin_mm` away from any surface.
-
-The shell SDF: `max(d, -d - m)` where `d = remaining_solid(upstream)(p)`.
-  - d > 0             : outside solid → positive (void, unchanged)
-  - -m < d < 0        : wall shell    → negative (kept as material)
-  - d < -m            : deep interior → positive (to be carved)
-
-The cavity to pass to `carve_sdf!` is the negation: `min(-d, d + m)`.
+Records infill parameters.  Actual voxel-space work is done in `_apply_infill!`
+(called from `render_all`) once the grid is fully carved.
 """
 function solve(prob::InfillProblem; verbose=true)
-    rs = remaining_solid(prob.upstream)
-    m  = prob.wall_margin_mm
-    # Cavity SDF: negative inside the region to hollow out
-    cavity_sdf = let rs=rs, m=m
-        p -> let d = rs(p); min(-d, d + m); end
-    end
     (bmin, bmax) = bbox(prob.upstream)
-    verbose && @printf("InfillProblem — wall_margin=%.1f mm\n", m)
-    InfillSolution(prob, cavity_sdf, bmin, bmax)
+    verbose && @printf("InfillProblem — wall_margin=%.1f mm  min_vol=%.0f mm³\n",
+                       prob.wall_margin_mm, prob.min_volume_mm3)
+    InfillSolution(prob, bmin, bmax)
+end
+
+"""
+    _apply_infill!(grid, xs, ys, zs, infill)
+
+Voxel-space infill: find connected deep-interior zones then carve lattice.
+
+Requires `recompute_sdf!` to have been called on the grid beforehand so that
+`grid[i,j,k]` correctly reflects distance to ALL surfaces (outer wall,
+channels, manifold cavities).
+
+Steps:
+  1. Erode by wall_margin → eligible voxels (grid[i,j,k] + margin < 0)
+  2. DFS connected components on eligible voxels
+  3. Keep components ≥ min_volume_mm3
+  4. Carve lattice_fn into those voxels
+"""
+function _apply_infill!(grid::Array{Float32,3}, xs, ys, zs, infill::InfillSolution)
+    prob = infill.problem
+    m    = prob.wall_margin_mm
+    nx, ny, nz = size(grid)
+    res  = length(xs) > 1 ? xs[2] - xs[1] : 1f0
+
+    # ── 1. Eligible voxels: grid already renormalized — simple threshold ──────
+    eligible = falses(nx, ny, nz)
+    for k in 1:nz, j in 1:ny, i in 1:nx
+        @inbounds grid[i,j,k] + m < 0f0 && (@inbounds eligible[i,j,k] = true)
+    end
+
+    # ── 2. DFS connected components ───────────────────────────────────────────
+    labels    = zeros(Int32, nx, ny, nz)
+    comp_size = Int32[]
+    stack     = Tuple{Int,Int,Int}[]
+    cur_label = Int32(0)
+
+    for k0 in 1:nz, j0 in 1:ny, i0 in 1:nx
+        (@inbounds eligible[i0,j0,k0] && @inbounds labels[i0,j0,k0] == 0) || continue
+        cur_label += Int32(1)
+        push!(comp_size, Int32(0))
+        push!(stack, (i0, j0, k0))
+        @inbounds labels[i0,j0,k0] = cur_label
+        while !isempty(stack)
+            i, j, k = pop!(stack)
+            @inbounds comp_size[cur_label] += Int32(1)
+            for (di, dj, dk) in ((1,0,0),(-1,0,0),(0,1,0),(0,-1,0),(0,0,1),(0,0,-1))
+                ii, jj, kk = i+di, j+dj, k+dk
+                (ii < 1 || ii > nx || jj < 1 || jj > ny || kk < 1 || kk > nz) && continue
+                (@inbounds eligible[ii,jj,kk] && @inbounds labels[ii,jj,kk] == 0) || continue
+                @inbounds labels[ii,jj,kk] = cur_label
+                push!(stack, (ii, jj, kk))
+            end
+        end
+    end
+
+    # ── 3. Filter by minimum volume ───────────────────────────────────────────
+    min_vox   = max(1, ceil(Int, prob.min_volume_mm3 / res^3))
+    valid     = BitVector(undef, length(comp_size))
+    for l in 1:length(comp_size)
+        valid[l] = comp_size[l] >= min_vox
+    end
+    n_valid = count(valid)
+    @printf("Infill: %d/%d zones ≥ %.0f mm³  (vox_min=%d)\n",
+            n_valid, cur_label, prob.min_volume_mm3, min_vox)
+    n_valid == 0 && return
+
+    # ── 4. Carve lattice in valid zones ───────────────────────────────────────
+    lf = prob.lattice_fn
+    lt = prob.lattice_t
+    Threads.@threads for k in 1:nz
+        for j in 1:ny, i in 1:nx
+            lbl = @inbounds labels[i,j,k]
+            (lbl > 0 && valid[lbl]) || continue
+            sval = @inbounds grid[i,j,k]
+            sval >= 0f0 && continue
+            p    = Vec3(xs[i], ys[j], zs[k])
+            lval = Float32(lf(p, lt))
+            lval > sval && (@inbounds grid[i,j,k] = lval)
+        end
+    end
 end
 
 # ─────────────────────────────────────────────────────────────
