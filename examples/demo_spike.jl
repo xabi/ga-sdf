@@ -237,10 +237,10 @@ function demo_spike_full(;
         p_c         = 5e6,
         h_base      = 15.0,
         d           = 2.0,
-        cap_h_entry = 5.0,
-        cap_h_exit  = 3.0,
+        cap_h_entry = 4.0,
+        cap_h_exit  = 1.5,
         n_ch        = 12,
-        resolution  = 0.2,
+        resolution  = 0.3,
         spiral_dir  = 1.0)
 
     params      = size_aerospike(Float64(F_N), Float64(p_c))
@@ -277,7 +277,7 @@ function demo_spike_full(;
     renorm1   = solve(RenormProblem(cool_sol))
     trunk_out = Vec3(0f0, 0f0, h_base + 2f0)
     mani_out  = solve(ManifoldProblem(:collect, 2e-5, trunk_out, cool_sol;
-                      topology=:plenum, dp_max_Pa=20_000.0, upstream=renorm1))
+                      topology=:dome, dp_max_Pa=20_000.0, upstream=renorm1))
 
     renorm2  = solve(RenormProblem(mani_out))
     trunk_in = Vec3(0f0, 0f0, h_base + 4f0)
