@@ -17,79 +17,15 @@
 # ============================================================
 
 include(joinpath(@__DIR__, "..", "src", "voxelizer.jl"))    # → ga_sdf.jl + gpu_backend.jl
+# Physics: include only if not already loaded (e.g. via cem_framework.jl)
+isdefined(Main, :prandtl_meyer) ||
+    include(joinpath(@__DIR__, "..", "src", "physics", "physics.jl"))
 
 using Meshing
 using GeometryBasics
 using FileIO
 using MeshIO
 using Printf
-
-# ─────────────────────────────────────────────────────────────
-# 1. PHYSICS → PARAMETERS
-# ─────────────────────────────────────────────────────────────
-
-const R_univ = 8.314472   # J/(mol·K)  universal gas constant
-const g0     = 9.80665    # m/s²       standard gravity
-
-"""
-    prandtl_meyer(M, γ) → ν [rad]
-
-Prandtl-Meyer expansion function: turning angle from M=1 to M.
-"""
-function prandtl_meyer(M::Float64, γ::Float64)
-    r = sqrt((γ+1)/(γ-1))
-    r * atan(sqrt((γ-1)/(γ+1) * (M^2 - 1))) - atan(sqrt(M^2 - 1))
-end
-
-"""
-    mach_from_area_ratio(AR, γ) → M (supersonic)
-
-Solve A/A* = AR for M > 1 via Newton iteration.
-"""
-function mach_from_area_ratio(AR::Float64, γ::Float64)
-    # A/A* = (1/M)*((2/(γ+1))*(1+(γ-1)/2*M²))^((γ+1)/(2(γ-1)))
-    area_star_ratio(M) = begin
-        ex = (γ+1)/(2*(γ-1))
-        (1/M) * ((2/(γ+1)) * (1 + (γ-1)/2 * M^2))^ex
-    end
-    M = 3.0   # initial guess (supersonic)
-    for _ in 1:50
-        f  = area_star_ratio(M) - AR
-        dM = 1e-6
-        df = (area_star_ratio(M+dM) - area_star_ratio(M-dM)) / (2dM)
-        M -= f / df
-        M  = max(M, 1.001)
-        abs(f) < 1e-10 && break
-    end
-    M
-end
-
-"""
-    gamma_function(γ) → Γ
-
-Vandenkerckhove function Γ = √γ·(2/(γ+1))^((γ+1)/(2(γ-1))).
-Used in mass flow and thrust coefficient formulas.
-"""
-gamma_function(γ::Float64) = sqrt(γ) * (2/(γ+1))^((γ+1)/(2*(γ-1)))
-
-"""
-    mach_from_pm(ν, γ) → M > 1
-
-Inverse Prandtl-Meyer: find supersonic M such that prandtl_meyer(M, γ) = ν.
-Uses Newton iteration with analytic derivative dν/dM = √(M²−1) / (M·(1+(γ−1)/2·M²)).
-"""
-function mach_from_pm(ν::Float64, γ::Float64)
-    ν < 1e-12 && return 1.0001
-    M = 1.0 + 1.2*ν   # linear initial guess
-    for _ in 1:60
-        f  = prandtl_meyer(M, γ) - ν
-        dν = sqrt(M^2 - 1) / (M * (1 + (γ-1)/2 * M^2))
-        M -= f / dν
-        M  = max(M, 1.0001)
-        abs(f) < 1e-12 && break
-    end
-    M
-end
 
 """
     size_aerospike(F_N, p_c; kwargs...) → NamedTuple
@@ -123,7 +59,7 @@ function size_aerospike(F_N::Float64, p_c::Float64;
                         contraction_ratio = 5.0)
 
     γ   = Float64(gamma)
-    Γ   = gamma_function(γ)
+    Γ   = vandenkerckhove(γ)
 
     # Exit Mach number and pressure ratio
     M_e   = mach_from_area_ratio(Float64(expansion_ratio), γ)
