@@ -18,6 +18,13 @@
 
 - [x] Porter `bicone_full` vers un vrai spike — `demo_spike.jl` : profil Angelino, corps diamant, cooling field, manifolds U-flow côté corps, infill gyroid
 
+## Optimisation topologique
+
+- [ ] Étudier [Ferrite.jl](https://github.com/Ferrite-FEM/Ferrite.jl) — librairie FEM Julia moderne (maillages, éléments finis, assemblage) ; candidat idéal comme backend pour l'optim topo
+- [ ] Analyser [TopOpt.jl](https://github.com/JuliaTopOpt/TopOpt.jl) — voir comment il utilise une ancienne version de Ferrite, identifier les blocages de mise à jour et les fonctionnalités utiles
+- [ ] Décider : faire avancer `TopOpt.jl` (mise à jour Ferrite + PRs) ou démarrer un projet similaire from scratch avec Ferrite.jl actuel
+- [ ] Si nouveau projet : implémenter SIMP de base sur maillage hex avec Ferrite, couplé au pipeline SDF existant (density field → SDF via marching cubes)
+
 ## Manifold
 
 - [x] Collecteur annulaire (`:annular`) — tore + branches radiales vers chaque port
