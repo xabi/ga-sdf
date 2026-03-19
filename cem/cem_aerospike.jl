@@ -249,96 +249,201 @@ end
 @inline _at_z(p::Vec3, z0::Float32) = Vec3(p[1], p[2], p[3] - z0)
 
 """
-    _angelino_spike_pts(params; N=40) → (zp, rp)
+    _profile_sdf_2d(r_c, z, zs, rs) → Float32
 
-Compute the ideal Angelino aerospike contour via the method of characteristics.
+True 2D signed distance from (r_c, z) to the solid-of-revolution profile polyline.
+`zs` must be in **ascending** order.
 
-Algorithm: march from M_star to M_exit_spike in N steps.
-At each step, the new spike point is the intersection of:
-  • C+ characteristic from the cowl lip at the new expansion level
-  • C- characteristic from the previous spike surface point
-
-Correct algorithm (method of characteristics):
-  P_{i+1} = intersection of
-    • C+ characteristic from cowl lip at level ν_{i+1}:   direction φ = (θ_t−ν)+μ
-    • C- characteristic from previous spike point P_i:     direction α = (θ_t−ν_prev)−μ_prev
-
-  s = (−z_prev·sin(α) + (R_cowl−r_prev)·cos(α)) / sin(φ+α)
-  z_new = −s·cos(φ),   r_new = R_cowl − s·sin(φ)
-
-The contour is truncated at `params.truncation` × L_ideal.
-Returns (zp, rp) as Float32 vectors.
+Sign: negative inside (r_c ≤ profile radius at z), positive outside.
+Unlike the radial-only approximation `r_c - interp(z)`, this is accurate for
+steep tapers and near end caps.
 """
-function _angelino_spike_pts(params; N::Int=40)
-    γ      = params.gamma
-    θ_t    = Float64(params.θ_throat)
-    R_cowl = Float64(params.R_cowl_t)
-    trunc  = params.truncation
-
-    Ms     = range(params.M_star, params.M_exit_spike; length=N+1)
-    zp     = Float64[0.0]
-    rp     = Float64[Float64(params.R_spike_t)]
-    ν_prev = prandtl_meyer(params.M_star, γ)
-    M_prev = params.M_star
-
-    for M in Ms[2:end]
-        ν  = prandtl_meyer(M, γ);  μ  = asin(1/M)
-        φ  = (θ_t - ν)      + μ       # C+ direction from cowl
-        μp = asin(1/M_prev)
-        α  = (θ_t - ν_prev) - μp      # C- direction from previous spike point
-        zp_, rp_ = zp[end], rp[end]
-        den = sin(φ + α)
-        abs(den) < 1e-8 && break       # C+ ∥ C- → contour ends
-        s = (-zp_ * sin(α) + (R_cowl - rp_) * cos(α)) / den
-        z_new = -s * cos(φ)
-        r_new = R_cowl - s * sin(φ)
-        # Stop if geometry is invalid: spike must extend downstream and shrink
-        (s ≤ 0.0 || z_new > zp_ || r_new ≥ rp_) && break
-        push!(zp, z_new)
-        push!(rp, max(r_new, 0.1))
-        ν_prev = ν;  M_prev = M
+@inline function _profile_sdf_2d(r_c::Float32, z::Float32,
+                                  zs::Vector{Float32}, rs::Vector{Float32})::Float32
+    n      = length(zs)
+    d2_min = Inf32
+    for i in 1:n-1
+        az, ar = zs[i],   rs[i]
+        bz, br = zs[i+1], rs[i+1]
+        dz = bz - az;  dr = br - ar
+        len2 = dz*dz + dr*dr
+        if len2 < 1f-12
+            d2 = (z-az)^2 + (r_c-ar)^2
+        else
+            t  = clamp(((z-az)*dz + (r_c-ar)*dr) / len2, 0f0, 1f0)
+            d2 = (z - (az+t*dz))^2 + (r_c - (ar+t*dr))^2
+        end
+        d2 < d2_min && (d2_min = d2)
     end
-
-    # Truncate at fraction `trunc` of ideal spike length
-    L_ideal = -zp[end]
-    L_trunc = trunc * L_ideal
-    idx = findlast(z -> z >= -L_trunc, zp)
-    idx = isnothing(idx) ? length(zp)-1 : min(idx, length(zp)-1)
-    dz  = zp[idx+1] - zp[idx]
-    s   = abs(dz) > 1e-9 ? (-L_trunc - zp[idx]) / dz : 0.0
-    r_exit = max(rp[idx] + s * (rp[idx+1] - rp[idx]), 0.1)
-
-    Float32.(vcat(zp[1:idx], [-L_trunc])),
-    Float32.(vcat(rp[1:idx], [r_exit]))
+    # Sign: inside the capped solid iff z ∈ [zs[1], zs[end]] AND r_c ≤ profile(z)
+    inside = (z >= zs[1]) & (z <= zs[end]) & (r_c <= _interp_linear(z, zs, rs))
+    (inside ? -1f0 : 1f0) * sqrt(d2_min)
 end
 
 """
-    aerospike_spike(p, params)
+    aerospike_spike_body_sdf(params, h_base, R_mount, power; n_body, n_spike)
+        → (sdf, R_throat, L_spike)
 
-Central aerospike (plug nozzle) — contour derived from the Angelino
-method of characteristics (Prandtl-Meyer expansion fan from the cowl lip).
+Single accurate SDF for the combined spike + body assembly, built as a true
+solid-of-revolution with closest-point-on-polyline distance computation.
+
+Profile (ascending z):
+  z = -L_spike : spike tip (R_tip)
+  z = 0        : shared base (R_spike_t) — wide junction
+  z = +h_base  : mounting tip (R_mount)  — narrow top, t^power taper
+
+Replaces the inaccurate `sdf_union(spike_fn, base_fn)` which mis-estimates
+distances near the z=0 cap, causing cooling channels to cut through the surface.
 """
-function aerospike_spike(p::Vec3, params)
-    zp, rp = _angelino_spike_pts(params; N=40)
-    n  = length(zp)
-    L  = -zp[end]
+function aerospike_spike_body_sdf(params, h_base::Float32, R_mount::Float32,
+                                   power::Float32; n_body::Int=30, n_spike::Int=200)
+    # ── Spike contour (x ascending: 0 → L_spike, r descending: R_spike_t → R_tip)
+    xp, rp = _spike_contour(params; n=n_spike)
+    scale  = params.R_spike_t / rp[1]
+    rp_sc  = rp .* Float32(scale)
+    L_spike = xp[end]
 
-    pts = [Vec3(0f0, 0f0, zp[i]) for i in 1:n]
+    # ── Body contour: z from 0 → h_base, r from R_spike_t → R_mount (t^power taper)
+    R_base = params.R_spike_t
+    z_body = Float32[h_base *  i/(n_body-1)          for i in 0:n_body-1]
+    r_body = Float32[R_base + (R_mount - R_base) * Float32(i/(n_body-1))^power
+                     for i in 0:n_body-1]
 
-    # Arc-length fractions: ts[i] = |zp[i]| / L  (zp is ≤ 0, monotone decreasing)
-    ts = Float32[-zp[i] / L for i in 1:n]
+    # ── Combined profile, ascending z: from -L_spike to h_base
+    # Spike: reverse xp→z=-xp so z goes -L_spike→0 (ascending)
+    z_spike_asc = Float32.(-reverse(xp))   # -L_spike → 0
+    r_spike_asc = Float32.(reverse(rp_sc)) # R_tip    → R_spike_t
 
-    # Piecewise-linear radius modulation from Angelino contour
-    function spike_mod(t::Float32)
-        lo = searchsortedlast(ts, t)
-        lo = clamp(lo, 1, n-1)
-        dt = ts[lo+1] - ts[lo]
-        dt < 1f-6 && return rp[lo]
-        s = (t - ts[lo]) / dt
-        max(rp[lo] + s * (rp[lo+1] - rp[lo]), 0.1f0)
+    # Concatenate, no duplicate at z=0
+    zs = [z_spike_asc; z_body[2:end]]
+    rs = [r_spike_asc; r_body[2:end]]
+
+    sdf = let zs=zs, rs=rs, L_spike=L_spike
+        p::Vec3 -> _profile_sdf_2d(sqrt(p[1]^2 + p[2]^2), p[3], zs, rs)
+    end
+    return sdf, params.R_spike_t, L_spike
+end
+
+"""
+    _interp_linear(x, xs, ys) → Float32
+
+Piecewise-linear interpolation with clamp at both ends.
+"""
+@inline function _interp_linear(x::Float32, xs::Vector{Float32}, ys::Vector{Float32})::Float32
+    x <= xs[1]   && return ys[1]
+    x >= xs[end] && return ys[end]
+    i = searchsortedlast(xs, x)
+    i = clamp(i, 1, length(xs) - 1)
+    t = (x - xs[i]) / (xs[i+1] - xs[i])
+    ys[i] + t * (ys[i+1] - ys[i])
+end
+
+"""
+    _spike_contour(params; n=200) → (xp, rp)
+
+Generate the aerospike spike contour (x along axis, r radial) using the
+C.C. Lee / Angelino formula:
+
+  r² / R_lip² = (A*/A(M)) · sin(θ+μ) / sin(ν_e)
+  x = (R_lip − r) / tan(θ+μ)
+
+where θ = ν_e − ν(M) is the remaining Prandtl-Meyer turning angle.
+
+x = 0 at the throat (widest point), x = L_spike at the truncated tip.
+Returns Float32 vectors sorted by increasing x.
+"""
+function _spike_contour(params; n::Int=200)
+    γ   = params.gamma
+    R_e = Float64(params.R_cowl_t)   # cowl lip radius
+    ε   = params.expansion_ratio
+
+    M_e = mach_from_area_ratio(ε, γ)
+    ν_e = prandtl_meyer(M_e, γ)
+
+    # Power-spaced Mach — finer resolution near throat (M≈1)
+    M_vals = [1.0001 + (M_e - 1.0001) * (i / (n - 1))^1.3 for i in 0:n-1]
+
+    x_pts = zeros(n)
+    r_pts = zeros(n)
+    for i in 1:n
+        M   = M_vals[i]
+        ν_M = prandtl_meyer(M, γ)
+        μ_M = asin(1.0 / M)
+        θ   = ν_e - ν_M
+
+        # A/A* for Mach M (isentropic)
+        ex          = (γ + 1) / (2 * (γ - 1))
+        A_over_Astar = (1 / M) * ((2 / (γ + 1)) * (1 + (γ - 1) / 2 * M^2))^ex
+
+        r_ratio_sq = clamp((1.0 / A_over_Astar) * sin(θ + μ_M) / sin(ν_e), 0.0, 1.0)
+        r_pts[i]   = sqrt(r_ratio_sq) * R_e
+        x_pts[i]   = (θ + μ_M) > 1e-10 ? (R_e - r_pts[i]) / tan(θ + μ_M) : (i > 1 ? x_pts[i-1] : 0.0)
     end
 
-    sdf_pipe(p, pts, spike_mod; smooth_k=0.02f0)
+    # imax is where r is maximum, which coincides with θ+μ=π/2 (tan singularity).
+    # The physical spike surface starts at imax+1 (just past the singularity),
+    # where x ≈ 0 (cowl lip level) and increases monotonically toward the tip.
+    imax  = argmax(r_pts)
+    start = min(imax + 1, length(r_pts))
+    x_pts = x_pts[start:end]
+    r_pts = r_pts[start:end]
+
+    # Shift so the throat (first physical point) is at x = 0
+    isempty(x_pts) && return Float32[], Float32[]
+    x_pts = x_pts .- x_pts[1]
+
+    # Guard against residual non-monotone noise
+    keep = [1]
+    for i in 2:length(x_pts)
+        x_pts[i] > x_pts[keep[end]] && push!(keep, i)
+    end
+    x_pts = x_pts[keep]
+    r_pts = r_pts[keep]
+
+    # Truncate: keep fraction `params.truncation` of the ideal spike length
+    x_max   = x_pts[end]
+    x_trunc = x_max * params.truncation
+    mask    = x_pts .<= x_trunc
+    x_pts   = x_pts[mask]
+    r_pts   = r_pts[mask]
+
+    Float32.(x_pts), Float32.(r_pts)
+end
+
+"""
+    aerospike_spike_sdf(params; n=200) → (sdf, R_throat, L_spike)
+
+Returns a closure `p::Vec3 → Float32` for the spike solid of revolution.
+The contour is precomputed once — safe to call per-voxel.
+
+Convention (Z axis, revolution around Z):
+  z = 0       : throat (widest, r = R_throat = R_spike_t from geometry)
+  z = -L_spike: truncated tip (narrowest)
+
+SDF < 0 inside the spike, > 0 outside.
+The solid is capped: only occupies z ∈ [-L_spike, 0].
+"""
+function aerospike_spike_sdf(params; n::Int=200)
+    xp, rp = _spike_contour(params; n=n)
+    # Use the geometric throat radius (annular throat inner edge), not the
+    # formula value, so the spike joins the cowl geometry correctly.
+    R_throat = params.R_spike_t
+    L_spike  = xp[end]
+    # Rescale rp so rp[1] matches R_spike_t exactly
+    scale = R_throat / rp[1]
+    rp    = rp .* scale
+    sdf = let xp=xp, rp=rp, L_spike=L_spike
+        p::Vec3 -> begin
+            x_local  = Float32(-p[3])   # z=0→x=0 (throat), z=-L→x=L (tip)
+            r_c      = sqrt(p[1]^2 + p[2]^2)
+            d_radial = r_c - _interp_linear(x_local, xp, rp)
+            # Cap: keep solid only for z ∈ [-L_spike, 0]
+            d_top    = p[3]               # > 0 above z=0
+            d_bot    = -p[3] - L_spike   # > 0 below z=-L_spike
+            max(d_radial, d_top, d_bot)
+        end
+    end
+    return sdf, R_throat, L_spike
 end
 
 """
@@ -413,18 +518,56 @@ function aerospike_throat_lip(p::Vec3, params)
 end
 
 """
-    aerospike_scene(params)
+    aerospike_base_sdf(R_base, R_top, h_base; power=2f0) → sdf
 
-Full aerospike assembly: chamber + injector + cowl + spike.
+Body frustum SDF — diamond orientation:
+  z = 0       : R_base  (wide, shared base with spike throat plane)
+  z = +h_base : R_top   (narrow, mounting tip toward combustion chamber)
+
+Taper follows a power curve `t^power` (default quadratic) for a progressive
+slope: gentle near z=0, steeper toward the mounting tip.
+
+SDF < 0 inside, > 0 outside.
+Solid capped to z ∈ [0, h_base].
 """
-function aerospike_scene(params)
-    p -> sdf_union(Float32[
-        aerospike_chamber(p, params),
-        aerospike_injector(p, params),
-        aerospike_cowl(p, params),
-        aerospike_throat_lip(p, params),
-        aerospike_spike(p, params),
-    ])
+function aerospike_base_sdf(R_base::Float32, R_top::Float32, h_base::Float32;
+                             power::Float32=2f0)
+    let R_base=R_base, R_top=R_top, h_base=h_base, power=power
+        p::Vec3 -> begin
+            r_c       = sqrt(p[1]^2 + p[2]^2)
+            t         = clamp(p[3] / h_base, 0f0, 1f0)
+            r_surface = R_base + (R_top - R_base) * t^power   # progressive taper
+            d_radial  = r_c - r_surface
+            # Cap: keep solid only for z ∈ [0, h_base]
+            d_bot     = -p[3]            # > 0 below z=0
+            d_top     = p[3] - h_base   # > 0 above z=h_base
+            max(d_radial, d_bot, d_top)
+        end
+    end
+end
+
+"""
+    aerospike_scene(params; h_base=0f0)
+
+Full aerospike assembly: chamber + injector + cowl + spike [+ frustum base].
+
+- `h_base > 0` : prepend a frustum base upstream of the throat (z ∈ [0, h_base]),
+  from R_throat (narrow) to R_c (wide).
+"""
+function aerospike_scene(params; h_base::Float32=0f0, R_mount::Float32=params.R_spike_t)
+    spike_fn, _, _ = aerospike_spike_sdf(params)
+    base_fn = h_base > 0f0 ? aerospike_base_sdf(params.R_c, R_mount, h_base) : nothing
+    p -> begin
+        parts = Float32[
+            aerospike_chamber(p, params),
+            aerospike_injector(p, params),
+            aerospike_cowl(p, params),
+            aerospike_throat_lip(p, params),
+            spike_fn(p),
+        ]
+        base_fn !== nothing && push!(parts, base_fn(p))
+        sdf_union(parts)
+    end
 end
 
 # ─────────────────────────────────────────────────────────────
@@ -507,7 +650,8 @@ function render_aerospike(F_N, p_c;
                           resolution       = 0.5,
                           output           = "aerospike.stl",
                           use_gpu          = true,
-                          tolerance_mm     = 0.0)
+                          tolerance_mm     = 0.0,
+                          h_base           = 0.0)
 
     params = size_aerospike(Float64(F_N), Float64(p_c);
                             gamma            = gamma,
@@ -555,7 +699,7 @@ function render_aerospike(F_N, p_c;
     z_min   = -(params.L_spike + params.L_conv + 5f0)
     z_max   =   params.L_c + params.wall_t + 5f0
 
-    _run_pipeline(aerospike_scene(params), output;
+    _run_pipeline(aerospike_scene(params; h_base=Float32(h_base)), output;
         bbox_min   = Vec3(-margin, -margin, z_min),
         bbox_max   = Vec3( margin,  margin, z_max),
         resolution = Float32(resolution),
