@@ -6,7 +6,6 @@
 #    pipe_sizing, reynolds, dittus_boelter, gnielinski, …
 #    coil_heat_transfer
 #    prandtl_meyer, mach_from_area_ratio, nozzle_size
-#    AerospikeParams, generate_contour
 #    R_univ, g0, σ_SB
 #
 #  Usage:
@@ -18,4 +17,3 @@ include(joinpath(@__DIR__, "fluid_properties.jl"))
 include(joinpath(@__DIR__, "turbulent_flow.jl"))
 include(joinpath(@__DIR__, "curved_duct.jl"))
 include(joinpath(@__DIR__, "compressible_flow.jl"))
-include(joinpath(@__DIR__, "aerospike_contour.jl"))
