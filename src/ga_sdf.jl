@@ -617,6 +617,105 @@ Radial gyroid : gyroid formula applied in cylindrical coordinates
 end
 
 # ─────────────────────────────────────────────────────────────
+# SDF — LATTICE STRUCTURES
+# ─────────────────────────────────────────────────────────────
+
+"""
+    sdf_octet_truss(p, L, t) → Float32
+
+Octet-truss lattice (IWP triply periodic implicit, Z=12 connectivity).
+`L` = unit cell size [mm], `t` ∈ [-2, 2] controls strut thickness.
+
+  t = -1.5  → thin struts (~20% volume)
+  t =  0    → medium (~50%)
+  t =  1    → thick struts (~80%)
+
+Negative inside strut material, positive in void.
+"""
+@inline function sdf_octet_truss(p::Vec3, L::Float32, t::Float32)
+    s  = Float32(π) / L
+    cx = cos(p[1] * s)
+    cy = cos(p[2] * s)
+    cz = cos(p[3] * s)
+    -(cx*cy + cy*cz + cz*cx) - t
+end
+
+sdf_octet_truss(p::Vec3, L::Real, t::Real) = sdf_octet_truss(p, Float32(L), Float32(t))
+
+# Integer hash → Float32 ∈ [0, 1) for Voronoi cell centers
+@inline function _vhash(ix::Int32, iy::Int32, iz::Int32, seed::Int32)::Float32
+    h = ix * Int32(1619) + iy * Int32(31337) + iz * Int32(6271) + seed
+    h = h ⊻ (h >> Int32(13))
+    h = h * Int32(1000003) + Int32(1013904223)
+    h = h ⊻ (h >> Int32(15))
+    (Float32(h & Int32(0x7fffffff))) / Float32(0x7fffffff)
+end
+
+"""
+    sdf_voronoi(p, L, t) → Float32
+
+Voronoi cellular foam with average cell size `L` [mm] and wall thickness `t`.
+
+Negative inside wall material (near cell boundaries), positive inside cell voids.
+Use `sdf_subtract(solid_sdf(p), sdf_voronoi(p, L, t))` to hollow a solid.
+
+Cell centers are randomized per cubic grid cell via integer hashing — fully
+deterministic, no external state.
+"""
+function sdf_voronoi(p::Vec3, L::Float32, t::Float32)
+    inv_L = 1f0 / L
+    ix0   = Int32(floor(p[1] * inv_L))
+    iy0   = Int32(floor(p[2] * inv_L))
+    iz0   = Int32(floor(p[3] * inv_L))
+
+    d1 = typemax(Float32)
+    d2 = typemax(Float32)
+
+    for dz in Int32(-1):Int32(1), dy in Int32(-1):Int32(1), dx in Int32(-1):Int32(1)
+        ix, iy, iz = ix0 + dx, iy0 + dy, iz0 + dz
+        cx = (Float32(ix) + _vhash(ix, iy, iz, Int32(0))) * L
+        cy = (Float32(iy) + _vhash(ix, iy, iz, Int32(1))) * L
+        cz = (Float32(iz) + _vhash(ix, iy, iz, Int32(2))) * L
+        dist = norm(p - Vec3(cx, cy, cz))
+        if dist < d1
+            d2 = d1; d1 = dist
+        elseif dist < d2
+            d2 = dist
+        end
+    end
+    # (d2 - d1)/2 = distance to nearest Voronoi boundary
+    # Negative inside wall (boundary), positive inside cell void
+    (d2 - d1) * 0.5f0 - t * 0.5f0
+end
+
+sdf_voronoi(p::Vec3, L::Real, t::Real) = sdf_voronoi(p, Float32(L), Float32(t))
+
+"""
+    sdf_adaptive_lattice(p, lattice_fn, density_fn, t_min, t_max) → Float32
+
+Modulate any lattice SDF `lattice_fn(p, t)` with a spatially varying thickness
+driven by `density_fn(p) ∈ [0, 1]`.
+
+  t(p) = t_min + density_fn(p) * (t_max - t_min)
+
+`density_fn` can be any scalar field — SDF-based (closer to hot surface = denser),
+harmonic map value, gradient magnitude, etc.
+
+Example — denser octet truss near the outer surface of a sphere of radius R:
+
+    density = p -> clamp(1f0 - sdf_sphere(p, R) / 5f0, 0f0, 1f0)
+    sdf = p -> sdf_adaptive_lattice(p, sdf_octet_truss, density, -1.5f0, 0.5f0)
+"""
+@inline function sdf_adaptive_lattice(p::Vec3, lattice_fn, density_fn,
+                                      t_min::Float32, t_max::Float32)
+    ρ = clamp(Float32(density_fn(p)), 0f0, 1f0)
+    lattice_fn(p, t_min + ρ * (t_max - t_min))
+end
+
+sdf_adaptive_lattice(p::Vec3, lf, df, t_min::Real, t_max::Real) =
+    sdf_adaptive_lattice(p, lf, df, Float32(t_min), Float32(t_max))
+
+# ─────────────────────────────────────────────────────────────
 # SDF — BOOLEAN OPERATORS
 # ─────────────────────────────────────────────────────────────
 
