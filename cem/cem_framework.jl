@@ -328,8 +328,8 @@ function ManifoldProblem(direction, flow_rate_m3s, trunk_pos, sinks;
                          upstream=nothing, wall_margin=1.0)
     direction ∈ (:distribute, :collect) ||
         error("ManifoldProblem direction must be :distribute or :collect")
-    topology ∈ (:star, :mst, :steiner, :annular, :plenum, :auto) ||
-        error("ManifoldProblem topology must be :star | :mst | :steiner | :annular | :plenum | :auto")
+    topology ∈ (:star, :mst, :steiner, :annular, :plenum, :dome, :auto) ||
+        error("ManifoldProblem topology must be :star | :mst | :steiner | :annular | :plenum | :dome | :auto")
     # Default upstream: the sinks solution itself (if it's a CEMSolution)
     up = upstream !== nothing ? upstream :
          sinks isa CEMSolution ? sinks : nothing
@@ -783,9 +783,9 @@ function solve(prob::ManifoldProblem; verbose=true)
 
     # ── 3. Topology ───────────────────────────────────────────────────────────
     topo   = prob.topology
-    carved = topo === :plenum || topo === :annular
+    carved = topo === :plenum || topo === :annular || topo === :dome
 
-    if topo === :plenum || topo === :annular
+    if carved
         # Trunk tube radius (sized for full flow through the axial tube)
         L_trunk = Float64(norm(prob.trunk_pos - Vec3(0f0, 0f0,
                       Float32(sum(s[3] for s in raw_sinks) / n)))) * 1e-3
@@ -802,12 +802,18 @@ function solve(prob::ManifoldProblem; verbose=true)
                                                                      wall_margin=prob.wall_margin)
             all_pts = vcat([prob.trunk_pos, pcenter], raw_sinks)
             pad     = r_coll + 2f0
-        else  # :annular
+        elseif topo === :annular
             cavity_sdf, branches, ring_center, R_ring = manifold_annular(prob.trunk_pos, raw_sinks, Float32(r_in);
                                                                           solid_sdf=up_base,
                                                                           wall_margin=prob.wall_margin)
             all_pts = vcat([prob.trunk_pos, ring_center], raw_sinks)
             pad     = R_ring + r_in + 2f0
+        else  # :dome
+            cavity_sdf, branches, dcenter, R_dome = manifold_dome(prob.trunk_pos, raw_sinks, Float32(r_in);
+                                                                   solid_sdf=up_base,
+                                                                   wall_margin=prob.wall_margin)
+            all_pts = vcat([prob.trunk_pos, dcenter], raw_sinks)
+            pad     = R_dome + 2f0
         end
         sdf_fn = cavity_sdf
 

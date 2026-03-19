@@ -21,4 +21,5 @@
 ## Manifold
 
 - [x] Collecteur annulaire (`:annular`) — tore + branches radiales vers chaque port
-- [ ] Étudier d'autres formes de collecteur — dôme aplati, superellipsoïde, collecteur adaptatif
+- [x] Topologie `:dome` — superellipsoïde aplati (grand rayon XY, petit Z, e1/e2/aspect configurables)
+- [ ] Étudier d'autres formes de collecteur — collecteur adaptatif

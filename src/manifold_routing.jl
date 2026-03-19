@@ -256,3 +256,81 @@ function manifold_annular(trunk::Vec3, sinks::Vector{Vec3}, r_tube::Float32;
 
     return sdf_fn, segments, ring_center, R_ring
 end
+
+# ─────────────────────────────────────────────────────────────
+# DOME — flat superellipsoid collector + axial trunk tube
+# ─────────────────────────────────────────────────────────────
+
+"""
+    manifold_dome(trunk, sinks, r_tube; solid_sdf, wall_margin, e1, e2, aspect)
+        → (sdf_fn, segments, center, R_dome)
+
+Dome topology: a flat superellipsoid collector (oblate, wide XY / small Z)
+centered on-axis at the mean z of the sinks, connected to `trunk` by an
+axial tube.
+
+More compact than a sphere when the solid is flat or disc-like (e.g. a flange).
+
+Parameters:
+- `e1`, `e2`  : superellipsoid exponents (default 2/2 = oblate ellipsoid)
+- `aspect`    : c/a ratio (Z height relative to XY radius, default 0.3)
+
+Returns:
+- `sdf_fn`  : SDF of the dome cavity (negative inside)
+- `segments`: [(center, trunk)] for pipe sizing
+- `center`  : dome center (on axis)
+- `R_dome`  : XY radius of the dome
+"""
+function manifold_dome(trunk::Vec3, sinks::Vector{Vec3}, r_tube::Float32;
+                       solid_sdf=nothing, wall_margin::Float32=1.0f0,
+                       e1::Float32=2f0, e2::Float32=2f0, aspect::Float32=0.3f0)
+    isempty(sinks) && error("manifold_dome: no sinks")
+
+    # Collector center: on axis at mean z of ports
+    z_mean = Float32(sum(s[3] for s in sinks) / length(sinks))
+    center = Vec3(0f0, 0f0, z_mean)
+
+    # XY radius: encompasses all sinks + margin
+    R_geom = maximum(sqrt(s[1]^2 + s[2]^2) for s in sinks) + 1.5f0 * r_tube
+
+    # Fit inside solid: binary search on R_dome
+    n_ang  = 16
+    angles = [Float32(2π * i / n_ang) for i in 0:n_ang-1]
+    φ_vals = Float32[0, π/4, π/2, 3π/4, π]
+
+    R_dome = if solid_sdf !== nothing
+        R_lo, R_hi = r_tube * 2f0, R_geom
+        for _ in 1:12
+            R_mid = (R_lo + R_hi) / 2f0
+            h_mid = R_mid * aspect
+            fits  = all(
+                solid_sdf(center + Vec3(
+                    R_mid * cos(φ) * cos(θ),
+                    R_mid * cos(φ) * sin(θ),
+                    h_mid * sin(φ))) < -wall_margin
+                for θ in angles for φ in φ_vals)
+            fits ? (R_lo = R_mid) : (R_hi = R_mid)
+        end
+        R_lo
+    else
+        R_geom
+    end
+    h_dome = R_dome * aspect
+
+    # SDF: superellipsoid (oblate) + trunk capsule
+    sdf_fn = let center=center, R_dome=R_dome, h_dome=h_dome, e1=e1, e2=e2,
+                 trunk=trunk, r_tube=r_tube
+        function(p::Vec3)
+            q      = p - center
+            d_dome = sdf_superellipsoid(q, R_dome, R_dome, h_dome, e1, e2)
+            ab     = trunk - center
+            ab2    = dot(ab, ab)
+            t      = ab2 > 1f-12 ? clamp(dot(p - center, ab) / ab2, 0f0, 1f0) : 0f0
+            d_tube = norm(p - center - t * ab) - r_tube
+            min(d_dome, d_tube)
+        end
+    end
+
+    segments = [(center, trunk)]
+    return sdf_fn, segments, center, R_dome
+end
