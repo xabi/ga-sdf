@@ -12,53 +12,6 @@ include(joinpath(@__DIR__, "demo_cooling.jl"))
 include(joinpath(@__DIR__, "..", "cem", "cem_aerospike.jl"))
 
 # ─────────────────────────────────────────────────────────────
-# Shared geometry helpers
-# ─────────────────────────────────────────────────────────────
-
-"""Build spike SDFs and routing data from engine params.
-
-Diamond orientation:
-  z = -L_spike : spike tip  (R_tip, narrow)
-  z = 0        : shared base plane  (R_spike_t spike, R_c body — wide)
-  z = +h_base  : mounting end  (R_mount, narrow)
-"""
-function _spike_setup(params, h_base::Float32;
-                      R_base::Float32  = params.R_spike_t,        # outer radius at z=0 (spike root)
-                      R_mount::Float32 = params.wall_t * 2f0,     # outer radius at z=h_base (tip)
-                      base_power::Float32 = 2f0)                  # taper curve exponent
-    # Single accurate SDF for spike+body — true solid-of-revolution distance
-    spike_sdf, R_throat, L_spike =
-        aerospike_spike_body_sdf(params, h_base, R_mount, base_power)
-    spike_hot = p -> -spike_sdf(p)   # > 0 in wall, < 0 in hot zone
-
-    # xp/rp for profile_fn (channel routing) — same profile as the SDF
-    xp, rp = _spike_contour(params)
-    scale   = R_throat / rp[1]
-    rp      = rp .* Float32(scale)
-
-    # profile_fn: spike outer radius at axial coordinate z
-    #   z ∈ [0, +h_base]   → body  (narrows R_throat → R_mount, t^power)
-    #   z ∈ [-L_spike, 0]  → spike (narrows R_throat → R_tip, Angelino)
-    function spike_profile_fn(z::Float64)
-        if z > 0.0
-            t = clamp(Float32(z / h_base), 0f0, 1f0)
-            return Float32(R_throat + (R_mount - R_throat) * t^base_power)
-        else
-            x_local = Float32(-z)
-            return _interp_linear(x_local, xp, rp)
-        end
-    end
-
-    pad      = params.R_c + 5f0
-    bbox_min = Vec3(-pad, -pad, -L_spike - 3f0)
-    bbox_max = Vec3( pad,  pad,  h_base  + 3f0)
-
-    (spike_sdf=spike_sdf, spike_hot=spike_hot,
-     profile_fn=spike_profile_fn, bbox_min=bbox_min, bbox_max=bbox_max,
-     R_throat=R_throat, L_spike=L_spike, R_mount=R_mount)
-end
-
-# ─────────────────────────────────────────────────────────────
 # Step 1 — Geometry only
 # ─────────────────────────────────────────────────────────────
 
@@ -78,7 +31,7 @@ function demo_spike_raw(;
 
     params = size_aerospike(Float64(F_N), Float64(p_c))
     h_base = Float32(h_base)
-    geo    = _spike_setup(params, h_base)
+    geo    = spike_setup(params, h_base)
 
     @printf("  R_throat  = %.2f mm\n", geo.R_throat)
     @printf("  L_spike   = %.1f mm\n", geo.L_spike)
@@ -117,7 +70,7 @@ function demo_spike_cool(;
     cap_h_entry = Float32(cap_h_entry)
     cap_h_exit  = Float32(cap_h_exit)
     resolution  = Float32(resolution)
-    geo     = _spike_setup(params, h_base)
+    geo     = spike_setup(params, h_base)
     L_spike = geo.L_spike
 
     # entry near base top (+z), exit near spike tip (-z)
@@ -177,7 +130,7 @@ function demo_spike_manifolds(;
     cap_h_entry = Float32(cap_h_entry)
     cap_h_exit  = Float32(cap_h_exit)
     resolution  = Float32(resolution)
-    geo     = _spike_setup(params, h_base)
+    geo     = spike_setup(params, h_base)
     L_spike = geo.L_spike
 
     # entry near base top (+z), exit near spike tip (-z)
@@ -248,7 +201,7 @@ function demo_spike_full(;
     cap_h_entry = Float32(cap_h_entry)
     cap_h_exit  = Float32(cap_h_exit)
     resolution  = Float32(resolution)
-    geo     = _spike_setup(params, h_base)
+    geo     = spike_setup(params, h_base)
     L_spike = geo.L_spike
 
     # entry near body top (+z), exit near spike tip (-z)
