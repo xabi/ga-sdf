@@ -26,6 +26,7 @@
 include(joinpath(@__DIR__, "..", "src", "harmonic_paths.jl"))     # → voxelizer.jl → ga_sdf.jl
 include(joinpath(@__DIR__, "..", "src", "surface_paths.jl"))
 include(joinpath(@__DIR__, "..", "src", "manifold_routing.jl"))
+include(joinpath(@__DIR__, "..", "src", "physics", "physics.jl"))
 using Printf
 using Statistics: mean
 using Meshing
@@ -221,7 +222,8 @@ Examples:
 - `solid`            : SDF or CEMSolution of the body to carve channels into
                        (default: `hot_surface_sdf` if it is a CEMSolution,
                         otherwise required)
-- `fluid`            : coolant NamedTuple (default `WATER_60C`)
+- `fluid`            : coolant — NamedTuple preset (e.g. `LOX`, `WATER_60C`) or `FluidProps`
+                       from the physics library (e.g. `fluid(:lox)`, `fluid(:water_60C)`)
 - `channel_d_mm`     : channel inner diameter [mm] (default 1.5)
 - `channel_depth_mm` : depth of channel CL below hot surface [mm]
                        (default = channel_d/2 + 0.5 mm)
@@ -239,7 +241,7 @@ struct CoolingProblem <: CEMProblem
     dp_max_Pa        :: Float64       # max pressure drop [Pa]
     channel_d_mm     :: Float64       # channel inner diameter [mm]
     channel_depth_mm :: Float64       # depth of channel CL below hot surface [mm]
-    fluid            :: NamedTuple
+    fluid            :: Any    # NamedTuple or FluidProps — must have .ρ .μ .k .Pr
     hot_surface_sdf  :: Any           # SDF or CEMSolution — hot surface convention above
     solid            :: Any           # SDF or CEMSolution to carve (nothing → hot_surface_sdf)
     n_channels       :: Int
@@ -591,6 +593,13 @@ function _size_cooling_channels(Q_flow_m3s, dp_max_Pa, n_ch_min,
     error("Cannot satisfy dp_max with ≤200 channels — increase channel_d_mm or dp_max_Pa")
 end
 
+# ─── Fluid property extraction ────────────────────────────────────────────────
+# Works with both NamedTuple presets (LOX, WATER_60C…) and FluidProps structs.
+_fluid_ρμ(f) = (f.ρ, f.μ)
+_fluid_from_sinks(sinks) =
+    sinks isa CoolingSolution ? sinks.problem.fluid :
+    sinks isa CEMSolution     ? nothing              : nothing
+
 # ─── Manifold pipe sizing ─────────────────────────────────────────────────────
 # Returns inner radius [mm] satisfying dp ≤ dp_max_Pa.
 function _size_manifold_pipe(Q_m3s, dp_max_Pa, L_m, ρ, μ)
@@ -780,6 +789,8 @@ function solve(prob::ManifoldProblem; verbose=true)
     # ── 2. Pipe sizing ────────────────────────────────────────────────────────
     n    = length(raw_sinks)
     Q_ch = prob.flow_rate_m3s / n
+    fl   = _fluid_from_sinks(prob.sinks)
+    ρ_f, μ_f = fl !== nothing ? _fluid_ρμ(fl) : (1000.0, 1e-3)  # fallback: water
 
     # ── 3. Topology ───────────────────────────────────────────────────────────
     topo   = prob.topology
@@ -789,7 +800,7 @@ function solve(prob::ManifoldProblem; verbose=true)
         # Trunk tube radius (sized for full flow through the axial tube)
         L_trunk = Float64(norm(prob.trunk_pos - Vec3(0f0, 0f0,
                       Float32(sum(s[3] for s in raw_sinks) / n)))) * 1e-3
-        r_in  = _size_manifold_pipe(prob.flow_rate_m3s, prob.dp_max_Pa, max(L_trunk, 1e-3), 1000.0, 1e-3)
+        r_in  = _size_manifold_pipe(prob.flow_rate_m3s, prob.dp_max_Pa, max(L_trunk, 1e-3), ρ_f, μ_f)
         r_out = Float32(r_in)   # carved topology: no separate wall
 
         # Use base_solid so the collector can overlap channels
@@ -828,7 +839,7 @@ function solve(prob::ManifoldProblem; verbose=true)
         end
 
         L_mean = Float64(mean(norm(b - a) for (a, b) in branches)) * 1e-3
-        r_in   = _size_manifold_pipe(Q_ch, prob.dp_max_Pa, L_mean, 1000.0, 1e-3)
+        r_in   = _size_manifold_pipe(Q_ch, prob.dp_max_Pa, L_mean, ρ_f, μ_f)
         r_out  = Float32(r_in + Float32(prob.pipe_wall_t))
 
         sdf_fn = let branches=branches, r_in=r_in, r_out=r_out

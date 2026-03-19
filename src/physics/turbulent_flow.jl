@@ -1,0 +1,180 @@
+# ============================================================
+#  turbulent_flow.jl — Internal turbulent flow correlations
+#
+#  All functions accept SI units.
+#  All functions are standalone (no global fluid state).
+#
+#  Typical usage:
+#    f = fluid(:water_60C)
+#    v  = pipe_velocity(flow_m3s, D_i)
+#    Re = reynolds(f.ρ, v, D_i, f.μ)
+#    ff = blasius_friction(Re)
+#    h  = dittus_boelter(Re, f.Pr, f.k, D_i)
+#    Δp = darcy_pressure_drop(ff, L, D_i, f.ρ, v)
+# ============================================================
+
+# ─────────────────────────────────────────────────────────────
+# KINEMATICS
+# ─────────────────────────────────────────────────────────────
+
+"""
+    pipe_velocity(flow_m3s, D) → v [m/s]
+
+Mean flow velocity in a circular pipe of inner diameter `D` [m].
+"""
+pipe_velocity(flow_m3s, D) = flow_m3s / (π * (D / 2)^2)
+
+"""
+    nozzle_radius(flow_m3s; v_target=1.0) → r [m]
+
+Radius of a nozzle (circular cross-section) sized for a target velocity.
+Default target: 1 m/s (low-velocity inlet/outlet fitting).
+
+    r_m = nozzle_radius(1e-4)           # 0.1 L/s → r ≈ 5.6 mm
+    r_m = nozzle_radius(1e-4, v_target=0.5)
+"""
+nozzle_radius(flow_m3s; v_target=1.0) = sqrt(flow_m3s / (π * v_target))
+
+# ─────────────────────────────────────────────────────────────
+# DIMENSIONLESS NUMBERS
+# ─────────────────────────────────────────────────────────────
+
+"""
+    reynolds(ρ, v, D, μ) → Re [-]
+
+Reynolds number for pipe flow.
+- `ρ`  : density [kg/m³]
+- `v`  : mean velocity [m/s]
+- `D`  : hydraulic diameter [m]
+- `μ`  : dynamic viscosity [Pa·s]
+"""
+reynolds(ρ, v, D, μ) = ρ * v * D / μ
+
+# ─────────────────────────────────────────────────────────────
+# FRICTION FACTORS
+# ─────────────────────────────────────────────────────────────
+
+"""
+    blasius_friction(Re) → f [-]
+
+Blasius correlation for turbulent friction in smooth pipes.
+Valid for Re ∈ [4 000, 100 000].
+
+    f = 0.316 · Re^(−0.25)
+"""
+blasius_friction(Re) = 0.316 * Re^(-0.25)
+
+"""
+    colebrook_friction(Re, ε_D; f0=blasius_friction(Re)) → f [-]
+
+Colebrook-White equation (implicit, solved by fixed-point iteration).
+Valid for all turbulent Re; `ε_D` = roughness / diameter.
+Falls back to Blasius for smooth pipes (`ε_D = 0`).
+
+    f = colebrook_friction(50_000, 0.0)       # smooth pipe
+    f = colebrook_friction(50_000, 1.5e-3)    # steel pipe ε≈0.045mm, D=30mm
+"""
+function colebrook_friction(Re, ε_D; f0=blasius_friction(Re))
+    ε_D == 0 && return f0
+    f = f0
+    for _ in 1:20
+        lhs = -2.0 * log10(ε_D / 3.7 + 2.51 / (Re * sqrt(f)))
+        f_new = (1.0 / lhs)^2
+        abs(f_new - f) < 1e-10 * f && return f_new
+        f = f_new
+    end
+    f
+end
+
+# ─────────────────────────────────────────────────────────────
+# PRESSURE DROP
+# ─────────────────────────────────────────────────────────────
+
+"""
+    darcy_pressure_drop(f, L, D, ρ, v) → Δp [Pa]
+
+Darcy-Weisbach pressure drop for a straight pipe segment.
+- `f`  : Darcy friction factor (dimensionless)
+- `L`  : pipe length [m]
+- `D`  : inner diameter [m]
+- `ρ`  : density [kg/m³]
+- `v`  : mean velocity [m/s]
+"""
+darcy_pressure_drop(f, L, D, ρ, v) = f * (L / D) * (ρ * v^2 / 2)
+
+# ─────────────────────────────────────────────────────────────
+# CONVECTIVE HEAT TRANSFER
+# ─────────────────────────────────────────────────────────────
+
+"""
+    dittus_boelter(Re, Pr, k, D; heating=true) → h [W/(m²·K)]
+
+Dittus-Boelter correlation for fully developed turbulent convection.
+Valid for Re > 10 000, Pr ∈ [0.6, 160], L/D > 10.
+
+- `heating=true`  : fluid is being heated  → Nu = 0.023 Re^0.8 Pr^0.4
+- `heating=false` : fluid is being cooled  → Nu = 0.023 Re^0.8 Pr^0.3
+
+    h = dittus_boelter(50_000, 2.98, 0.654, 4e-3)  # water @ 60°C in D=4mm tube
+"""
+function dittus_boelter(Re, Pr, k, D; heating=true)
+    Re < 10_000 && @warn "Re=$(round(Int,Re)) < 10 000 — Dittus-Boelter out of range"
+    n = heating ? 0.4 : 0.3
+    0.023 * Re^0.8 * Pr^n * k / D
+end
+
+"""
+    gnielinski(Re, Pr, k, D) → h [W/(m²·K)]
+
+Gnielinski correlation — more accurate than Dittus-Boelter for
+Re ∈ [3 000, 5×10⁶] and Pr ∈ [0.5, 2000].
+
+    Nu = (f/8)(Re−1000)Pr / (1 + 12.7√(f/8)(Pr^(2/3)−1))
+"""
+function gnielinski(Re, Pr, k, D)
+    f  = blasius_friction(Re)
+    Nu = (f / 8) * (Re - 1000) * Pr / (1 + 12.7 * sqrt(f / 8) * (Pr^(2/3) - 1))
+    Nu * k / D
+end
+
+# ─────────────────────────────────────────────────────────────
+# TUBE/PIPE SIZING
+# ─────────────────────────────────────────────────────────────
+
+"""
+    tube_heat_transfer(h, D, L, dT_lm) → Q [W]
+
+Heat transferred through a single straight tube (convection from inside wall).
+- `h`     : heat transfer coefficient [W/(m²·K)]
+- `D`     : inner diameter [m]
+- `L`     : length [m]
+- `dT_lm` : log-mean temperature difference [K]
+"""
+tube_heat_transfer(h, D, L, dT_lm) = h * π * D * L * dT_lm
+
+"""
+    min_tubes(Q_W, Q_per_tube) → n
+
+Minimum number of parallel tubes to achieve total heat duty `Q_W`.
+"""
+min_tubes(Q_W, Q_per_tube) = max(1, Int(ceil(Q_W / Q_per_tube)))
+
+"""
+    pipe_sizing(flow_m3s, dp_max_Pa, L, f::FluidProps;
+                D_i=4e-3, dT_lm=40.0, heating=true) → NamedTuple
+
+Single-tube sizing for given flow rate and pressure-drop budget.
+Returns Re, v, friction factor, h, Δp, Q for a tube of diameter `D_i` and length `L`.
+"""
+function pipe_sizing(flow_m3s, dp_max_Pa, L, f::FluidProps;
+                     D_i=4e-3, dT_lm=40.0, heating=true)
+    v     = pipe_velocity(flow_m3s, D_i)
+    Re    = reynolds(f.ρ, v, D_i, f.μ)
+    ff    = blasius_friction(Re)
+    Δp    = darcy_pressure_drop(ff, L, D_i, f.ρ, v)
+    h     = dittus_boelter(Re, f.Pr, f.k, D_i; heating)
+    Q     = tube_heat_transfer(h, D_i, L, dT_lm)
+    (v=v, Re=Re, f=ff, Δp=Δp, h=h, Q=Q,
+     n_tubes_dp = max(1, Int(ceil(Δp / dp_max_Pa))),
+     n_tubes_Q  = max(1, Int(ceil(1.0 / Q))))  # per unit Q_W
+end
