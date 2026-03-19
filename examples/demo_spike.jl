@@ -197,22 +197,21 @@ function demo_spike_manifolds(;
         bbox_min         = geo.bbox_min,
         bbox_max         = geo.bbox_max,
         resolution       = resolution,
-        path_method      = :surface_revolution,
+        path_method      = :field,
         profile_fn       = geo.profile_fn,
         z_base           = Float64(h_base - cap_h_entry),
         z_tip            = Float64(-L_spike + cap_h_exit),
         spiral_dir       = Float64(spiral_dir)))
 
-    # Outlet manifold — collect near throat, trunk above
-    # Outlet manifold — collect near tip (-z), trunk below spike
+    # Outlet manifold — collect near spike tip (-z), trunk at body tip (+z)
     renorm1   = solve(RenormProblem(cool_sol))
-    trunk_out = Vec3(0f0, 0f0, -L_spike - 2f0)
+    trunk_out = Vec3(0f0, 0f0, h_base + 2f0)
     mani_out  = solve(ManifoldProblem(:collect, 2e-5, trunk_out, cool_sol;
                       topology=:plenum, dp_max_Pa=20_000.0, upstream=renorm1))
 
     # Inlet manifold — distribute near base top (+z), annular, trunk above base
     renorm2  = solve(RenormProblem(mani_out))
-    trunk_in = Vec3(0f0, 0f0, h_base + 2f0)
+    trunk_in = Vec3(0f0, 0f0, h_base + 4f0)
     mani_in  = solve(ManifoldProblem(:distribute, 2e-5, trunk_in, cool_sol;
                      topology=:annular, dp_max_Pa=20_000.0, upstream=renorm2))
 
@@ -241,7 +240,7 @@ function demo_spike_full(;
         cap_h_entry = 5.0,
         cap_h_exit  = 3.0,
         n_ch        = 12,
-        resolution  = 0.5,
+        resolution  = 0.2,
         spiral_dir  = 1.0)
 
     params      = size_aerospike(Float64(F_N), Float64(p_c))
@@ -252,7 +251,8 @@ function demo_spike_full(;
     geo     = _spike_setup(params, h_base)
     L_spike = geo.L_spike
 
-    # entry near base top (+z), exit near spike tip (-z)
+    # entry near body top (+z), exit near spike tip (-z)
+    # both manifold trunks at body tip — U-flow through spike
     entry_fn = p -> -(p[3] - (h_base - cap_h_entry))    # < 0 when z > h_base - cap_h_entry
     exit_fn  = p ->   p[3] + (L_spike - cap_h_exit)     # < 0 when z < -L_spike + cap_h_exit
 
@@ -268,19 +268,19 @@ function demo_spike_full(;
         bbox_min         = geo.bbox_min,
         bbox_max         = geo.bbox_max,
         resolution       = resolution,
-        path_method      = :surface_revolution,
+        path_method      = :field,
         profile_fn       = geo.profile_fn,
         z_base           = Float64(h_base - cap_h_entry),
         z_tip            = Float64(-L_spike + cap_h_exit),
         spiral_dir       = Float64(spiral_dir)))
 
     renorm1   = solve(RenormProblem(cool_sol))
-    trunk_out = Vec3(0f0, 0f0, 2f0)
+    trunk_out = Vec3(0f0, 0f0, h_base + 2f0)
     mani_out  = solve(ManifoldProblem(:collect, 2e-5, trunk_out, cool_sol;
                       topology=:plenum, dp_max_Pa=20_000.0, upstream=renorm1))
 
     renorm2  = solve(RenormProblem(mani_out))
-    trunk_in = Vec3(0f0, 0f0, h_base + 2f0)
+    trunk_in = Vec3(0f0, 0f0, h_base + 4f0)
     mani_in  = solve(ManifoldProblem(:distribute, 2e-5, trunk_in, cool_sol;
                      topology=:annular, dp_max_Pa=20_000.0, upstream=renorm2))
 
