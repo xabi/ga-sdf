@@ -16,7 +16,7 @@
 
 ## Démos
 
-- [ ] Porter `bicone_full` vers un vrai spike — géométrie réaliste (profil aérodynamique, paroi d'épaisseur variable, entrée/sortie refroidissement correctes)
+- [x] Porter `bicone_full` vers un vrai spike — `demo_spike.jl` : profil Angelino, corps diamant, cooling field, manifolds U-flow côté corps, infill gyroid
 
 ## Manifold
 
