@@ -21,21 +21,23 @@ include(joinpath(@__DIR__, "..", "cem", "cem_aerospike.jl"))
 Render the raw spike geometry (Angelino profile + frustum base) to STL.
 No CEM — just verify the shape is correct before adding problems.
 
+`h_base` defaults to `L_c + L_conv` from sizing (full chamber height).
+
 Output: output/spike_raw.stl
 """
 function demo_spike_raw(;
         F_N        = 10_000.0,
         p_c        = 5e6,
-        h_base     = 15.0,
+        h_base     = nothing,
         resolution = 0.5)
 
     params = size_aerospike(Float64(F_N), Float64(p_c))
-    h_base = Float32(h_base)
-    geo    = spike_setup(params, h_base)
+    geo    = h_base === nothing ? spike_setup(params) :
+                                  spike_setup(params; h_base=Float32(h_base))
 
     @printf("  R_throat  = %.2f mm\n", geo.R_throat)
     @printf("  L_spike   = %.1f mm\n", geo.L_spike)
-    @printf("  h_base    = %.1f mm\n", h_base)
+    @printf("  h_base    = %.1f mm\n", geo.h_base)
     @printf("  R_c       = %.2f mm\n", params.R_c)
     mkpath(OUTPUT_DIR)
     grid, xs, ys, zs = voxelize(geo.spike_sdf, geo.bbox_min, geo.bbox_max,
@@ -57,7 +59,7 @@ Output: output/spike_cool_solid.stl, output/spike_cool_channels.stl
 function demo_spike_cool(;
         F_N         = 10_000.0,
         p_c         = 5e6,
-        h_base      = 15.0,
+        h_base      = nothing,
         d           = 2.0,
         cap_h_entry = 5.0,
         cap_h_exit  = 3.0,
@@ -66,16 +68,16 @@ function demo_spike_cool(;
         spiral_dir  = 1.0)
 
     params      = size_aerospike(Float64(F_N), Float64(p_c))
-    h_base      = Float32(h_base)
     cap_h_entry = Float32(cap_h_entry)
     cap_h_exit  = Float32(cap_h_exit)
     resolution  = Float32(resolution)
-    geo     = spike_setup(params, h_base)
+    geo     = h_base === nothing ? spike_setup(params) :
+                                   spike_setup(params; h_base=Float32(h_base))
+    h_base  = geo.h_base
     L_spike = geo.L_spike
 
-    # entry near base top (+z), exit near spike tip (-z)
-    entry_fn = p -> -(p[3] - (h_base - cap_h_entry))    # < 0 when z > h_base - cap_h_entry
-    exit_fn  = p ->   p[3] + (L_spike - cap_h_exit)     # < 0 when z < -L_spike + cap_h_exit
+    entry_fn = p -> -(p[3] - (h_base - cap_h_entry))
+    exit_fn  = p ->   p[3] + (L_spike - cap_h_exit)
 
     cool_sol = solve(CoolingProblem(
         2e-5, 293.0, 50_000.0, geo.spike_hot;
@@ -109,15 +111,12 @@ end
 
 Spike + cooling + manifolds (no infill).
 
-- mani_out : :collect / :plenum — axial trunk above throat (z > 0)
-- mani_in  : :distribute / :annular — trunk below base (z < -L_spike - h_base)
-
 Output: output/spike_mani_solid.stl, output/spike_mani_channels.stl
 """
 function demo_spike_manifolds(;
         F_N         = 10_000.0,
         p_c         = 5e6,
-        h_base      = 15.0,
+        h_base      = nothing,
         d           = 2.0,
         cap_h_entry = 5.0,
         cap_h_exit  = 3.0,
@@ -126,18 +125,17 @@ function demo_spike_manifolds(;
         spiral_dir  = 1.0)
 
     params      = size_aerospike(Float64(F_N), Float64(p_c))
-    h_base      = Float32(h_base)
     cap_h_entry = Float32(cap_h_entry)
     cap_h_exit  = Float32(cap_h_exit)
     resolution  = Float32(resolution)
-    geo     = spike_setup(params, h_base)
+    geo     = h_base === nothing ? spike_setup(params) :
+                                   spike_setup(params; h_base=Float32(h_base))
+    h_base  = geo.h_base
     L_spike = geo.L_spike
 
-    # entry near base top (+z), exit near spike tip (-z)
-    entry_fn = p -> -(p[3] - (h_base - cap_h_entry))    # < 0 when z > h_base - cap_h_entry
-    exit_fn  = p ->   p[3] + (L_spike - cap_h_exit)     # < 0 when z < -L_spike + cap_h_exit
+    entry_fn = p -> -(p[3] - (h_base - cap_h_entry))
+    exit_fn  = p ->   p[3] + (L_spike - cap_h_exit)
 
-    # Cooling
     cool_sol = solve(CoolingProblem(
         2e-5, 293.0, 50_000.0, geo.spike_hot;
         solid            = geo.spike_sdf,
@@ -156,13 +154,11 @@ function demo_spike_manifolds(;
         z_tip            = Float64(-L_spike + cap_h_exit),
         spiral_dir       = Float64(spiral_dir)))
 
-    # Outlet manifold — collect near spike tip (-z), trunk at body tip (+z)
     renorm1   = solve(RenormProblem(cool_sol))
     trunk_out = Vec3(0f0, 0f0, h_base + 2f0)
     mani_out  = solve(ManifoldProblem(:collect, 2e-5, trunk_out, cool_sol;
                       topology=:plenum, dp_max_Pa=20_000.0, upstream=renorm1))
 
-    # Inlet manifold — distribute near base top (+z), annular, trunk above base
     renorm2  = solve(RenormProblem(mani_out))
     trunk_in = Vec3(0f0, 0f0, h_base + 4f0)
     mani_in  = solve(ManifoldProblem(:distribute, 2e-5, trunk_in, cool_sol;
@@ -188,26 +184,25 @@ Output: output/spike_full_solid.stl, output/spike_full_channels.stl
 function demo_spike_full(;
         F_N         = 10_000.0,
         p_c         = 5e6,
-        h_base      = 15.0,
+        h_base      = nothing,
         d           = 2.0,
-        cap_h_entry = 4.0,
-        cap_h_exit  = 1.5,
+        cap_h_entry = 8.0,
+        cap_h_exit  = 3.0,
         n_ch        = 12,
         resolution  = 0.3,
         spiral_dir  = 1.0)
 
     params      = size_aerospike(Float64(F_N), Float64(p_c))
-    h_base      = Float32(h_base)
     cap_h_entry = Float32(cap_h_entry)
     cap_h_exit  = Float32(cap_h_exit)
     resolution  = Float32(resolution)
-    geo     = spike_setup(params, h_base)
+    geo     = h_base === nothing ? spike_setup(params) :
+                                   spike_setup(params; h_base=Float32(h_base))
+    h_base  = geo.h_base
     L_spike = geo.L_spike
 
-    # entry near body top (+z), exit near spike tip (-z)
-    # both manifold trunks at body tip — U-flow through spike
-    entry_fn = p -> -(p[3] - (h_base - cap_h_entry))    # < 0 when z > h_base - cap_h_entry
-    exit_fn  = p ->   p[3] + (L_spike - cap_h_exit)     # < 0 when z < -L_spike + cap_h_exit
+    entry_fn = p -> -(p[3] - (h_base - cap_h_entry))
+    exit_fn  = p ->   p[3] + (L_spike - cap_h_exit)
 
     cool_sol = solve(CoolingProblem(
         2e-5, 293.0, 50_000.0, geo.spike_hot;

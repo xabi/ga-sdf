@@ -281,7 +281,7 @@ end
 # ─────────────────────────────────────────────────────────────
 
 """
-    spike_setup(params, h_base; R_mount, base_power) → NamedTuple
+    spike_setup(params; h_base, R_mount, base_power) → NamedTuple
 
 Build spike SDFs and routing data from engine params.
 
@@ -290,9 +290,12 @@ Diamond orientation:
   z = 0        : shared base plane  (R_spike_t — wide junction)
   z = +h_base  : mounting end  (R_mount, narrow)
 
-Returns: `(spike_sdf, spike_hot, profile_fn, bbox_min, bbox_max, R_throat, L_spike, R_mount)`
+`h_base` defaults to `L_c + L_conv` (full chamber height from sizing).
+
+Returns: `(spike_sdf, spike_hot, profile_fn, bbox_min, bbox_max, R_throat, L_spike, R_mount, h_base)`
 """
-function spike_setup(params, h_base::Float32;
+function spike_setup(params;
+                     h_base::Float32     = params.L_spike * 1.5f0,
                      R_mount::Float32    = params.wall_t * 2f0,
                      base_power::Float32 = 2f0)
     spike_sdf, R_throat, L_spike =
@@ -313,9 +316,9 @@ function spike_setup(params, h_base::Float32;
 
     pad      = params.R_c + 5f0
     bbox_min = Vec3(-pad, -pad, -L_spike - 3f0)
-    bbox_max = Vec3( pad,  pad,  h_base  + 3f0)
+    bbox_max = Vec3( pad,  pad,  h_base  + 8f0)
 
     (spike_sdf=spike_sdf, spike_hot=spike_hot,
      profile_fn=spike_profile_fn, bbox_min=bbox_min, bbox_max=bbox_max,
-     R_throat=R_throat, L_spike=L_spike, R_mount=R_mount)
+     R_throat=R_throat, L_spike=L_spike, R_mount=R_mount, h_base=h_base)
 end
