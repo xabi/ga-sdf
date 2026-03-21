@@ -1031,6 +1031,34 @@ profile_polygon(n::Int, r::Real)   = profile_polygon(n, Float32(r))
 profile_superformula(m::Real, n1::Real, n2::Real, n3::Real, r::Real=1.0) =
     profile_superformula(Float32(m), Float32(n1), Float32(n2), Float32(n3), Float32(r))
 
+"""
+    profile_figure8(r, wall_t=0) -> (x,y) -> Float32
+
+Figure-8 cross-section: two circles of radius `r` separated by a wall of
+thickness `wall_t` along the local x-axis.
+
+    ─────────────────────────────
+       ●●      wall_t      ●●
+     ●●●●●●  ──────────  ●●●●●●
+    ●● cold ●│          │● hot ●●
+     ●●●●●●  ──────────  ●●●●●●
+       ●●                  ●●
+    ─────────────────────────────
+    ← lobe A (x<0) │ lobe B (x>0) →
+
+Lobe centres at x = ±(r + wall_t/2).  Union SDF (min of the two circles).
+`wall_t = 0` gives two tangent circles; `wall_t > 0` leaves a solid septum.
+"""
+function profile_figure8(r::Float32, wall_t::Float32=0f0)
+    offset = r + wall_t / 2f0
+    (x::Float32, y::Float32) -> begin
+        d_A = sqrt((x + offset)^2 + y^2) - r   # lobe A  (x < 0)
+        d_B = sqrt((x - offset)^2 + y^2) - r   # lobe B  (x > 0)
+        min(d_A, d_B)
+    end
+end
+profile_figure8(r::Real, wall_t::Real=0.0) = profile_figure8(Float32(r), Float32(wall_t))
+
 # ─────────────────────────────────────────────────────────────
 # SDF SWEEP
 #

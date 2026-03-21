@@ -1057,3 +1057,36 @@ function channels_sdf(paths::Vector{Vector{Vec3}}, radius::Real)
     return p -> mapreduce(f -> f(p), sdf_union, fns)
 end
 
+"""
+    figure8_channels_sdf(paths, radius, wall_t; up) -> Function (p::Vec3 -> Float32)
+
+Like `channels_sdf` but carves a figure-8 cross-section instead of a circle:
+two lobes of radius `radius` separated by a solid septum of thickness `wall_t`.
+
+One lobe carries fluid A (cold), the other fluid B (hot).  The lobes are offset
+along the **local x-axis** of each path frame (controlled by `up`).  For
+concentric-shell heat exchangers, pass `up` = radial outward direction so the
+two lobes are stacked radially rather than laterally.
+
+The septum (wall between the lobes) is the heat-exchange surface and runs the
+full length of every path.  Its thickness should be ≥ 2 × voxel resolution.
+
+## Usage
+    paths  = coverage_paths(volume_sdf, entry_sdf, exit_sdf, n; ...)
+    ch_sdf = figure8_channels_sdf(paths, 1.5, 0.4)   # r=1.5 mm, wall=0.4 mm
+    cooled = p -> sdf_subtract(solid_sdf(p), ch_sdf(p))
+"""
+function figure8_channels_sdf(paths::Vector{Vector{Vec3}}, radius::Real, wall_t::Real;
+                               up::Vec3=Vec3(0f0, 0f0, 1f0))
+    r       = Float32(radius)
+    wt      = Float32(wall_t)
+    valid   = filter(path -> length(path) >= 2, paths)
+    if length(valid) < length(paths)
+        @warn "figure8_channels_sdf: $(length(paths) - length(valid)) path(s) with < 2 points dropped"
+    end
+    isempty(valid) && error("figure8_channels_sdf: no valid paths (all have < 2 points)")
+    profile = profile_figure8(r, wt)
+    fns     = [(p -> sdf_sweep(p, Frames(path; up=up), profile)) for path in valid]
+    return p -> mapreduce(f -> f(p), sdf_union, fns)
+end
+
