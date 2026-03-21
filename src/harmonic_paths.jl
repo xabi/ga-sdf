@@ -422,6 +422,41 @@ function _sample_entry_points(entry_mask, mask, xs, ys, zs, n::Int)
 end
 
 # ─────────────────────────────────────────────────────────────
+# COVERAGE HELPERS
+# ─────────────────────────────────────────────────────────────
+
+"""
+    _covered_mask(paths, mask, xs, ys, zs, radius) -> BitArray{3}
+
+Mark every voxel in `mask` that lies within `radius` of any segment in `paths`.
+Uses the same per-segment bounding-box iteration as `carve_channels!`.
+"""
+function _covered_mask(paths::Vector{Vector{Vec3}}, mask::BitArray{3},
+                       xs, ys, zs, radius::Float32)
+    nx, ny, nz = size(mask)
+    cov = falses(nx, ny, nz)
+    r   = radius
+    for path in paths
+        for seg in 1:(length(path) - 1)
+            a = path[seg]; b = path[seg + 1]
+            ab = b - a; ab2 = dot(ab, ab)
+            lo = Vec3(min(a[1],b[1])-r, min(a[2],b[2])-r, min(a[3],b[3])-r)
+            hi = Vec3(max(a[1],b[1])+r, max(a[2],b[2])+r, max(a[3],b[3])+r)
+            i0 = max(1, searchsortedfirst(xs, lo[1])); i1 = min(nx, searchsortedlast(xs, hi[1]))
+            j0 = max(1, searchsortedfirst(ys, lo[2])); j1 = min(ny, searchsortedlast(ys, hi[2]))
+            k0 = max(1, searchsortedfirst(zs, lo[3])); k1 = min(nz, searchsortedlast(zs, hi[3]))
+            for k in k0:k1, j in j0:j1, i in i0:i1
+                mask[i,j,k] || continue
+                p = Vec3(xs[i], ys[j], zs[k])
+                t = ab2 > 1f-12 ? clamp(dot(p - a, ab) / ab2, 0f0, 1f0) : 0f0
+                norm(p - a - t * ab) < r && (cov[i,j,k] = true)
+            end
+        end
+    end
+    cov
+end
+
+# ─────────────────────────────────────────────────────────────
 # PUBLIC API
 # ─────────────────────────────────────────────────────────────
 
@@ -520,6 +555,140 @@ function coverage_paths(
     end
 
     error("coverage_paths: no valid paths (all < 2 points) — check entry/exit zones or resolution")
+end
+
+"""
+    recursive_coverage_paths(volume_sdf, entry_sdf, exit_sdf, n_channels, channel_radius;
+                              bbox_min, bbox_max, resolution,
+                              coverage_threshold, max_depth, ...)
+                              -> Vector{Vector{Vec3}}
+
+Boustrophedon recursive coverage: after each harmonic pass the uncovered residual
+is identified via capsule-distance voxel marking, and a new Laplace solve routes
+additional paths through the remaining material.
+
+Entry/exit directions alternate each depth (boustrophedon zigzag):
+- depth 0, 2, 4 … : entry_sdf → exit_sdf
+- depth 1, 3, 5 … : exit_sdf  → entry_sdf
+
+Each solve is restricted to `mask & !covered`, so paths naturally fill the gaps
+left by previous passes. If the original entry/exit zones no longer intersect the
+residual, the boundary of already-covered voxels is used as the new entry.
+
+Stops when `coverage_threshold` fraction of solid voxels is covered or `max_depth`
+depths have been completed. Returns all paths from all depths as a flat list.
+
+## Parameters
+- `channel_radius`       : channel radius used for coverage accounting (Float32)
+- `coverage_threshold`   : stop when this fraction [0,1] of voxels is covered (default 0.9)
+- `max_depth`            : maximum recursion depth (default 3, so 4 passes total)
+- All other kwargs are forwarded to `_integrate_path` (project_sdf, spiral_strength, …)
+
+## Example
+    paths = recursive_coverage_paths(vol, entry, exit, 8, 1.5;
+                bbox_min = Vec3(-10,-10,-10), bbox_max = Vec3(10,10,10),
+                resolution = 0.5f0, coverage_threshold = 0.92f0, max_depth = 4)
+    ch_sdf = channels_sdf(paths, 1.5)
+"""
+function recursive_coverage_paths(
+    volume_sdf, entry_sdf, exit_sdf,
+    n_channels::Int,
+    channel_radius::Real;
+    bbox_min::Vec3,
+    bbox_max::Vec3,
+    resolution::Float32        = 1.0f0,
+    coverage_threshold::Float32 = 0.9f0,
+    max_depth::Int             = 3,
+    entry_dilate::Int          = 1,
+    exit_dilate::Int           = 1,
+    project_sdf                = nothing,
+    project_level::Float32     = 0f0,
+    project_eps::Float32       = resolution,
+    spiral_strength::Float32   = 0f0,
+    spiral_dir::Float32        = 1f0
+)
+    r = Float32(channel_radius)
+
+    # ── Voxelise once ────────────────────────────────────────────────────────
+    println("=== Recursive coverage paths — voxelising ===")
+    gv, xs, ys, zs = voxelize(volume_sdf, bbox_min, bbox_max, resolution, use_gpu=false)
+    ge, _,  _,  _  = voxelize(entry_sdf,  bbox_min, bbox_max, resolution, use_gpu=false)
+    gx, _,  _,  _  = voxelize(exit_sdf,   bbox_min, bbox_max, resolution, use_gpu=false)
+
+    mask        = BitArray(gv .< 0)
+    entry_mask0 = BitArray((ge .< 0) .& mask)
+    exit_mask0  = BitArray((gx .< 0) .& mask)
+
+    entry_dilate > 0 && (entry_mask0 = _dilate_mask(entry_mask0, mask, entry_dilate))
+    exit_dilate  > 0 && (exit_mask0  = _dilate_mask(exit_mask0,  mask, exit_dilate))
+
+    println("Volume voxels : $(count(mask))")
+    count(entry_mask0) == 0 && error("Entry zone is empty inside volume")
+    count(exit_mask0)  == 0 && error("Exit  zone is empty inside volume")
+
+    all_paths = Vector{Vec3}[]
+    covered   = falses(size(mask)...)
+
+    for depth in 0:max_depth
+        residual = mask .& .!covered
+        n_res    = count(residual)
+        ratio    = 1.0f0 - Float32(n_res) / Float32(count(mask))
+        println("Depth $depth: covered $(round(100 * ratio, digits=1))%  ($n_res residual voxels)")
+
+        ratio >= coverage_threshold && (println("  Coverage threshold reached."); break)
+        n_res == 0                  && (println("  Residual is empty.");          break)
+
+        # ── Entry / exit for this depth (boustrophedon alternation) ──────────
+        if iseven(depth)
+            ent = BitArray(entry_mask0 .& residual)
+            ext = BitArray(exit_mask0  .& residual)
+        else
+            ent = BitArray(exit_mask0  .& residual)
+            ext = BitArray(entry_mask0 .& residual)
+        end
+
+        # Fallback: if original zones don't reach the residual,
+        # grow the covered-boundary into the residual as entry.
+        if count(ent) == 0 || count(ext) == 0
+            println("  Entry/exit don't reach residual — using covered boundary as entry")
+            boundary = _dilate_mask(BitArray(covered .& mask), mask, 1) .& residual
+            if count(boundary) > 0
+                ent = boundary
+                ext = iseven(depth) ? BitArray(exit_mask0  .& residual) :
+                                      BitArray(entry_mask0 .& residual)
+            end
+            if count(ent) == 0 || count(ext) == 0
+                @warn "Depth $depth: cannot route through residual — stopping early"
+                break
+            end
+        end
+
+        # ── Harmonic solve restricted to residual ────────────────────────────
+        println("  Solving Laplace on residual ($(count(residual)) voxels)...")
+        φ = harmonic_map(BitArray(residual), ent, ext)
+
+        # ── Integrate paths ──────────────────────────────────────────────────
+        starts = _sample_entry_points(ent, BitArray(residual), xs, ys, zs, n_channels)
+        paths  = [_integrate_path(φ, xs, ys, zs, p;
+                                  project_sdf     = project_sdf,
+                                  project_level   = project_level,
+                                  project_eps     = project_eps,
+                                  spiral_strength = spiral_strength,
+                                  spiral_dir      = spiral_dir) for p in starts]
+        valid  = filter(path -> length(path) >= 2, paths)
+
+        if isempty(valid)
+            @warn "Depth $depth: no valid paths integrated — stopping early"
+            break
+        end
+
+        println("  +$(length(valid)) path(s) at depth $depth  ($(length(all_paths) + length(valid)) total)")
+        append!(all_paths, valid)
+        covered .|= _covered_mask(valid, mask, xs, ys, zs, r)
+    end
+
+    isempty(all_paths) && error("recursive_coverage_paths: no valid paths produced")
+    return all_paths
 end
 
 # ─────────────────────────────────────────────────────────────
