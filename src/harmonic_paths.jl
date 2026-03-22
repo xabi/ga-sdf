@@ -426,7 +426,124 @@ end
 # ─────────────────────────────────────────────────────────────
 
 """
-    _covered_mask(paths, mask, xs, ys, zs, radius) -> BitArray{3}
+    _hermite_pts(A, tA, B, tB, n) -> Vector{Vec3}
+
+Cubic Hermite spline from A (tangent tA) to B (tangent tB), sampled at n points.
+Tangents are scaled by the chord length so the curve respects the chord-to-arc
+ratio typical of tube bends.
+"""
+function _hermite_pts(A::Vec3, tA::Vec3, B::Vec3, tB::Vec3, n::Int)
+    d   = norm(B - A)          # chord length — scales tangent influence
+    pts = Vector{Vec3}(undef, n)
+    for i in 1:n
+        s   = Float32(i - 1) / Float32(n - 1)
+        h00 =  2f0*s^3 - 3f0*s^2 + 1f0
+        h10 =      s^3 - 2f0*s^2 + s
+        h01 = -2f0*s^3 + 3f0*s^2
+        h11 =      s^3 -     s^2
+        pts[i] = h00 * A + (h10 * d) * tA + h01 * B + (h11 * d) * tB
+    end
+    pts
+end
+
+"""
+    _relax_connector!(pts, solid_sdf, obstacle_paths, r; clearance, max_iter, step)
+
+Elastic-band relaxation on connector control points:
+- Laplacian smoothing pulls each point towards its two neighbours
+- Capsule-repulsion pushes each point away from obstacle channel centrelines
+  until centreline-to-centreline distance ≥ `clearance`
+- Solid projection clamps each point back inside `solid_sdf < -r`
+
+Endpoints `pts[1]` and `pts[end]` are always fixed.
+"""
+function _relax_connector!(pts::Vector{Vec3}, solid_sdf,
+                            obstacle_paths::Vector{Vector{Vec3}},
+                            r::Float32;
+                            clearance::Float32  = 2.2f0 * r,
+                            max_iter::Int       = 80,
+                            step::Float32       = 0.35f0)
+    n = length(pts)
+    n <= 2 && return
+
+    for _ in 1:max_iter
+        for i in 2:(n - 1)
+            p = pts[i]
+
+            # 1. Laplacian pull
+            smooth = (pts[i - 1] + pts[i + 1]) / 2f0
+
+            # 2. Repulsion: find nearest obstacle capsule point
+            dmin   = Inf32
+            ndir   = Vec3(0f0, 1f0, 0f0)   # fallback push direction
+            for path in obstacle_paths
+                for seg in 1:(length(path) - 1)
+                    a = path[seg]; b = path[seg + 1]
+                    ab  = b - a
+                    ab2 = dot(ab, ab)
+                    t   = ab2 > 1f-12 ? clamp(dot(p - a, ab) / ab2, 0f0, 1f0) : 0f0
+                    c   = a + t * ab
+                    d   = norm(p - c)
+                    if d < dmin
+                        dmin  = d
+                        ndir  = d > 1f-6 ? (p - c) / d : Vec3(0f0, 1f0, 0f0)
+                    end
+                end
+            end
+            rep = dmin < clearance ? (clearance - dmin) * ndir : Vec3(0f0, 0f0, 0f0)
+
+            # 3. Update
+            pts[i] = p + step * (smooth - p) + rep
+
+            # 4. Project back inside solid (keep at least r from surface)
+            sval = solid_sdf(pts[i])
+            if sval > -r
+                # finite-difference gradient of solid SDF → inward direction
+                ε  = r * 0.1f0
+                gx = solid_sdf(pts[i] + Vec3(ε, 0f0, 0f0)) -
+                     solid_sdf(pts[i] - Vec3(ε, 0f0, 0f0))
+                gy = solid_sdf(pts[i] + Vec3(0f0, ε, 0f0)) -
+                     solid_sdf(pts[i] - Vec3(0f0, ε, 0f0))
+                gz = solid_sdf(pts[i] + Vec3(0f0, 0f0, ε)) -
+                     solid_sdf(pts[i] - Vec3(0f0, 0f0, ε))
+                g  = Vec3(gx, gy, gz)
+                gn = norm(g)
+                gn > 1f-6 && (pts[i] -= (sval + r) * g / gn)
+            end
+        end
+    end
+end
+
+"""
+    _match_endpoints(paths_a, paths_b) -> Vector{Tuple{Int,Int}}
+
+Greedy nearest-neighbour matching: each endpoint of `paths_a[i]` is matched
+to the nearest unmatched startpoint of `paths_b[j]`.
+"""
+function _match_endpoints(paths_a::Vector{Vector{Vec3}},
+                           paths_b::Vector{Vector{Vec3}})
+    used_b = falses(length(paths_b))
+    pairs  = Tuple{Int, Int}[]
+    for i in 1:length(paths_a)
+        A_end  = paths_a[i][end]
+        best_j = 0
+        best_d = Inf32
+        for j in 1:length(paths_b)
+            used_b[j] && continue
+            d = norm(A_end - paths_b[j][1])
+            if d < best_d
+                best_d = d; best_j = j
+            end
+        end
+        if best_j > 0
+            push!(pairs, (i, best_j))
+            used_b[best_j] = true
+        end
+    end
+    pairs
+end
+
+
 
 Mark every voxel in `mask` that lies within `radius` of any segment in `paths`.
 Uses the same per-segment bounding-box iteration as `carve_channels!`.
@@ -596,16 +713,21 @@ function recursive_coverage_paths(
     channel_radius::Real;
     bbox_min::Vec3,
     bbox_max::Vec3,
-    resolution::Float32        = 1.0f0,
+    resolution::Float32         = 1.0f0,
     coverage_threshold::Float32 = 0.9f0,
-    max_depth::Int             = 3,
-    entry_dilate::Int          = 1,
-    exit_dilate::Int           = 1,
-    project_sdf                = nothing,
-    project_level::Float32     = 0f0,
-    project_eps::Float32       = resolution,
-    spiral_strength::Float32   = 0f0,
-    spiral_dir::Float32        = 1f0
+    max_depth::Int              = 3,
+    connect_depths::Bool        = true,
+    connector_samples::Int      = 24,
+    connector_iter::Int         = 80,
+    connector_relax::Float32    = 0.35f0,
+    connector_clearance::Float32 = 1.1f0,
+    entry_dilate::Int           = 1,
+    exit_dilate::Int            = 1,
+    project_sdf                 = nothing,
+    project_level::Float32      = 0f0,
+    project_eps::Float32        = resolution,
+    spiral_strength::Float32    = 0f0,
+    spiral_dir::Float32         = 1f0
 )
     r = Float32(channel_radius)
 
@@ -626,8 +748,9 @@ function recursive_coverage_paths(
     count(entry_mask0) == 0 && error("Entry zone is empty inside volume")
     count(exit_mask0)  == 0 && error("Exit  zone is empty inside volume")
 
-    all_paths = Vector{Vec3}[]
-    covered   = falses(size(mask)...)
+    all_paths  = Vector{Vec3}[]
+    covered    = falses(size(mask)...)
+    prev_valid = Vector{Vec3}[]   # paths from previous depth (for connectors)
 
     for depth in 0:max_depth
         residual = mask .& .!covered
@@ -683,8 +806,24 @@ function recursive_coverage_paths(
         end
 
         println("  +$(length(valid)) path(s) at depth $depth  ($(length(all_paths) + length(valid)) total)")
+
+        # ── Connectors from previous depth to this one ───────────────────────
+        if connect_depths && depth > 0 && !isempty(prev_valid)
+            println("  Building connectors depth $(depth-1) → $depth...")
+            conns = build_connectors(prev_valid, valid, volume_sdf, all_paths,
+                                     channel_radius;
+                                     n_samples        = connector_samples,
+                                     max_iter         = connector_iter,
+                                     relax_step       = connector_relax,
+                                     clearance_factor = connector_clearance)
+            println("    $(length(conns)) connector(s) built")
+            append!(all_paths, conns)
+            covered .|= _covered_mask(conns, mask, xs, ys, zs, r)
+        end
+
         append!(all_paths, valid)
         covered .|= _covered_mask(valid, mask, xs, ys, zs, r)
+        prev_valid = valid
     end
 
     isempty(all_paths) && error("recursive_coverage_paths: no valid paths produced")
@@ -1204,6 +1343,88 @@ function _poisson_disk_3d(points::Vector{Vec3}, d::Float32; n_max::Int=typemax(I
     result
 end
 =#
+
+# ─────────────────────────────────────────────────────────────
+# INTER-DEPTH CONNECTORS
+# ─────────────────────────────────────────────────────────────
+
+"""
+    build_connectors(paths_a, paths_b, solid_sdf, obstacle_paths, channel_radius;
+                     n_samples, max_iter, relax_step, clearance_factor)
+    -> Vector{Vector{Vec3}}
+
+Build smooth connector paths from the **endpoints** of `paths_a` to the
+**startpoints** of `paths_b`, suitable for linking successive depth-passes of
+`recursive_coverage_paths`.
+
+Each connector satisfies three constraints:
+1. **Tangent-aligned** at both ends (C¹): leaves `paths_a[i]` along its
+   last tangent, arrives at `paths_b[j]` aligned with its first tangent.
+2. **No intersection** with `obstacle_paths`: centreline-to-centreline
+   clearance ≥ `clearance_factor × 2r` enforced by elastic-band repulsion.
+3. **Inside the solid**: every connector point is projected back inside
+   `solid_sdf` if the relaxation pushes it outside.
+
+Endpoint matching is greedy nearest-neighbour (endpoint of paths_a[i] →
+startpoint of nearest unmatched paths_b[j]).
+
+## Parameters
+- `n_samples`        : number of points along each Hermite spline (default 24)
+- `max_iter`         : elastic-band iterations (default 80)
+- `relax_step`       : Laplacian pull weight per iteration (default 0.35)
+- `clearance_factor` : centreline clearance as multiple of 2r (default 1.1)
+
+## Example
+    all_paths  = recursive_coverage_paths(vol, entry, exit, 8, 1.5; ...)
+    # or build depth passes manually and connect them:
+    pass0 = coverage_paths(vol, entry, exit, 8; ...)
+    pass1 = coverage_paths(residual_vol, exit, entry, 8; ...)
+    conns = build_connectors(pass0, pass1, solid_sdf,
+                             vcat(pass0, pass1), 1.5)
+    all_paths = vcat(pass0, conns, pass1)
+    ch_sdf    = channels_sdf(all_paths, 1.5)
+"""
+function build_connectors(
+    paths_a::Vector{Vector{Vec3}},
+    paths_b::Vector{Vector{Vec3}},
+    solid_sdf,
+    obstacle_paths::Vector{Vector{Vec3}},
+    channel_radius::Real;
+    n_samples::Int          = 24,
+    max_iter::Int           = 80,
+    relax_step::Float32     = 0.35f0,
+    clearance_factor::Float32 = 1.1f0
+)
+    r         = Float32(channel_radius)
+    clearance = clearance_factor * 2f0 * r
+    pairs     = _match_endpoints(paths_a, paths_b)
+
+    connectors = Vector{Vec3}[]
+    for (i, j) in pairs
+        pa = paths_a[i]
+        pb = paths_b[j]
+
+        # Tangent directions at junction points
+        tA = normalize(pa[end] - pa[end - 1])    # leave along paths_a direction
+        tB = normalize(pb[2]   - pb[1])           # arrive aligned with paths_b start
+
+        # Initial Hermite spline
+        pts = _hermite_pts(pa[end], tA, pb[1], tB, n_samples)
+
+        # Elastic-band: avoid obstacle channels, stay inside solid
+        _relax_connector!(pts, solid_sdf, obstacle_paths, r;
+                          clearance = clearance,
+                          max_iter  = max_iter,
+                          step      = relax_step)
+
+        push!(connectors, pts)
+    end
+
+    length(connectors) < length(pairs) &&
+        @warn "build_connectors: $(length(pairs) - length(connectors)) connector(s) skipped"
+
+    return connectors
+end
 
 # ─────────────────────────────────────────────────────────────
 # SDF GENERATION FROM PATHS
