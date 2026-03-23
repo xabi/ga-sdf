@@ -425,6 +425,158 @@ function _sample_entry_points(entry_mask, mask, xs, ys, zs, n::Int)
 end
 
 # ─────────────────────────────────────────────────────────────
+# COVERAGE HELPERS
+# ─────────────────────────────────────────────────────────────
+
+"""
+    _hermite_pts(A, tA, B, tB, n) -> Vector{Vec3}
+
+Cubic Hermite spline from A (tangent tA) to B (tangent tB), sampled at n points.
+Tangents are scaled by the chord length so the curve respects the chord-to-arc
+ratio typical of tube bends.
+"""
+function _hermite_pts(A::Vec3, tA::Vec3, B::Vec3, tB::Vec3, n::Int)
+    d   = norm(B - A)          # chord length — scales tangent influence
+    pts = Vector{Vec3}(undef, n)
+    for i in 1:n
+        s   = Float32(i - 1) / Float32(n - 1)
+        h00 =  2f0*s^3 - 3f0*s^2 + 1f0
+        h10 =      s^3 - 2f0*s^2 + s
+        h01 = -2f0*s^3 + 3f0*s^2
+        h11 =      s^3 -     s^2
+        pts[i] = h00 * A + (h10 * d) * tA + h01 * B + (h11 * d) * tB
+    end
+    pts
+end
+
+"""
+    _relax_connector!(pts, solid_sdf, obstacle_paths, r; clearance, max_iter, step)
+
+Elastic-band relaxation on connector control points:
+- Laplacian smoothing pulls each point towards its two neighbours
+- Capsule-repulsion pushes each point away from obstacle channel centrelines
+  until centreline-to-centreline distance ≥ `clearance`
+- Solid projection clamps each point back inside `solid_sdf < -r`
+
+Endpoints `pts[1]` and `pts[end]` are always fixed.
+"""
+function _relax_connector!(pts::Vector{Vec3}, solid_sdf,
+                            obstacle_paths::Vector{Vector{Vec3}},
+                            r::Float32;
+                            clearance::Float32  = 2.2f0 * r,
+                            max_iter::Int       = 80,
+                            step::Float32       = 0.35f0)
+    n = length(pts)
+    n <= 2 && return
+
+    for _ in 1:max_iter
+        for i in 2:(n - 1)
+            p = pts[i]
+
+            # 1. Laplacian pull
+            smooth = (pts[i - 1] + pts[i + 1]) / 2f0
+
+            # 2. Repulsion: find nearest obstacle capsule point
+            dmin   = Inf32
+            ndir   = Vec3(0f0, 1f0, 0f0)   # fallback push direction
+            for path in obstacle_paths
+                for seg in 1:(length(path) - 1)
+                    a = path[seg]; b = path[seg + 1]
+                    ab  = b - a
+                    ab2 = dot(ab, ab)
+                    t   = ab2 > 1f-12 ? clamp(dot(p - a, ab) / ab2, 0f0, 1f0) : 0f0
+                    c   = a + t * ab
+                    d   = norm(p - c)
+                    if d < dmin
+                        dmin  = d
+                        ndir  = d > 1f-6 ? (p - c) / d : Vec3(0f0, 1f0, 0f0)
+                    end
+                end
+            end
+            rep = dmin < clearance ? (clearance - dmin) * ndir : Vec3(0f0, 0f0, 0f0)
+
+            # 3. Update
+            pts[i] = p + step * (smooth - p) + rep
+
+            # 4. Project back inside solid (keep at least r from surface)
+            sval = solid_sdf(pts[i])
+            if sval > -r
+                # finite-difference gradient of solid SDF → inward direction
+                ε  = r * 0.1f0
+                gx = solid_sdf(pts[i] + Vec3(ε, 0f0, 0f0)) -
+                     solid_sdf(pts[i] - Vec3(ε, 0f0, 0f0))
+                gy = solid_sdf(pts[i] + Vec3(0f0, ε, 0f0)) -
+                     solid_sdf(pts[i] - Vec3(0f0, ε, 0f0))
+                gz = solid_sdf(pts[i] + Vec3(0f0, 0f0, ε)) -
+                     solid_sdf(pts[i] - Vec3(0f0, 0f0, ε))
+                g  = Vec3(gx, gy, gz)
+                gn = norm(g)
+                gn > 1f-6 && (pts[i] -= (sval + r) * g / gn)
+            end
+        end
+    end
+end
+
+"""
+    _match_endpoints(paths_a, paths_b) -> Vector{Tuple{Int,Int}}
+
+Greedy nearest-neighbour matching: each endpoint of `paths_a[i]` is matched
+to the nearest unmatched startpoint of `paths_b[j]`.
+"""
+function _match_endpoints(paths_a::Vector{Vector{Vec3}},
+                           paths_b::Vector{Vector{Vec3}})
+    used_b = falses(length(paths_b))
+    pairs  = Tuple{Int, Int}[]
+    for i in 1:length(paths_a)
+        A_end  = paths_a[i][end]
+        best_j = 0
+        best_d = Inf32
+        for j in 1:length(paths_b)
+            used_b[j] && continue
+            d = norm(A_end - paths_b[j][1])
+            if d < best_d
+                best_d = d; best_j = j
+            end
+        end
+        if best_j > 0
+            push!(pairs, (i, best_j))
+            used_b[best_j] = true
+        end
+    end
+    pairs
+end
+
+
+
+Mark every voxel in `mask` that lies within `radius` of any segment in `paths`.
+Uses the same per-segment bounding-box iteration as `carve_channels!`.
+"""
+function _covered_mask(paths::Vector{Vector{Vec3}}, mask::BitArray{3},
+                       xs, ys, zs, radius::Float32)
+    nx, ny, nz = size(mask)
+    cov = falses(nx, ny, nz)
+    r   = radius
+    for path in paths
+        for seg in 1:(length(path) - 1)
+            a = path[seg]; b = path[seg + 1]
+            ab = b - a; ab2 = dot(ab, ab)
+            lo = Vec3(min(a[1],b[1])-r, min(a[2],b[2])-r, min(a[3],b[3])-r)
+            hi = Vec3(max(a[1],b[1])+r, max(a[2],b[2])+r, max(a[3],b[3])+r)
+            i0 = max(1, searchsortedfirst(xs, lo[1])); i1 = min(nx, searchsortedlast(xs, hi[1]))
+            j0 = max(1, searchsortedfirst(ys, lo[2])); j1 = min(ny, searchsortedlast(ys, hi[2]))
+            k0 = max(1, searchsortedfirst(zs, lo[3])); k1 = min(nz, searchsortedlast(zs, hi[3]))
+            for k in k0:k1, j in j0:j1, i in i0:i1
+                mask[i,j,k] || continue
+                p = Vec3(xs[i], ys[j], zs[k])
+                t = ab2 > 1f-12 ? clamp(dot(p - a, ab) / ab2, 0f0, 1f0) : 0f0
+                norm(p - a - t * ab) < r && (cov[i,j,k] = true)
+            end
+        end
+    end
+    cov
+end
+
+# ─────────────────────────────────────────────────────────────
 # PUBLIC API
 # ─────────────────────────────────────────────────────────────
 
@@ -562,6 +714,162 @@ function coverage_paths(
     end
 
     error("coverage_paths: no valid paths (all < 2 points) — check entry/exit zones or resolution")
+end
+
+"""
+    recursive_coverage_paths(volume_sdf, entry_sdf, exit_sdf, n_channels, channel_radius;
+                              bbox_min, bbox_max, resolution,
+                              coverage_threshold, max_depth, ...)
+                              -> Vector{Vector{Vec3}}
+
+Boustrophedon recursive coverage: after each harmonic pass the uncovered residual
+is identified via capsule-distance voxel marking, and a new Laplace solve routes
+additional paths through the remaining material.
+
+Entry/exit directions alternate each depth (boustrophedon zigzag):
+- depth 0, 2, 4 … : entry_sdf → exit_sdf
+- depth 1, 3, 5 … : exit_sdf  → entry_sdf
+
+Each solve is restricted to `mask & !covered`, so paths naturally fill the gaps
+left by previous passes. If the original entry/exit zones no longer intersect the
+residual, the boundary of already-covered voxels is used as the new entry.
+
+Stops when `coverage_threshold` fraction of solid voxels is covered or `max_depth`
+depths have been completed. Returns all paths from all depths as a flat list.
+
+## Parameters
+- `channel_radius`       : channel radius used for coverage accounting (Float32)
+- `coverage_threshold`   : stop when this fraction [0,1] of voxels is covered (default 0.9)
+- `max_depth`            : maximum recursion depth (default 3, so 4 passes total)
+- All other kwargs are forwarded to `_integrate_path` (project_sdf, spiral_strength, …)
+
+## Example
+    paths = recursive_coverage_paths(vol, entry, exit, 8, 1.5;
+                bbox_min = Vec3(-10,-10,-10), bbox_max = Vec3(10,10,10),
+                resolution = 0.5f0, coverage_threshold = 0.92f0, max_depth = 4)
+    ch_sdf = channels_sdf(paths, 1.5)
+"""
+function recursive_coverage_paths(
+    volume_sdf, entry_sdf, exit_sdf,
+    n_channels::Int,
+    channel_radius::Real;
+    bbox_min::Vec3,
+    bbox_max::Vec3,
+    resolution::Float32         = 1.0f0,
+    coverage_threshold::Float32 = 0.9f0,
+    max_depth::Int              = 3,
+    connect_depths::Bool        = true,
+    connector_samples::Int      = 24,
+    connector_iter::Int         = 80,
+    connector_relax::Float32    = 0.35f0,
+    connector_clearance::Float32 = 1.1f0,
+    entry_dilate::Int           = 1,
+    exit_dilate::Int            = 1,
+    project_sdf                 = nothing,
+    project_level::Float32      = 0f0,
+    project_eps::Float32        = resolution,
+    spiral_strength::Float32    = 0f0,
+    spiral_dir::Float32         = 1f0
+)
+    r = Float32(channel_radius)
+
+    # ── Voxelise once ────────────────────────────────────────────────────────
+    println("=== Recursive coverage paths — voxelising ===")
+    gv, xs, ys, zs = voxelize(volume_sdf, bbox_min, bbox_max, resolution, use_gpu=false)
+    ge, _,  _,  _  = voxelize(entry_sdf,  bbox_min, bbox_max, resolution, use_gpu=false)
+    gx, _,  _,  _  = voxelize(exit_sdf,   bbox_min, bbox_max, resolution, use_gpu=false)
+
+    mask        = BitArray(gv .< 0)
+    entry_mask0 = BitArray((ge .< 0) .& mask)
+    exit_mask0  = BitArray((gx .< 0) .& mask)
+
+    entry_dilate > 0 && (entry_mask0 = _dilate_mask(entry_mask0, mask, entry_dilate))
+    exit_dilate  > 0 && (exit_mask0  = _dilate_mask(exit_mask0,  mask, exit_dilate))
+
+    println("Volume voxels : $(count(mask))")
+    count(entry_mask0) == 0 && error("Entry zone is empty inside volume")
+    count(exit_mask0)  == 0 && error("Exit  zone is empty inside volume")
+
+    all_paths  = Vector{Vec3}[]
+    covered    = falses(size(mask)...)
+    prev_valid = Vector{Vec3}[]   # paths from previous depth (for connectors)
+
+    for depth in 0:max_depth
+        residual = mask .& .!covered
+        n_res    = count(residual)
+        ratio    = 1.0f0 - Float32(n_res) / Float32(count(mask))
+        println("Depth $depth: covered $(round(100 * ratio, digits=1))%  ($n_res residual voxels)")
+
+        ratio >= coverage_threshold && (println("  Coverage threshold reached."); break)
+        n_res == 0                  && (println("  Residual is empty.");          break)
+
+        # ── Entry / exit for this depth (boustrophedon alternation) ──────────
+        if iseven(depth)
+            ent = BitArray(entry_mask0 .& residual)
+            ext = BitArray(exit_mask0  .& residual)
+        else
+            ent = BitArray(exit_mask0  .& residual)
+            ext = BitArray(entry_mask0 .& residual)
+        end
+
+        # Fallback: if original zones don't reach the residual,
+        # grow the covered-boundary into the residual as entry.
+        if count(ent) == 0 || count(ext) == 0
+            println("  Entry/exit don't reach residual — using covered boundary as entry")
+            boundary = _dilate_mask(BitArray(covered .& mask), mask, 1) .& residual
+            if count(boundary) > 0
+                ent = boundary
+                ext = iseven(depth) ? BitArray(exit_mask0  .& residual) :
+                                      BitArray(entry_mask0 .& residual)
+            end
+            if count(ent) == 0 || count(ext) == 0
+                @warn "Depth $depth: cannot route through residual — stopping early"
+                break
+            end
+        end
+
+        # ── Harmonic solve restricted to residual ────────────────────────────
+        println("  Solving Laplace on residual ($(count(residual)) voxels)...")
+        φ = harmonic_map(BitArray(residual), ent, ext)
+
+        # ── Integrate paths ──────────────────────────────────────────────────
+        starts = _sample_entry_points(ent, BitArray(residual), xs, ys, zs, n_channels)
+        paths  = [_integrate_path(φ, xs, ys, zs, p;
+                                  project_sdf     = project_sdf,
+                                  project_level   = project_level,
+                                  project_eps     = project_eps,
+                                  spiral_strength = spiral_strength,
+                                  spiral_dir      = spiral_dir) for p in starts]
+        valid  = filter(path -> length(path) >= 2, paths)
+
+        if isempty(valid)
+            @warn "Depth $depth: no valid paths integrated — stopping early"
+            break
+        end
+
+        println("  +$(length(valid)) path(s) at depth $depth  ($(length(all_paths) + length(valid)) total)")
+
+        # ── Connectors from previous depth to this one ───────────────────────
+        if connect_depths && depth > 0 && !isempty(prev_valid)
+            println("  Building connectors depth $(depth-1) → $depth...")
+            conns = build_connectors(prev_valid, valid, volume_sdf, all_paths,
+                                     channel_radius;
+                                     n_samples        = connector_samples,
+                                     max_iter         = connector_iter,
+                                     relax_step       = connector_relax,
+                                     clearance_factor = connector_clearance)
+            println("    $(length(conns)) connector(s) built")
+            append!(all_paths, conns)
+            covered .|= _covered_mask(conns, mask, xs, ys, zs, r)
+        end
+
+        append!(all_paths, valid)
+        covered .|= _covered_mask(valid, mask, xs, ys, zs, r)
+        prev_valid = valid
+    end
+
+    isempty(all_paths) && error("recursive_coverage_paths: no valid paths produced")
+    return all_paths
 end
 
 # ─────────────────────────────────────────────────────────────
@@ -1084,6 +1392,88 @@ end
 =#
 
 # ─────────────────────────────────────────────────────────────
+# INTER-DEPTH CONNECTORS
+# ─────────────────────────────────────────────────────────────
+
+"""
+    build_connectors(paths_a, paths_b, solid_sdf, obstacle_paths, channel_radius;
+                     n_samples, max_iter, relax_step, clearance_factor)
+    -> Vector{Vector{Vec3}}
+
+Build smooth connector paths from the **endpoints** of `paths_a` to the
+**startpoints** of `paths_b`, suitable for linking successive depth-passes of
+`recursive_coverage_paths`.
+
+Each connector satisfies three constraints:
+1. **Tangent-aligned** at both ends (C¹): leaves `paths_a[i]` along its
+   last tangent, arrives at `paths_b[j]` aligned with its first tangent.
+2. **No intersection** with `obstacle_paths`: centreline-to-centreline
+   clearance ≥ `clearance_factor × 2r` enforced by elastic-band repulsion.
+3. **Inside the solid**: every connector point is projected back inside
+   `solid_sdf` if the relaxation pushes it outside.
+
+Endpoint matching is greedy nearest-neighbour (endpoint of paths_a[i] →
+startpoint of nearest unmatched paths_b[j]).
+
+## Parameters
+- `n_samples`        : number of points along each Hermite spline (default 24)
+- `max_iter`         : elastic-band iterations (default 80)
+- `relax_step`       : Laplacian pull weight per iteration (default 0.35)
+- `clearance_factor` : centreline clearance as multiple of 2r (default 1.1)
+
+## Example
+    all_paths  = recursive_coverage_paths(vol, entry, exit, 8, 1.5; ...)
+    # or build depth passes manually and connect them:
+    pass0 = coverage_paths(vol, entry, exit, 8; ...)
+    pass1 = coverage_paths(residual_vol, exit, entry, 8; ...)
+    conns = build_connectors(pass0, pass1, solid_sdf,
+                             vcat(pass0, pass1), 1.5)
+    all_paths = vcat(pass0, conns, pass1)
+    ch_sdf    = channels_sdf(all_paths, 1.5)
+"""
+function build_connectors(
+    paths_a::Vector{Vector{Vec3}},
+    paths_b::Vector{Vector{Vec3}},
+    solid_sdf,
+    obstacle_paths::Vector{Vector{Vec3}},
+    channel_radius::Real;
+    n_samples::Int          = 24,
+    max_iter::Int           = 80,
+    relax_step::Float32     = 0.35f0,
+    clearance_factor::Float32 = 1.1f0
+)
+    r         = Float32(channel_radius)
+    clearance = clearance_factor * 2f0 * r
+    pairs     = _match_endpoints(paths_a, paths_b)
+
+    connectors = Vector{Vec3}[]
+    for (i, j) in pairs
+        pa = paths_a[i]
+        pb = paths_b[j]
+
+        # Tangent directions at junction points
+        tA = normalize(pa[end] - pa[end - 1])    # leave along paths_a direction
+        tB = normalize(pb[2]   - pb[1])           # arrive aligned with paths_b start
+
+        # Initial Hermite spline
+        pts = _hermite_pts(pa[end], tA, pb[1], tB, n_samples)
+
+        # Elastic-band: avoid obstacle channels, stay inside solid
+        _relax_connector!(pts, solid_sdf, obstacle_paths, r;
+                          clearance = clearance,
+                          max_iter  = max_iter,
+                          step      = relax_step)
+
+        push!(connectors, pts)
+    end
+
+    length(connectors) < length(pairs) &&
+        @warn "build_connectors: $(length(pairs) - length(connectors)) connector(s) skipped"
+
+    return connectors
+end
+
+# ─────────────────────────────────────────────────────────────
 # SDF GENERATION FROM PATHS
 # ─────────────────────────────────────────────────────────────
 
@@ -1101,6 +1491,39 @@ function channels_sdf(paths::Vector{Vector{Vec3}}, radius::Real)
     end
     isempty(valid) && error("channels_sdf: no valid paths (all have < 2 points)")
     fns = [(p -> sdf_sweep(p, Frames(path), profile_circle(r))) for path in valid]
+    return p -> mapreduce(f -> f(p), sdf_union, fns)
+end
+
+"""
+    figure8_channels_sdf(paths, radius, wall_t; up) -> Function (p::Vec3 -> Float32)
+
+Like `channels_sdf` but carves a figure-8 cross-section instead of a circle:
+two lobes of radius `radius` separated by a solid septum of thickness `wall_t`.
+
+One lobe carries fluid A (cold), the other fluid B (hot).  The lobes are offset
+along the **local x-axis** of each path frame (controlled by `up`).  For
+concentric-shell heat exchangers, pass `up` = radial outward direction so the
+two lobes are stacked radially rather than laterally.
+
+The septum (wall between the lobes) is the heat-exchange surface and runs the
+full length of every path.  Its thickness should be ≥ 2 × voxel resolution.
+
+## Usage
+    paths  = coverage_paths(volume_sdf, entry_sdf, exit_sdf, n; ...)
+    ch_sdf = figure8_channels_sdf(paths, 1.5, 0.4)   # r=1.5 mm, wall=0.4 mm
+    cooled = p -> sdf_subtract(solid_sdf(p), ch_sdf(p))
+"""
+function figure8_channels_sdf(paths::Vector{Vector{Vec3}}, radius::Real, wall_t::Real;
+                               up::Vec3=Vec3(0f0, 0f0, 1f0))
+    r       = Float32(radius)
+    wt      = Float32(wall_t)
+    valid   = filter(path -> length(path) >= 2, paths)
+    if length(valid) < length(paths)
+        @warn "figure8_channels_sdf: $(length(paths) - length(valid)) path(s) with < 2 points dropped"
+    end
+    isempty(valid) && error("figure8_channels_sdf: no valid paths (all have < 2 points)")
+    profile = profile_figure8(r, wt)
+    fns     = [(p -> sdf_sweep(p, Frames(path; up=up), profile)) for path in valid]
     return p -> mapreduce(f -> f(p), sdf_union, fns)
 end
 

@@ -1031,45 +1031,32 @@ profile_polygon(n::Int, r::Real)   = profile_polygon(n, Float32(r))
 profile_superformula(m::Real, n1::Real, n2::Real, n3::Real, r::Real=1.0) =
     profile_superformula(Float32(m), Float32(n1), Float32(n2), Float32(n3), Float32(r))
 
+    profile_figure8(r, wall_t=0) -> (x,y) -> Float32
+
+Figure-8 cross-section: two circles of radius `r` separated by a wall of
+thickness `wall_t` along the local x-axis.
+
+    ─────────────────────────────
+       ●●      wall_t      ●●
+     ●●●●●●  ──────────  ●●●●●●
+    ●● cold ●│          │● hot ●●
+     ●●●●●●  ──────────  ●●●●●●
+       ●●                  ●●
+    ─────────────────────────────
+    ← lobe A (x<0) │ lobe B (x>0) →
+
+Lobe centres at x = ±(r + wall_t/2).  Union SDF (min of the two circles).
+`wall_t = 0` gives two tangent circles; `wall_t > 0` leaves a solid septum.
 """
-    profile_figure8_hot(r, w) → (x, y) → Float32
-    profile_figure8_cold(r, w) → (x, y) → Float32
-    profile_figure8_outer(r, w, t) → (x, y) → Float32
-
-Bilobal (figure-8) cross-section profiles for two-fluid heat exchanger tubes.
-
-- `r` : lobe radius [mm]
-- `w` : half-thickness of the shared septum wall [mm]  (total septum = 2w)
-- `t` : outer tube wall thickness [mm]
-
-The hot lobe center is at y = +(r + w), cold lobe at y = -(r + w) in the
-local sweep frame. The y-axis orientation follows parallel transport (Frames).
-
-    hot_profile  = profile_figure8_hot(2.0, 0.3)
-    cold_profile = profile_figure8_cold(2.0, 0.3)
-    outer_profile = profile_figure8_outer(2.0, 0.3, 0.5)
-
-Use with `sdf_sweep(p, Frames(path), hot_profile)`.
-"""
-profile_figure8_hot(r::Float32, w::Float32) =
-    let cy = r + w
-        (x::Float32, y::Float32) -> sqrt(x^2 + (y - cy)^2) - r
+function profile_figure8(r::Float32, wall_t::Float32=0f0)
+    offset = r + wall_t / 2f0
+    (x::Float32, y::Float32) -> begin
+        d_A = sqrt((x + offset)^2 + y^2) - r   # lobe A  (x < 0)
+        d_B = sqrt((x - offset)^2 + y^2) - r   # lobe B  (x > 0)
+        min(d_A, d_B)
     end
-
-profile_figure8_cold(r::Float32, w::Float32) =
-    let cy = r + w
-        (x::Float32, y::Float32) -> sqrt(x^2 + (y + cy)^2) - r
-    end
-
-profile_figure8_outer(r::Float32, w::Float32, t::Float32) =
-    let cy = r + w;  ro = r + t
-        (x::Float32, y::Float32) -> min(sqrt(x^2 + (y - cy)^2) - ro,
-                                        sqrt(x^2 + (y + cy)^2) - ro)
-    end
-
-profile_figure8_hot(r::Real, w::Real)            = profile_figure8_hot(Float32(r), Float32(w))
-profile_figure8_cold(r::Real, w::Real)           = profile_figure8_cold(Float32(r), Float32(w))
-profile_figure8_outer(r::Real, w::Real, t::Real) = profile_figure8_outer(Float32(r), Float32(w), Float32(t))
+end
+profile_figure8(r::Real, wall_t::Real=0.0) = profile_figure8(Float32(r), Float32(wall_t))
 
 # ─────────────────────────────────────────────────────────────
 # SDF SWEEP
