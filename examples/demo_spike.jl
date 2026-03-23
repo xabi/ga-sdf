@@ -9,7 +9,6 @@
 # ============================================================
 
 include(joinpath(@__DIR__, "demo_cooling.jl"))
-include(joinpath(@__DIR__, "..", "cem", "cem_aerospike.jl"))
 
 # ─────────────────────────────────────────────────────────────
 # Step 1 — Geometry only

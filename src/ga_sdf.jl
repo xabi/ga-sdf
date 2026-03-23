@@ -1,16 +1,6 @@
 # ============================================================
 #  ga_sdf.jl — Geometric Algebra R³ + SDF primitives
-#
-#  Reusable library : no I/O, no GPU, no scene definitions.
-#  Include this file from any Julia script :
-#    include("ga_sdf.jl")
-#
-#  Dependencies :
-#    pkg> add LinearAlgebra StaticArrays
 # ============================================================
-
-using LinearAlgebra
-using StaticArrays
 
 # ─────────────────────────────────────────────────────────────
 # BASE TYPE

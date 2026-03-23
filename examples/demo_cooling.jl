@@ -9,7 +9,8 @@
 #    julia -e 'include("demo_cooling.jl"); demo_sphere()'
 # ============================================================
 
-include(joinpath(@__DIR__, "..", "cem", "cem_framework.jl"))
+using GaSdf
+using Printf
 
 # ─────────────────────────────────────────────────────────────
 # Helpers

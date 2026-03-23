@@ -27,8 +27,7 @@
 #    cooled(p) = sdf_subtract(sdf_vol(p), channels_to_sdf(p, chs, d))
 # ============================================================
 
-include("voxelizer.jl")
-using Random
+using GaSdf
 
 const _N6 = ((1,0,0),(-1,0,0),(0,1,0),(0,-1,0),(0,0,1),(0,0,-1))
 

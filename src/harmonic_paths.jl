@@ -1,22 +1,6 @@
 # ============================================================
 #  harmonic_paths.jl — Coverage path planning via harmonic maps
-#
-#  Algorithm:
-#    1. Voxelize volume, entry and exit SDFs → binary masks
-#    2. Solve ∇²φ = 0 with φ=0 on entry, φ=1 on exit,
-#       ∂φ/∂n = 0 on volume boundary  (Neumann — no flux through walls)
-#    3. Sample n_channels start points on entry zone
-#    4. Integrate ∇φ with RK4 from each start → polyligne 3D
-#
-#  Dependencies:
-#    pkg> add SparseArrays LinearAlgebra LinearSolve
 # ============================================================
-
-include(joinpath(@__DIR__, "voxelizer.jl"))
-using SparseArrays
-using LinearAlgebra
-using LinearSolve
-using Random
 
 # ─────────────────────────────────────────────────────────────
 # LAPLACE SOLVER

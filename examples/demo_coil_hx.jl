@@ -10,9 +10,14 @@
 #    render_coil(5000, 1e-4, 50_000)
 # ============================================================
 
-include(joinpath(@__DIR__, "demo_cooling.jl"))   # → cem_framework → voxelizer
+include(joinpath(@__DIR__, "demo_cooling.jl"))
 
 using Printf
+using Meshing
+using GeometryBasics: Point3f, TriangleFace, faces
+import GeometryBasics
+using FileIO
+using MeshIO
 
 # ─────────────────────────────────────────────────────────────
 # 2. PHYSICS → GEOMETRY

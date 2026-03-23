@@ -13,7 +13,7 @@
 #    # Feed each polyline to sdf_capsule or sdf_pipe
 # ============================================================
 
-include("ga_sdf.jl")
+using GaSdf
 
 # ─────────────────────────────────────────────────────────────
 # CORE ALGORITHM

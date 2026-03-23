@@ -1,0 +1,147 @@
+module GaSdf
+
+using LinearAlgebra
+using StaticArrays
+using SparseArrays
+using LinearSolve
+using Random
+using Printf
+using Statistics: mean
+using Meshing
+using GeometryBasics
+using FileIO
+using MeshIO
+
+# ── GPU — conditional loading ─────────────────────────────────
+const HAS_CUDA = try
+    @eval using CUDA
+    CUDA.functional()
+catch
+    false
+end
+
+const HAS_METAL = try
+    Sys.isapple() || error("Metal only on macOS")
+    @eval using Metal
+    Metal.functional()
+catch
+    false
+end
+
+const GPU_BACKEND = HAS_CUDA ? :cuda : HAS_METAL ? :metal : :cpu
+
+# ── Includes in dependency order ──────────────────────────────
+include("ga_sdf.jl")
+include("gpu_backend.jl")
+include("voxelizer.jl")
+include("harmonic_paths.jl")
+include("surface_paths.jl")
+include("manifold_routing.jl")
+include(joinpath("physics", "physics.jl"))
+include(joinpath("..", "cem", "cem_framework.jl"))
+include(joinpath("..", "cem", "cem_hx.jl"))
+include(joinpath("..", "cem", "cem_aerospike.jl"))
+
+# ── Exports ───────────────────────────────────────────────────
+
+# Types
+export Vec3, Bivec3, Rotor, Motor, LocalFrame, Frames, FluidProps
+
+# CEM types
+export CEMProblem, CEMSolution
+export SpikeProblem, SpikeSolution
+export CoolingProblem, CoolingSolution
+export ManifoldProblem, ManifoldSolution
+export StructuralProblem, StructuralSolution
+export RenormProblem, RenormSolution
+export InfillProblem, InfillSolution
+export HeatExchangerProblem, HeatExchangerSolution
+
+# GPU
+export HAS_CUDA, HAS_METAL, GPU_BACKEND, gpu_info
+
+# GA primitives
+export hodge_dual, make_rotor, make_rotor_from_axis, rotor_reverse, apply_rotor
+export motor_reverse, apply_motor, motor_to_local
+export slerp, rotational_symmetry_centers, geodesic_centers, midpoint
+
+# SDF primitives
+export sdf_sphere, sdf_box, sdf_cylinder, sdf_torus, sdf_capsule, sdf_plane
+export sdf_cone_iq, sdf_bicone, sdf_lens, sdf_pipe_segment, sdf_superellipsoid
+export sdf_revolve
+
+# SDF modulation + pipe
+export mod_constant, mod_linear, mod_smooth, mod_wave
+export sdf_capsule_mod, sdf_pipe
+
+# TPMS + lattice
+export sdf_gyroid, sdf_schwartz_p, sdf_schwartz_d, sdf_lidinoid, sdf_radial_gyroid
+export sdf_octet_truss, sdf_voronoi, sdf_adaptive_lattice
+
+# SDF booleans + transforms
+export sdf_union, sdf_intersect, sdf_subtract, sdf_smooth_union
+export sdf_translate, sdf_rotate, sdf_transform
+
+# SDF repetition
+export repeat_infinite, repeat_finite, repeat_radial
+
+# Frames + profiles + sweep
+export in_frame, profile_circle, profile_ellipse, profile_rect
+export profile_polygon, profile_superformula, profile_figure8
+export sdf_sweep, bspline_pts, frame_at
+
+# Mechanical
+export sdf_helix, sdf_thread, sdf_knurl
+
+# Scene composition
+export place, compose
+
+# Voxelizer
+export voxelize, offset, carve_sdf!, port_connectors, carve_channels!, recompute_sdf!
+
+# Harmonic paths
+export harmonic_map, coverage_paths, recursive_coverage_paths
+export surface_coverage_paths, field_coverage_paths
+export build_connectors, channels_sdf
+
+# Surface paths
+export profile_interp, surface_revolution_channels
+
+# Manifold routing
+export manifold_star, manifold_mst, manifold_plenum, manifold_annular, manifold_dome
+
+# Physics constants
+export R_univ, g0, σ_SB
+
+# Fluid properties
+export fluid, FLUIDS
+
+# Turbulent flow
+export pipe_velocity, nozzle_radius, reynolds, blasius_friction, colebrook_friction
+export dittus_boelter, gnielinski, pipe_sizing, darcy_pressure_drop
+
+# Curved duct
+export curvature_ratio, dean_number, coil_nusselt_factor, coil_friction_factor
+export coil_heat_transfer, coil_length_from_constraints
+
+# Compressible flow
+export prandtl_meyer, mach_from_pm, area_mach_ratio, mach_from_area_ratio
+export thrust_coefficient, specific_impulse, vandenkerckhove, nozzle_size
+
+# CEM protocol
+export geometry_sdf, bbox, entry_sdf, exit_sdf
+export port_positions, port_exits, channel_radius
+export remaining_solid, base_solid, physics
+export covered_ports, solve, render
+
+# CEM presets
+export WATER_60C, LOX, RP1, LH2
+export INCONEL718, STEEL316L, AL6061
+
+# CEM Heat Exchanger
+export render_hx
+
+# CEM Aerospike
+export size_aerospike, aerospike_spike_body_sdf, spike_setup
+
+end # module GaSdf

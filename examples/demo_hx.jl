@@ -9,7 +9,7 @@
 #    demo_hx_annular()   # HX in an annular ring  → output/hx_ann.stl
 # ============================================================
 
-include(joinpath(@__DIR__, "..", "cem", "cem_hx.jl"))
+using GaSdf
 
 const OUTPUT_DIR_HX = joinpath(@__DIR__, "..", "output")
 

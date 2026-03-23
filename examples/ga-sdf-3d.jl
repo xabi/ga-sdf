@@ -11,10 +11,10 @@
 #    julia> render("gyroid"; resolution=0.15, use_gpu=false)
 # ============================================================
 
-include(joinpath(@__DIR__, "..", "src", "voxelizer.jl"))   # → includes ga_sdf.jl
-
+using GaSdf
 using Meshing
-using GeometryBasics
+using GeometryBasics: Point3f, TriangleFace, coordinates, faces
+import GeometryBasics
 using FileIO
 using MeshIO
 

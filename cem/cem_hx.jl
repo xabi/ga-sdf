@@ -1,36 +1,6 @@
 # ============================================================
 #  cem_hx.jl — Figure-8 two-fluid heat exchanger
-#
-#  Geometry: one bilobal (figure-8) tube swept along a single
-#  serpentine path through an arbitrary solid volume.
-#  Hot fluid in the upper lobe, cold in the lower lobe (counterflow).
-#  Separated by a thin flat septum (k_wall, w_wall).
-#
-#  Path planning: harmonic field + tangential spiral twist,
-#  giving a space-filling serpentine tube (maximum path length).
-#
-#  Sizing: ε-NTU counterflow, dp_max drives flow velocity per lobe.
-#
-#  Usage:
-#    include("cem_hx.jl")
-#    sol = solve(HeatExchangerProblem(
-#        5000.0,
-#        fluid(:rp1), 350.0, 50_000.0,
-#        fluid(:lox),  90.0, 30_000.0,
-#        16.0;
-#        solid     = p -> sdf_cylinder(p, 30f0, 40f0),
-#        entry_sdf = p -> abs(p[3] - 39f0) - 1.5f0,
-#        exit_sdf  = p -> abs(p[3] + 39f0) - 1.5f0,
-#        bbox_min  = Vec3(-32f0,-32f0,-42f0),
-#        bbox_max  = Vec3( 32f0, 32f0, 42f0),
-#        r_lobe    = 2.5,
-#        w_wall    = 0.4,
-#        wall_t    = 0.5))
-#    render_hx(sol; prefix="my_hx")
 # ============================================================
-
-isdefined(Main, :CEMProblem) ||
-    include(joinpath(@__DIR__, "cem_framework.jl"))
 
 # ─────────────────────────────────────────────────────────────
 # PROBLEM
@@ -348,8 +318,17 @@ function render_hx(sol::HeatExchangerSolution;
     @printf("  Resolution : %.2f mm\n", resolution)
 
     t0 = time()
-    grid, xs, ys, zs = voxelize(sol.sdf_carved, sol.bbox_min, sol.bbox_max, resolution;
-                                use_gpu=false)
+    # Step 1 — voxelize the solid body (simple SDF → GPU-compatible)
+    grid, xs, ys, zs = voxelize(sol.problem.solid, sol.bbox_min, sol.bbox_max, resolution)
+
+    # Step 2 — carve figure-8 tube envelope in voxel space (CPU, local iteration)
+    p = sol.problem
+    _r = Float32(p.r_lobe)
+    _w = Float32(p.w_wall)
+    _t = Float32(p.wall_t)
+    tube_outer = channels_sdf(sol.paths, profile_figure8(_r + _t, 2f0*_w))
+    carve_sdf!(grid, xs, ys, zs, tube_outer, sol.bbox_min, sol.bbox_max)
+
     t_vox = round(time()-t0, digits=2)
     verts, tris = isosurface(grid, MarchingCubes(iso=0.0f0), xs, ys, zs)
     mesh = GeometryBasics.Mesh(

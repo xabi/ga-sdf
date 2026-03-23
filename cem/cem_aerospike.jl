@@ -1,18 +1,6 @@
 # ============================================================
 #  cem_aerospike.jl — Aerospike engine sizing + geometry
-#
-#  Provides:
-#    size_aerospike(F_N, p_c; kwargs...)  → params NamedTuple
-#    spike_setup(params, h_base; kwargs…) → geometry NamedTuple
-#
-#  Requires cem_framework.jl (or physics.jl) to be included first,
-#  or is loaded standalone via the include guard below.
 # ============================================================
-
-include(joinpath(@__DIR__, "..", "src", "voxelizer.jl"))    # → ga_sdf.jl + gpu_backend.jl
-# Physics: include only if not already loaded (e.g. via cem_framework.jl)
-isdefined(Main, :prandtl_meyer) ||
-    include(joinpath(@__DIR__, "..", "src", "physics", "physics.jl"))
 
 # ─────────────────────────────────────────────────────────────
 # 1. SIZING — functional requirements → geometry parameters

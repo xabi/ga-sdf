@@ -1,16 +1,6 @@
 # ============================================================
 #  voxelizer.jl — SDF grid evaluation (CPU + CUDA + Metal)
-#
-#  Depends on ga_sdf.jl (included below).
-#
-#  Dependencies :
-#    pkg> add LinearAlgebra StaticArrays
-#    pkg> add CUDA    # NVIDIA GPUs
-#    pkg> add Metal   # Apple Silicon / AMD Mac
 # ============================================================
-
-include(joinpath(@__DIR__, "ga_sdf.jl"))
-include(joinpath(@__DIR__, "gpu_backend.jl"))
 
 # ─────────────────────────────────────────────────────────────
 # KERNELS  (defined only when the corresponding backend is loaded)
@@ -33,11 +23,11 @@ end
 if HAS_METAL
     @eval begin
         function voxelize_kernel_metal!(grid, scene_fn, xs, ys, zs, nx, ny, nz)
-            idx = Int32(thread_position_in_grid_1d()) + 1i32
+            idx = Int32(thread_position_in_grid_1d()) + Int32(1)
             idx > nx * ny * nz && return
-            i = ((idx - 1i32) % nx) + 1i32
-            j = ((idx - 1i32) ÷ nx % ny) + 1i32
-            k = ((idx - 1i32) ÷ (nx * ny)) + 1i32
+            i = ((idx - Int32(1)) % nx) + Int32(1)
+            j = ((idx - Int32(1)) ÷ nx % ny) + Int32(1)
+            k = ((idx - Int32(1)) ÷ (nx * ny)) + Int32(1)
             @inbounds grid[i, j, k] = scene_fn(Vec3(xs[i], ys[j], zs[k]))
             return
         end

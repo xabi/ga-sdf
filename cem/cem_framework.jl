@@ -1,38 +1,6 @@
 # ============================================================
 #  cem_framework.jl — Composable CEM problem/solution framework
-#
-#  Design philosophy:
-#    - Problems  describe *what* to achieve (physical constraints)
-#    - Solutions describe *how*  (dimensions + SDF geometry)
-#    - Solutions can be inputs to other problems (composability)
-#
-#  Usage:
-#    include("cem_framework.jl")
-#
-#    spike_sol   = solve(SpikeProblem(10_000.0, 5e6))
-#    struct_sol  = solve(StructuralProblem(10e6, spike_sol))
-#    # hot_surface: SDF = 0 on hot face, > 0 in wall, < 0 in hot zone
-#    hot_fn      = p -> -geometry_sdf(struct_sol)(p)     # wall material side
-#    cool_sol    = solve(CoolingProblem(1e-4, 300.0, 50_000.0, hot_fn;
-#                        solid=struct_sol, channel_depth_mm=2.0,
-#                        entry_zone=my_entry, exit_zone=my_exit,
-#                        bbox_min=bmin, bbox_max=bmax))
-#    in_mani     = solve(ManifoldProblem(:distribute, 1e-4, Vec3(0,0,200), cool_sol))
-#    out_mani    = solve(ManifoldProblem(:collect,    1e-4, Vec3(0,0,-10), cool_sol))
-#
-#    render(cool_sol; output="cooled_spike.stl", resolution=0.4f0)
 # ============================================================
-
-include(joinpath(@__DIR__, "..", "src", "harmonic_paths.jl"))     # → voxelizer.jl → ga_sdf.jl
-include(joinpath(@__DIR__, "..", "src", "surface_paths.jl"))
-include(joinpath(@__DIR__, "..", "src", "manifold_routing.jl"))
-include(joinpath(@__DIR__, "..", "src", "physics", "physics.jl"))
-using Printf
-using Statistics: mean
-using Meshing
-using GeometryBasics
-using FileIO
-using MeshIO
 
 # ─────────────────────────────────────────────────────────────
 # ABSTRACT ROOTS
@@ -629,9 +597,6 @@ Sizes the aerospike and builds its SDF geometry.
 Requires `cem_aerospike.jl` to be included.
 """
 function solve(prob::SpikeProblem; verbose=true)
-    isdefined(Main, :size_aerospike) ||
-        error("Include cem_aerospike.jl before solving a SpikeProblem")
-
     params = size_aerospike(prob.thrust_N, prob.p_c_Pa;
                             gamma             = prob.gamma,
                             T_c               = prob.T_c_K,
