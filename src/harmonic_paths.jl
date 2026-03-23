@@ -90,7 +90,7 @@ function harmonic_map(mask::BitArray{3}, entry_mask::BitArray{3}, exit_mask::Bit
     prob = LinearProblem(A, b)
     # Small systems: direct LU (fast, exact)
     # Large systems: GMRES (no full factorization, O(n·k) memory)
-    alg    = n < 200_000 ? LUFactorization() : KrylovJL_GMRES()
+    alg    = n < 20_000 ? LUFactorization() : KrylovJL_GMRES()
     φ_flat = LinearSolve.solve(prob, alg).u
 
     # ── Rebuild 3D field ──────────────────────────────────────────────────────
@@ -135,7 +135,7 @@ function _φ_trilinear(φ, xs, ys, zs, p::Vec3)
     i0 = floor(Int, tx) + 1
     j0 = floor(Int, ty) + 1
     k0 = floor(Int, tz) + 1
-    i0 < 1 || j0 < 1 || k0 < 1 || i0 >= nx || j0 >= ny || k0 >= nz || return NaN
+    (i0 < 1 || j0 < 1 || k0 < 1 || i0 >= nx || j0 >= ny || k0 >= nz) && return NaN
 
     fx = tx - (i0 - 1)
     fy = ty - (j0 - 1)
@@ -548,6 +548,7 @@ end
 
 
 
+"""
 Mark every voxel in `mask` that lies within `radius` of any segment in `paths`.
 Uses the same per-segment bounding-box iteration as `carve_channels!`.
 """
@@ -990,7 +991,7 @@ function field_coverage_paths(
     bbox_max         :: Vec3,
     resolution       :: Float32 = 1.0f0,
     solid_sdf               = nothing,
-    progress_weight  :: Float32 = 0.15f0,
+    progress_weight          = 0.15f0,   # Float32 or (p::Vec3) -> Float32
     spiral_dir       :: Float32 = 1.0f0,
     n_steps          :: Int     = 8_000,
     entry_dilate     :: Int     = 0,
@@ -1077,7 +1078,8 @@ function field_coverage_paths(
 
     # Adaptive pw: boost x1.5 when stagnating, recover toward base when progressing.
     # Cap at 0.5 to avoid RK4 steps overshooting outside the shell.
-    pw_eff       = fill(progress_weight, n_ch)
+    _pw_fn       = progress_weight isa Function ? progress_weight : (p -> Float32(progress_weight))
+    pw_eff       = [_pw_fn(starts[i]) for i in 1:n_ch]
     φ_check      = fill(0f0, n_ch)   # φ snapshot at last stall check
     stall_every  = max(50, n_steps ÷ 100)   # check interval (steps)
     pw_max       = 0.5f0
@@ -1094,7 +1096,7 @@ function field_coverage_paths(
                 if φi - φ_check[i] < 0.01f0          # less than 1% progress → stalling
                     pw_eff[i] = min(pw_max, pw_eff[i] * 1.5f0)
                 else                                   # good progress → relax toward base
-                    pw_eff[i] = max(progress_weight, pw_eff[i] * 0.8f0)
+                    pw_eff[i] = max(_pw_fn(pos[i]), pw_eff[i] * 0.8f0)
                 end
                 φ_check[i] = φi
             end
@@ -1478,52 +1480,26 @@ end
 # ─────────────────────────────────────────────────────────────
 
 """
-    channels_sdf(paths, radius) -> Function (p::Vec3 -> Float32)
+    channels_sdf(paths, profile; up) -> Function (p::Vec3 -> Float32)
+    channels_sdf(paths, radius)      -> Function (p::Vec3 -> Float32)
 
-Build a SDF for all channels: union of sdf_sweep along each polyligne.
-`radius` is the channel cross-section radius (from the CEM).
+Build a SDF for all channels: union of `sdf_sweep` along each polyline.
+
+- `profile` : any 2D profile `(x,y) -> Float32` (e.g. `profile_circle`, `profile_figure8`)
+- `radius`  : shorthand for `profile_circle(radius)`
+- `up`      : hint vector for frame orientation (default Z)
 """
-function channels_sdf(paths::Vector{Vector{Vec3}}, radius::Real)
-    r     = Float32(radius)
+function channels_sdf(paths::Vector{Vector{Vec3}}, profile;
+                      up::Vec3=Vec3(0f0, 0f0, 1f0))
     valid = filter(path -> length(path) >= 2, paths)
     if length(valid) < length(paths)
         @warn "channels_sdf: $(length(paths) - length(valid)) path(s) with < 2 points dropped"
     end
     isempty(valid) && error("channels_sdf: no valid paths (all have < 2 points)")
-    fns = [(p -> sdf_sweep(p, Frames(path), profile_circle(r))) for path in valid]
+    fns = [(p -> sdf_sweep(p, Frames(path; up=up), profile)) for path in valid]
     return p -> mapreduce(f -> f(p), sdf_union, fns)
 end
 
-"""
-    figure8_channels_sdf(paths, radius, wall_t; up) -> Function (p::Vec3 -> Float32)
-
-Like `channels_sdf` but carves a figure-8 cross-section instead of a circle:
-two lobes of radius `radius` separated by a solid septum of thickness `wall_t`.
-
-One lobe carries fluid A (cold), the other fluid B (hot).  The lobes are offset
-along the **local x-axis** of each path frame (controlled by `up`).  For
-concentric-shell heat exchangers, pass `up` = radial outward direction so the
-two lobes are stacked radially rather than laterally.
-
-The septum (wall between the lobes) is the heat-exchange surface and runs the
-full length of every path.  Its thickness should be ≥ 2 × voxel resolution.
-
-## Usage
-    paths  = coverage_paths(volume_sdf, entry_sdf, exit_sdf, n; ...)
-    ch_sdf = figure8_channels_sdf(paths, 1.5, 0.4)   # r=1.5 mm, wall=0.4 mm
-    cooled = p -> sdf_subtract(solid_sdf(p), ch_sdf(p))
-"""
-function figure8_channels_sdf(paths::Vector{Vector{Vec3}}, radius::Real, wall_t::Real;
-                               up::Vec3=Vec3(0f0, 0f0, 1f0))
-    r       = Float32(radius)
-    wt      = Float32(wall_t)
-    valid   = filter(path -> length(path) >= 2, paths)
-    if length(valid) < length(paths)
-        @warn "figure8_channels_sdf: $(length(paths) - length(valid)) path(s) with < 2 points dropped"
-    end
-    isempty(valid) && error("figure8_channels_sdf: no valid paths (all have < 2 points)")
-    profile = profile_figure8(r, wt)
-    fns     = [(p -> sdf_sweep(p, Frames(path; up=up), profile)) for path in valid]
-    return p -> mapreduce(f -> f(p), sdf_union, fns)
-end
+channels_sdf(paths::Vector{Vector{Vec3}}, radius::Real; kw...) =
+    channels_sdf(paths, profile_circle(Float32(radius)); kw...)
 

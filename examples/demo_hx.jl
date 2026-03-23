@@ -28,7 +28,8 @@ function demo_hx_size(;
         w_wall          = 0.4,
         wall_t          = 0.5,
         resolution      = 1.0f0,
-        progress_weight = 0.1f0)
+        n_channels      = 1,
+        progress_weight = 0.15f0)
 
     R = Float32(R_mm);  Lh = Float32(L_mm / 2)
     sol = solve(HeatExchangerProblem(
@@ -37,14 +38,15 @@ function demo_hx_size(;
         fluid(:lox),  90.0, Float64(dp_max_cold),
         Float64(k_wall);
         solid           = p -> sdf_cylinder(p, R, Lh),
-        entry_sdf       = p -> _slab(p,  Lh - 1f0, 1.5f0),
-        exit_sdf        = p -> _slab(p, -Lh + 1f0, 1.5f0),
+        entry_sdf       = p -> _slab(p, -Lh, 2f0),
+        exit_sdf        = p -> _slab(p,  Lh, 2f0),
         bbox_min        = Vec3(-R - 2f0, -R - 2f0, -Lh - 2f0),
         bbox_max        = Vec3( R + 2f0,  R + 2f0,  Lh + 2f0),
         r_lobe          = Float64(r_lobe),
         w_wall          = Float64(w_wall),
         wall_t          = Float64(wall_t),
         resolution      = Float32(resolution),
+        n_channels      = n_channels,
         progress_weight = Float32(progress_weight)))
     println(sol)
     return sol
@@ -63,8 +65,8 @@ function demo_hx_cylinder(;
         w_wall          = 0.4,
         wall_t          = 0.5,
         resolution      = 0.5f0,
-        progress_weight = 0.1f0,
-        n_layers        = 3)
+        n_channels      = 1,
+        progress_weight = 0.15f0)
 
     R = Float32(R_mm);  Lh = Float32(L_mm / 2)
     sol = solve(HeatExchangerProblem(
@@ -73,16 +75,16 @@ function demo_hx_cylinder(;
         fluid(:lox),  90.0, Float64(dp_max_cold),
         Float64(k_wall);
         solid           = p -> sdf_cylinder(p, R, Lh),
-        entry_sdf       = p -> _slab(p,  Lh - 1f0, 1.5f0),
-        exit_sdf        = p -> _slab(p, -Lh + 1f0, 1.5f0),
+        entry_sdf       = p -> _slab(p, -Lh, 2f0),
+        exit_sdf        = p -> _slab(p,  Lh, 2f0),
         bbox_min        = Vec3(-R - 2f0, -R - 2f0, -Lh - 2f0),
         bbox_max        = Vec3( R + 2f0,  R + 2f0,  Lh + 2f0),
         r_lobe          = Float64(r_lobe),
         w_wall          = Float64(w_wall),
         wall_t          = Float64(wall_t),
         resolution      = Float32(resolution),
-        progress_weight = Float32(progress_weight),
-        n_layers        = n_layers))
+        n_channels      = n_channels,
+        progress_weight = Float32(progress_weight)))
     println(sol)
     render_hx(sol; prefix="hx_cyl", output_dir=OUTPUT_DIR_HX)
     return sol
@@ -102,7 +104,8 @@ function demo_hx_annular(;
         w_wall          = 0.3,
         wall_t          = 0.4,
         resolution      = 0.5f0,
-        progress_weight = 0.1f0)
+        n_channels      = 1,
+        progress_weight = 0.15f0)
 
     Ri = Float32(R_inner);  Ro = Float32(R_outer);  Lh = Float32(L_mm / 2)
     sol = solve(HeatExchangerProblem(
@@ -112,14 +115,15 @@ function demo_hx_annular(;
         Float64(k_wall);
         solid           = p -> sdf_subtract(sdf_cylinder(p, Ro, Lh),
                                             sdf_cylinder(p, Ri, Lh + 1f0)),
-        entry_sdf       = p -> _slab(p,  Lh - 1f0, 1.5f0),
-        exit_sdf        = p -> _slab(p, -Lh + 1f0, 1.5f0),
+        entry_sdf       = p -> _slab(p, -Lh, 2f0),
+        exit_sdf        = p -> _slab(p,  Lh, 2f0),
         bbox_min        = Vec3(-Ro - 2f0, -Ro - 2f0, -Lh - 2f0),
         bbox_max        = Vec3( Ro + 2f0,  Ro + 2f0,  Lh + 2f0),
         r_lobe          = Float64(r_lobe),
         w_wall          = Float64(w_wall),
         wall_t          = Float64(wall_t),
         resolution      = Float32(resolution),
+        n_channels      = n_channels,
         progress_weight = Float32(progress_weight)))
     println(sol)
     render_hx(sol; prefix="hx_ann", output_dir=OUTPUT_DIR_HX)

@@ -65,8 +65,10 @@ Two-fluid figure-8 heat exchanger — one serpentine tube.
 - `w_wall`      : septum half-thickness [mm] (default 0.4)  → total = 2w
 - `wall_t`      : outer tube wall [mm]       (default 0.5)
 - `resolution`  : voxel step [mm]            (default 0.5)
-- `spiral_strength` : tangential twist (0 = straight, 0.3 = gentle serpentine)
-- `spiral_dir`  : +1 or -1
+- `n_channels`      : number of parallel paths (default 1)
+- `wall_margin_mm`  : clearance between tube outer edge and solid surface [mm] (default 1.0)
+- `progress_weight` : drift toward exit (0=pure iso-contour, 1=straight; default 0.15)
+- `spiral_dir`      : +1 or -1 (default 1)
 """
 struct HeatExchangerProblem <: CEMProblem
     Q_W             :: Float64
@@ -86,9 +88,10 @@ struct HeatExchangerProblem <: CEMProblem
     w_wall          :: Float64
     wall_t          :: Float64
     resolution      :: Float32
-    progress_weight :: Float32  # drift toward exit per step (0.05 = lots of winding, 0.3 = faster)
-    spiral_dir      :: Float32  # +1 or -1, alternated between layers
-    n_layers        :: Int      # number of depth shells
+    n_channels      :: Int
+    wall_margin_mm  :: Float64
+    progress_weight :: Float32
+    spiral_dir      :: Float32
 end
 
 function HeatExchangerProblem(
@@ -105,16 +108,17 @@ function HeatExchangerProblem(
         w_wall          :: Float64 = 0.4,
         wall_t          :: Float64 = 0.5,
         resolution      :: Float32 = 0.5f0,
-        progress_weight :: Float32 = 0.1f0,
-        spiral_dir      :: Float32 = 1.0f0,
-        n_layers        :: Int     = 3)
+        n_channels      :: Int     = 1,
+        wall_margin_mm  :: Float64 = 1.0,
+        progress_weight :: Float32 = 0.15f0,
+        spiral_dir      :: Float32 = 1.0f0)
     HeatExchangerProblem(Q_W,
         fluid_hot, T_hot_in, dp_max_hot,
         fluid_cold, T_cold_in, dp_max_cold,
         k_wall, solid, entry_sdf, exit_sdf,
         bbox_min, bbox_max,
         r_lobe, w_wall, wall_t, resolution,
-        progress_weight, spiral_dir, n_layers)
+        n_channels, wall_margin_mm, progress_weight, spiral_dir)
 end
 
 # ─────────────────────────────────────────────────────────────
@@ -150,8 +154,7 @@ struct HeatExchangerSolution <: CEMSolution
     D_outer_mm   :: Float64
     # SDFs
     sdf_carved   :: Any       # solid with tube hole (wall material)
-    sdf_hot      :: Any
-    sdf_cold     :: Any
+    sdf_tube     :: Any       # figure-8 inner channel
     bbox_min     :: Vec3
     bbox_max     :: Vec3
     resolution   :: Float32
@@ -222,82 +225,30 @@ function solve(prob::HeatExchangerProblem; verbose::Bool=true)
     t = Float32(prob.wall_t)
     D_outer_mm = 2.0 * (prob.r_lobe + prob.wall_t)
 
-    # ── Multi-depth serpentine paths ──────────────────────────
-    # Strategy: solve the harmonic field once on the ORIGINAL solid (which
-    # correctly intersects the entry/exit zones).  For each depth layer i,
-    # pick a seed from the entry frontier at radial distance ≈ R - d_i from
-    # the body centroid, then integrate with spiral_sdf = offset-shell at
-    # depth d_i.  The cross-product winding  cross(∇shell, ∇φ)  orbits the
-    # path around the iso-shell at depth d_i while φ drives slow exit-ward
-    # progress.  No intersection between the shell and the entry zone is needed.
-    verbose && @printf("  progress_weight=%.2f  n_layers requested: %d\n",
-                       prob.progress_weight, prob.n_layers)
+    # ── Field coverage paths ───────────────────────────────────
+    # Shift hot_sdf so its zero is exactly at channel_depth inside the solid.
+    # channel_depth accounts for the full figure-8 lobe extent in the worst case
+    # (lobe offset r_lobe+w_wall + outer radius r_lobe+wall_t + user margin).
+    _channel_depth = Float32(2 * prob.r_lobe + prob.w_wall + prob.wall_t + prob.wall_margin_mm)
+    hot_sdf = let s=prob.solid, cd=_channel_depth; p -> -Float32(s(p)) - cd end
 
-    # ── 1. Harmonic field on the original solid ───────────────
-    verbose && println("  Solving harmonic field...")
-    φ_vol, xs_v, ys_v, zs_v, mask_v, em_v, xm_v = _solve_harmonic_field(
-        prob.solid, prob.entry_sdf, prob.exit_sdf;
-        bbox_min     = prob.bbox_min,
-        bbox_max     = prob.bbox_max,
-        resolution   = prob.resolution)
+    # Expand entry/exit zones inward by channel_depth so they intersect the shell.
+    _expand = _channel_depth + Float32(D_outer_mm) * 0.6f0
+    _entry_adj = let e=prob.entry_sdf, d=_expand; p -> Float32(e(p)) - d end
+    _exit_adj  = let e=prob.exit_sdf,  d=_expand; p -> Float32(e(p)) - d end
 
-    # ── 2. Entry frontier: first non-entry voxels inside the solid ───────────
-    frontier = _entry_frontier_points(em_v, mask_v, xs_v, ys_v, zs_v)
-    isempty(frontier) && error("Entry frontier is empty — check entry/exit SDFs")
-
-    # Centroid of the frontier (approx. body axis projection on entry face)
-    cx = sum(p[1] for p in frontier) / length(frontier)
-    cy = sum(p[2] for p in frontier) / length(frontier)
-    # Radial distances from centroid (gives depth from side wall for a cylinder)
-    r_vals   = [Float32(sqrt((p[1]-cx)^2 + (p[2]-cy)^2)) for p in frontier]
-    r_max    = maximum(r_vals)  # approximate outer radius
-
-    # ── 3. One path per depth layer ───────────────────────────
-    # Auto-clamp n_layers: keep layers spaced ≥ 2×D_outer apart so adjacent
-    # tubes don't overlap.  n_layers_max = floor(r_max / (2*D_outer)).
-    n_layers_max = max(1, floor(Int, r_max / (2.0 * D_outer_mm)))
-    n_layers = min(prob.n_layers, n_layers_max)
-    if n_layers < prob.n_layers
-        @info "n_layers clamped $(prob.n_layers) → $n_layers (r_max=$(round(r_max,digits=1)) mm, D_outer=$(round(D_outer_mm,digits=1)) mm)"
-    end
-
-    verbose && @printf("  n_layers effective: %d  (r_max=%.1f mm, D_outer=%.1f mm)\n",
-                       n_layers, r_max, D_outer_mm)
-
-    layer_paths = Vector{Vec3}[]
-    # spiral_strength: lateral-to-forward mixing in _integrate_path
-    # progress_weight ≈ 0.1 → mostly lateral  →  ss ≈ 4
-    ss = Float32(clamp((1.0 - prob.progress_weight) / prob.progress_weight, 1.0, 6.0))
-
-    for i in 1:n_layers
-        d    = Float64(D_outer_mm) * i        # target depth for layer i [mm]
-        sd   = isodd(i) ? prob.spiral_dir : -prob.spiral_dir
-
-        # Pick frontier seed closest to target radial depth r_max - d
-        r_target = Float32(r_max - d)
-        idx      = argmin(abs(r - r_target) for r in r_vals)
-        seed     = frontier[idx]
-        verbose && @printf("  Layer %d/%d  d=%.1f mm  r_seed=%.1f mm  spiral_dir=%s\n",
-                           i, n_layers, d, r_vals[idx], sd > 0 ? "+" : "-")
-
-        # Offset shell iso-surface for spiral guidance at depth d
-        spiral_surf = let sol=prob.solid, depth=Float32(d)
-            p -> Float32(sol(p)) + depth
-        end
-
-        result = _integrate_paths_from_seeds(φ_vol, xs_v, ys_v, zs_v, [seed];
-            resolution      = prob.resolution,
-            spiral_sdf      = spiral_surf,
-            spiral_strength = ss,
-            spiral_dir      = sd,
-            max_steps       = 30_000)
-
-        (isempty(result) || length(result[1]) < 2) &&
-            (@warn "Layer $i: no valid path, skipping"; continue)
-        push!(layer_paths, result[1])
-    end
-    isempty(layer_paths) && error("No valid paths — check geometry or increase n_layers")
-    paths = layer_paths
+    paths = field_coverage_paths(
+        hot_sdf, _entry_adj, _exit_adj, prob.n_channels;
+        channel_depth   = 0f0,
+        channel_d       = Float32(D_outer_mm),
+        bbox_min        = prob.bbox_min,
+        bbox_max        = prob.bbox_max,
+        resolution      = prob.resolution,
+        solid_sdf       = prob.solid,
+        progress_weight = let D=Float32(D_outer_mm)
+            p -> D / (2f0 * π * max(sqrt(p[1]^2 + p[2]^2), D))
+        end,
+        spiral_dir      = prob.spiral_dir)
 
     # ── Path length ────────────────────────────────────────────
     L_mm = sum(_path_length_mm(p) for p in paths)
@@ -306,17 +257,10 @@ function solve(prob::HeatExchangerProblem; verbose::Bool=true)
     # ── SDFs — one Frames per layer, unioned ───────────────────
     frames_list = [Frames(p) for p in paths]
 
-    sdf_hot   = let fl=frames_list, hp=profile_figure8_hot(r, w)
-        p::Vec3 -> mapreduce(F -> sdf_sweep(p, F, hp), sdf_union, fl)
-    end
-    sdf_cold  = let fl=frames_list, cp=profile_figure8_cold(r, w)
-        p::Vec3 -> mapreduce(F -> sdf_sweep(p, F, cp), sdf_union, fl)
-    end
-    sdf_outer = let fl=frames_list, op=profile_figure8_outer(r, w, t)
-        p::Vec3 -> mapreduce(F -> sdf_sweep(p, F, op), sdf_union, fl)
-    end
-    sdf_carved = let solid=prob.solid, so=sdf_outer
-        p::Vec3 -> sdf_subtract(solid(p), so(p))
+    _r, _w, _t = Float32(r), Float32(w), Float32(t)
+    sdf_tube   = channels_sdf(paths, profile_figure8(_r, 2f0*_w))
+    sdf_carved = let solid=prob.solid, ch=channels_sdf(paths, profile_figure8(_r + _t, 2f0*_w))
+        p::Vec3 -> sdf_subtract(solid(p), ch(p))
     end
 
     # ── Thermal sizing ─────────────────────────────────────────
@@ -380,7 +324,7 @@ function solve(prob::HeatExchangerProblem; verbose::Bool=true)
         h_hot, h_cold, Re_hot, Re_cold, v_hot, v_cold, flow_hot, flow_cold,
         dp_hot, dp_cold,
         L_mm, D_outer_mm,
-        sdf_carved, sdf_hot, sdf_cold,
+        sdf_carved, sdf_tube,
         prob.bbox_min, prob.bbox_max, prob.resolution)
 end
 

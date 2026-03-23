@@ -1031,6 +1031,7 @@ profile_polygon(n::Int, r::Real)   = profile_polygon(n, Float32(r))
 profile_superformula(m::Real, n1::Real, n2::Real, n3::Real, r::Real=1.0) =
     profile_superformula(Float32(m), Float32(n1), Float32(n2), Float32(n3), Float32(r))
 
+"""
     profile_figure8(r, wall_t=0) -> (x,y) -> Float32
 
 Figure-8 cross-section: two circles of radius `r` separated by a wall of
