@@ -1,0 +1,132 @@
+# ============================================================
+#  demo_hx.jl — Figure-8 two-fluid heat exchanger demos
+#
+#  One serpentine figure-8 tube through an arbitrary volume.
+#  Hot fluid (upper lobe) and cold fluid (lower lobe) in counterflow.
+#
+#    demo_hx_size()      # sizing report only, no render
+#    demo_hx_cylinder()  # HX in a solid cylinder → output/hx_cyl.stl
+#    demo_hx_annular()   # HX in an annular ring  → output/hx_ann.stl
+# ============================================================
+
+include(joinpath(@__DIR__, "..", "cem", "cem_hx.jl"))
+
+const OUTPUT_DIR_HX = joinpath(@__DIR__, "..", "output")
+
+_slab(p::Vec3, z0::Float32, dz::Float32) = abs(p[3] - z0) - dz
+
+# ─────────────────────────────────────────────────────────────
+
+function demo_hx_size(;
+        Q_W             = 3_000.0,
+        dp_max_hot      = 50_000.0,
+        dp_max_cold     = 30_000.0,
+        k_wall          = 16.0,
+        R_mm            = 30.0,
+        L_mm            = 80.0,
+        r_lobe          = 2.5,
+        w_wall          = 0.4,
+        wall_t          = 0.5,
+        resolution      = 1.0f0,
+        progress_weight = 0.1f0)
+
+    R = Float32(R_mm);  Lh = Float32(L_mm / 2)
+    sol = solve(HeatExchangerProblem(
+        Float64(Q_W),
+        fluid(:rp1), 350.0, Float64(dp_max_hot),
+        fluid(:lox),  90.0, Float64(dp_max_cold),
+        Float64(k_wall);
+        solid           = p -> sdf_cylinder(p, R, Lh),
+        entry_sdf       = p -> _slab(p,  Lh - 1f0, 1.5f0),
+        exit_sdf        = p -> _slab(p, -Lh + 1f0, 1.5f0),
+        bbox_min        = Vec3(-R - 2f0, -R - 2f0, -Lh - 2f0),
+        bbox_max        = Vec3( R + 2f0,  R + 2f0,  Lh + 2f0),
+        r_lobe          = Float64(r_lobe),
+        w_wall          = Float64(w_wall),
+        wall_t          = Float64(wall_t),
+        resolution      = Float32(resolution),
+        progress_weight = Float32(progress_weight)))
+    println(sol)
+    return sol
+end
+
+# ─────────────────────────────────────────────────────────────
+
+function demo_hx_cylinder(;
+        Q_W             = 3_000.0,
+        dp_max_hot      = 50_000.0,
+        dp_max_cold     = 30_000.0,
+        k_wall          = 16.0,
+        R_mm            = 30.0,
+        L_mm            = 80.0,
+        r_lobe          = 2.5,
+        w_wall          = 0.4,
+        wall_t          = 0.5,
+        resolution      = 0.5f0,
+        progress_weight = 0.1f0,
+        n_layers        = 3)
+
+    R = Float32(R_mm);  Lh = Float32(L_mm / 2)
+    sol = solve(HeatExchangerProblem(
+        Float64(Q_W),
+        fluid(:rp1), 350.0, Float64(dp_max_hot),
+        fluid(:lox),  90.0, Float64(dp_max_cold),
+        Float64(k_wall);
+        solid           = p -> sdf_cylinder(p, R, Lh),
+        entry_sdf       = p -> _slab(p,  Lh - 1f0, 1.5f0),
+        exit_sdf        = p -> _slab(p, -Lh + 1f0, 1.5f0),
+        bbox_min        = Vec3(-R - 2f0, -R - 2f0, -Lh - 2f0),
+        bbox_max        = Vec3( R + 2f0,  R + 2f0,  Lh + 2f0),
+        r_lobe          = Float64(r_lobe),
+        w_wall          = Float64(w_wall),
+        wall_t          = Float64(wall_t),
+        resolution      = Float32(resolution),
+        progress_weight = Float32(progress_weight),
+        n_layers        = n_layers))
+    println(sol)
+    render_hx(sol; prefix="hx_cyl", output_dir=OUTPUT_DIR_HX)
+    return sol
+end
+
+# ─────────────────────────────────────────────────────────────
+
+function demo_hx_annular(;
+        Q_W             = 4_000.0,
+        dp_max_hot      = 60_000.0,
+        dp_max_cold     = 40_000.0,
+        k_wall          = 16.0,
+        R_inner         = 20.0,
+        R_outer         = 45.0,
+        L_mm            = 60.0,
+        r_lobe          = 2.0,
+        w_wall          = 0.3,
+        wall_t          = 0.4,
+        resolution      = 0.5f0,
+        progress_weight = 0.1f0)
+
+    Ri = Float32(R_inner);  Ro = Float32(R_outer);  Lh = Float32(L_mm / 2)
+    sol = solve(HeatExchangerProblem(
+        Float64(Q_W),
+        fluid(:rp1), 350.0, Float64(dp_max_hot),
+        fluid(:lox),  90.0, Float64(dp_max_cold),
+        Float64(k_wall);
+        solid           = p -> sdf_subtract(sdf_cylinder(p, Ro, Lh),
+                                            sdf_cylinder(p, Ri, Lh + 1f0)),
+        entry_sdf       = p -> _slab(p,  Lh - 1f0, 1.5f0),
+        exit_sdf        = p -> _slab(p, -Lh + 1f0, 1.5f0),
+        bbox_min        = Vec3(-Ro - 2f0, -Ro - 2f0, -Lh - 2f0),
+        bbox_max        = Vec3( Ro + 2f0,  Ro + 2f0,  Lh + 2f0),
+        r_lobe          = Float64(r_lobe),
+        w_wall          = Float64(w_wall),
+        wall_t          = Float64(wall_t),
+        resolution      = Float32(resolution),
+        progress_weight = Float32(progress_weight)))
+    println(sol)
+    render_hx(sol; prefix="hx_ann", output_dir=OUTPUT_DIR_HX)
+    return sol
+end
+
+# ─────────────────────────────────────────────────────────────
+if abspath(PROGRAM_FILE) == @__FILE__
+    demo_hx_size()
+end

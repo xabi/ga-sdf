@@ -252,6 +252,7 @@ end
 function _integrate_path(φ, xs, ys, zs, start::Vec3; max_steps=10_000,
                          project_sdf=nothing, project_level::Float32=0f0,
                          project_eps::Float32=1f0,
+                         spiral_sdf=nothing,
                          spiral_strength::Float32=0f0,
                          spiral_dir::Float32=1f0)
     h = Float32(xs[2] - xs[1]) * 0.5f0   # step = half a voxel
@@ -298,8 +299,9 @@ function _integrate_path(φ, xs, ys, zs, start::Vec3; max_steps=10_000,
             end
             g = g / n
 
-            if project_sdf !== nothing && spiral_strength > 0f0
-                ng = _sdf_grad(project_sdf, q, project_eps)
+            _spiral_src = spiral_sdf !== nothing ? spiral_sdf : project_sdf
+            if _spiral_src !== nothing && spiral_strength > 0f0
+                ng = _sdf_grad(_spiral_src, q, project_eps)
                 nn = norm(ng)
                 if nn > 1f-8
                     nrm = ng / nn
@@ -403,7 +405,8 @@ function _sample_entry_points(entry_mask, mask, xs, ys, zs, n::Int)
         atan(dot(d, v), dot(d, u))
     end)
 
-    idx = round.(Int, range(1, length(pts), length=n))
+    idx = n == 1 ? [length(pts) ÷ 2 + 1] :
+              round.(Int, range(1, length(pts), length=n))
     idx = unique(clamp.(idx, 1, length(pts)))
 
     if length(idx) < n
@@ -424,6 +427,65 @@ end
 # ─────────────────────────────────────────────────────────────
 # PUBLIC API
 # ─────────────────────────────────────────────────────────────
+
+"""
+    _solve_harmonic_field(volume_sdf, entry_sdf, exit_sdf;
+                          bbox_min, bbox_max, resolution,
+                          entry_dilate=1, exit_dilate=1)
+    -> (φ, xs, ys, zs, mask, entry_mask, exit_mask)
+
+Voxelizes the volume, builds masks, and solves ∇²φ=0.
+Reusable when you want to integrate multiple paths from the same field.
+"""
+function _solve_harmonic_field(volume_sdf, entry_sdf, exit_sdf;
+        bbox_min::Vec3, bbox_max::Vec3, resolution::Float32,
+        entry_dilate::Int=1, exit_dilate::Int=1)
+    println("Voxelizing...")
+    gv, xs, ys, zs = voxelize(volume_sdf, bbox_min, bbox_max, resolution, use_gpu=false)
+    ge, _,  _,  _  = voxelize(entry_sdf,  bbox_min, bbox_max, resolution, use_gpu=false)
+    gx, _,  _,  _  = voxelize(exit_sdf,   bbox_min, bbox_max, resolution, use_gpu=false)
+
+    mask       = BitArray(gv .< 0)
+    entry_mask = BitArray((ge .< 0) .& mask)
+    exit_mask  = BitArray((gx .< 0) .& mask)
+
+    entry_dilate > 0 && (entry_mask = _dilate_mask(entry_mask, mask, entry_dilate))
+    exit_dilate  > 0 && (exit_mask  = _dilate_mask(exit_mask,  mask, exit_dilate))
+
+    println("Volume voxels : $(count(mask))")
+    println("Entry voxels  : $(count(entry_mask))")
+    println("Exit voxels   : $(count(exit_mask))")
+    count(entry_mask) == 0 && error("Entry zone is empty inside volume")
+    count(exit_mask)  == 0 && error("Exit  zone is empty inside volume")
+
+    println("Solving Laplace ∇²φ = 0...")
+    φ = harmonic_map(mask, entry_mask, exit_mask)
+    println("φ range: $(round(minimum(filter(!isnan, φ)), digits=3)) … $(round(maximum(filter(!isnan, φ)), digits=3))")
+    return φ, xs, ys, zs, mask, entry_mask, exit_mask
+end
+
+"""
+    _integrate_paths_from_seeds(φ, xs, ys, zs, seeds; spiral_sdf, spiral_strength, spiral_dir)
+    -> Vector{Vector{Vec3}}
+
+Integrates one RK4 path per seed along ∇φ with optional tangential twist.
+`spiral_sdf` is used only for the twist direction — no surface projection is applied.
+"""
+function _integrate_paths_from_seeds(φ, xs, ys, zs, seeds::Vector{Vec3};
+        resolution::Float32 = Float32(xs[2]-xs[1]),
+        spiral_sdf = nothing,
+        spiral_strength::Float32 = 0f0,
+        spiral_dir::Float32 = 1f0,
+        max_steps::Int = 10_000)
+    paths = [_integrate_path(φ, xs, ys, zs, p;
+                             project_sdf    = nothing,
+                             spiral_sdf     = spiral_sdf,
+                             project_eps    = resolution,
+                             spiral_strength = spiral_strength,
+                             spiral_dir      = spiral_dir,
+                             max_steps       = max_steps) for p in seeds]
+    filter(path -> length(path) >= 2, paths)
+end
 
 """
     coverage_paths(volume_sdf, entry_sdf, exit_sdf, n_channels;
@@ -459,50 +521,30 @@ function coverage_paths(
     project_sdf = nothing,
     project_level::Float32 = 0f0,
     project_eps::Float32 = resolution,
+    spiral_sdf = nothing,
     spiral_strength::Float32 = 0f0,
     spiral_dir::Float32 = 1f0
 )
     println("=== Harmonic coverage paths ===")
 
-    # 1. Voxelize
-    println("Voxelizing...")
-    gv, xs, ys, zs = voxelize(volume_sdf, bbox_min, bbox_max, resolution, use_gpu=false)
-    ge, _,  _,  _  = voxelize(entry_sdf,  bbox_min, bbox_max, resolution, use_gpu=false)
-    gx, _,  _,  _  = voxelize(exit_sdf,   bbox_min, bbox_max, resolution, use_gpu=false)
+    φ, xs, ys, zs, mask, entry_mask, exit_mask = _solve_harmonic_field(
+        volume_sdf, entry_sdf, exit_sdf;
+        bbox_min=bbox_min, bbox_max=bbox_max, resolution=resolution,
+        entry_dilate=entry_dilate, exit_dilate=exit_dilate)
 
-    mask       = BitArray(gv .< 0)
-    entry_mask = BitArray((ge .< 0) .& mask)
-    exit_mask  = BitArray((gx .< 0) .& mask)
-
-    entry_dilate > 0 && (entry_mask = _dilate_mask(entry_mask, mask, entry_dilate))
-    exit_dilate  > 0 && (exit_mask  = _dilate_mask(exit_mask,  mask, exit_dilate))
-
-    println("Volume voxels : $(count(mask))")
-    println("Entry voxels  : $(count(entry_mask))")
-    println("Exit voxels   : $(count(exit_mask))")
-
-    count(entry_mask) == 0 && error("Entry zone is empty inside volume")
-    count(exit_mask)  == 0 && error("Exit  zone is empty inside volume")
-
-    # 2. Solve Laplace
-    println("Solving Laplace ∇²φ = 0...")
-    φ = harmonic_map(mask, entry_mask, exit_mask)
-    println("φ range: $(round(minimum(filter(!isnan, φ)), digits=3)) … $(round(maximum(filter(!isnan, φ)), digits=3))")
-
-    # 3. Sample entry points (frontier of entry zone)
-    starts = _sample_entry_points(entry_mask, mask, xs, ys, zs, n_channels)
-
-    # 4. Integrate ∇φ with retry if all paths are degenerate
+    starts   = _sample_entry_points(entry_mask, mask, xs, ys, zs, n_channels)
     frontier = _entry_frontier_points(entry_mask, mask, xs, ys, zs)
+
     attempts = 5
     for attempt in 1:attempts
         println("Integrating $(length(starts)) paths... (attempt $attempt/$attempts)")
         paths = [_integrate_path(φ, xs, ys, zs, p;
-                                 project_sdf=project_sdf,
-                                 project_level=project_level,
-                                 project_eps=project_eps,
-                                 spiral_strength=spiral_strength,
-                                 spiral_dir=spiral_dir) for p in starts]
+                                 project_sdf    = project_sdf,
+                                 project_level  = project_level,
+                                 project_eps    = project_eps,
+                                 spiral_sdf     = spiral_sdf,
+                                 spiral_strength = spiral_strength,
+                                 spiral_dir      = spiral_dir) for p in starts]
         valid = filter(path -> length(path) >= 2, paths)
         if !isempty(valid)
             dropped = length(paths) - length(valid)
@@ -643,6 +685,8 @@ function field_coverage_paths(
     progress_weight  :: Float32 = 0.15f0,
     spiral_dir       :: Float32 = 1.0f0,
     n_steps          :: Int     = 8_000,
+    entry_dilate     :: Int     = 0,
+    exit_dilate      :: Int     = 0,
 )
     println("=== Field coverage paths ===")
 
@@ -667,6 +711,9 @@ function field_coverage_paths(
     mask       = BitArray(gv .< 0)
     entry_mask = BitArray((ge .< 0) .& mask)
     exit_mask  = BitArray((gx .< 0) .& mask)
+
+    entry_dilate > 0 && (entry_mask = _dilate_mask(entry_mask, mask, entry_dilate))
+    exit_dilate  > 0 && (exit_mask  = _dilate_mask(exit_mask,  mask, exit_dilate))
 
     count(mask)       == 0 && error("Shell is empty")
     count(entry_mask) == 0 && error("Entry zone is empty inside shell")

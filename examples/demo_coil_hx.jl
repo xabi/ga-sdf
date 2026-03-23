@@ -1,27 +1,17 @@
 # ============================================================
-#  cem_coil_heat_exchanger.jl — CEM Helical Coil Heat Exchanger
+#  demo_coil_hx.jl — Helical Coil Heat Exchanger demo
 #
-#  Computational Engineering Model inspired by LEAP71 ShapeKernel.
-#  Coil geometry is *derived* from functional requirements — not chosen manually.
+#  Reference geometry: coil tube inside a cylindrical shell.
+#  Single-fluid tube side (water), shell side passive.
+#  Not a Problem/solve yet — kept as geometry reference.
 #
 #  Usage:
-#    include("cem_coil_heat_exchanger.jl")
-#    render_coil(5000, 1e-4, 50_000)      # 5 kW, 0.1 L/s, ΔP < 50 kPa
-#
-#  Standalone file — does not depend on cem_heat_exchanger.jl.
-#
-#  Dependencies:
-#    pkg> add LinearAlgebra StaticArrays Meshing GeometryBasics FileIO MeshIO
-#    pkg> add CUDA    # optional — NVIDIA GPU acceleration
-#    pkg> add Metal   # optional — Apple Silicon / AMD Mac
+#    include("demo_coil_hx.jl")
+#    render_coil(5000, 1e-4, 50_000)
 # ============================================================
 
-include(joinpath(@__DIR__, "..", "src", "voxelizer.jl"))   # → ga_sdf.jl + gpu_backend.jl
+include(joinpath(@__DIR__, "demo_cooling.jl"))   # → cem_framework → voxelizer
 
-using Meshing
-using GeometryBasics
-using FileIO
-using MeshIO
 using Printf
 
 # ─────────────────────────────────────────────────────────────
@@ -282,39 +272,7 @@ function coil_scene(params)
 end
 
 # ─────────────────────────────────────────────────────────────
-# LOCAL PIPELINE (standalone — no dependency on ga-sdf-3d.jl)
-# ─────────────────────────────────────────────────────────────
-
-function _coil_export_stl(grid, xs, ys, zs, filename::String)
-    verts, tris = isosurface(grid, MarchingCubes(iso=0.0f0), xs, ys, zs)
-    mesh = GeometryBasics.Mesh(
-        [Point3f(v...) for v in verts],
-        [TriangleFace{Int}(t...) for t in tris]
-    )
-    save(filename, mesh)
-    println("STL exported : $filename  ($(length(coordinates(mesh))) vertices, $(length(faces(mesh))) faces)")
-end
-
-function _coil_run_pipeline(scene_fn, output::String;
-                            bbox_min::Vec3, bbox_max::Vec3,
-                            resolution::Float32, use_gpu::Bool,
-                            tolerance::Float32=0f0)
-    println("\n=== SDF → Voxels → Marching Cubes → STL ===")
-    println("Volume     : $bbox_min → $bbox_max mm")
-    println("Resolution : $resolution mm")
-    tolerance != 0f0 && @printf("Tolerance  : %+.3f mm\n", tolerance)
-    t0 = time()
-    grid, xs, ys, zs = voxelize(scene_fn, bbox_min, bbox_max, resolution; use_gpu=use_gpu)
-    println("Voxelization   : $(round(time()-t0, digits=2))s")
-    tolerance != 0f0 && (grid = offset(grid, tolerance))
-    t1 = time()
-    _coil_export_stl(grid, xs, ys, zs, output)
-    println("Marching Cubes : $(round(time()-t1, digits=2))s")
-    println("Total          : $(round(time()-t0, digits=2))s")
-end
-
-# ─────────────────────────────────────────────────────────────
-# 4. CEM ENTRY POINT
+# 4. DEMO ENTRY POINT
 # ─────────────────────────────────────────────────────────────
 
 """
@@ -391,16 +349,28 @@ function render_coil(Q_W, flow_m3s, dp_max_Pa;
     println()
 
     # ── SDF → STL ──────────────────────────────────────────────
-    fn      = coil_scene(params)
-    cap_t   = params.wall_t * 4f0
+    fn       = coil_scene(params)
+    cap_t    = params.wall_t * 4f0
     stub_len = params.D_o / 2f0 * 10f0
-    Lz      = params.L_shell / 2f0 + cap_t + stub_len + 5f0
-    margin  = params.R_shell + params.nozzle_len + 5f0
+    Lz       = params.L_shell / 2f0 + cap_t + stub_len + 5f0
+    margin   = params.R_shell + params.nozzle_len + 5f0
+    bmin     = Vec3(-margin, -margin, -Lz)
+    bmax     = Vec3( margin,  margin,  Lz)
 
-    _coil_run_pipeline(fn, output;
-        bbox_min   = Vec3(-margin, -margin, -Lz),
-        bbox_max   = Vec3( margin,  margin,  Lz),
-        resolution = Float32(resolution),
-        use_gpu    = use_gpu,
-        tolerance  = Float32(tolerance_mm))
+    mkpath(dirname(output))
+    println("\n=== coil HX → $output ===")
+    @printf("  Volume     : %s → %s mm\n", bmin, bmax)
+    @printf("  Resolution : %.2f mm\n", resolution)
+    t0 = time()
+    grid, xs, ys, zs = voxelize(fn, bmin, bmax, Float32(resolution); use_gpu=use_gpu)
+    tolerance_mm != 0.0 && (grid = offset(grid, Float32(tolerance_mm)))
+    @printf("  Voxelization : %.2fs\n", time()-t0)
+    t1 = time()
+    verts, tris = isosurface(grid, MarchingCubes(iso=0.0f0), xs, ys, zs)
+    mesh = GeometryBasics.Mesh(
+        [Point3f(v...) for v in verts],
+        [TriangleFace{Int}(t...) for t in tris])
+    save(output, mesh)
+    @printf("  STL          : %s  (%d faces, %.2fs)\n",
+            output, length(faces(mesh)), time()-t1)
 end
