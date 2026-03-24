@@ -2,30 +2,33 @@
 #  topopt/topopt.jl — Module d'optimisation topologique SIMP
 # ============================================================
 #
-#  Optimisation topologique sur grille voxel hexaédrique.
-#  Méthode : SIMP (Solid Isotropic Material with Penalization)
-#  Mise à jour : OC (Optimality Criteria) avec bisection
-#  Filtre : filtre de densité spatial (évite le damier)
+#  Méthode  : SIMP (Solid Isotropic Material with Penalization)
+#  Mise à jour : OC (Optimality Criteria) + bisection
+#  FEM      : Ferrite.jl — éléments Q1 hexaédriques, Gauss 2×2×2
+#  Filtre   : filtre de densité spatial (évite le damier)
 #
-#  Physiques supportées :
-#    :mechanical  — minimisation de la compliance (raideur max)
-#    :thermal     — minimisation de la compliance thermique (conductivité max)
+#  Physiques : :mechanical (compliance min) | :thermal (conductivité max)
 #
-#  Usage rapide (cantilever 3D mécanique) :
+#  ── Usage rapide (cantilever 3D mécanique) ──────────────────
 #
-#    m  = TopOptMesh(60, 20, 4)
-#    pr = SIMPParams(volfrac=0.3, rmin=2.0)
+#    m    = TopOptMesh(60, 20, 4)
+#    pr   = SIMPParams(volfrac=0.3, rmin=2.0)
+#    grid = ferrite_grid(m)
+#    dh   = setup_dofhandler(pr, grid)
 #
-#    dpn = 3  # mécanique
-#    fixed = face_dofs(m, :x0, dpn)
-#    load_node = node_id(m, m.nx, m.ny÷2, m.nz÷2)
-#    load_dofs   = [3*load_node - 1]   # force en y
-#    load_values = [-1.0]
+#    ch = ConstraintHandler(dh)
+#    add!(ch, Dirichlet(:u, getfacetset(grid, "left"), (x,t) -> zeros(3)))
+#    close!(ch); update!(ch, 0.0)
 #
-#    result = simp_solve(pr, m, fixed, load_dofs, load_values)
+#    f = zeros(ndofs(dh))
+#    f[3 * node_id(m, m.nx, m.ny÷2, m.nz÷2) - 1] = -1.0
+#
+#    result = simp_solve(pr, m, ch, f)
 #    write_vtk(result, "cantilever.vtk")
-#    sdf = density_to_sdf(result)
+#    sdf    = density_to_sdf(result)
 # ============================================================
+
+using Ferrite
 
 include("params.jl")
 include("mesh.jl")

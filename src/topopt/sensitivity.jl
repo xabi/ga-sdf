@@ -1,66 +1,47 @@
 # ============================================================
-#  topopt/sensitivity.jl — Sensibilités dC/dρ
+#  topopt/sensitivity.jl — Sensibilités dC/dρ (via Ferrite)
 # ============================================================
 #
-#  Pour un problème auto-adjoint (mécanique ou thermique) :
+#  Problème auto-adjoint (mécanique ou thermique) :
 #
-#    C  = uᵀ K u  =  fᵀ u
-#    dC/dρₑ = -uₑᵀ dKₑ/dρₑ uₑ
-#           = -p · ρₑ^(p-1) · (E0-Emin) · uₑᵀ ke0 uₑ     [mécanique]
-#           = -p · ρₑ^(p-1) · (κ0-κmin) · uₑᵀ ke0 uₑ     [thermique]
+#    dC/dρₑ = -material_derivative(pr, ρₑ) · uₑᵀ k₀ uₑ
 #
-#  Le facteur de matériau est absorbé dans `material_derivative`,
-#  donc :  dC/dρₑ = -material_derivative(pr, ρₑ) · uₑᵀ ke0 uₑ
+#  où k₀ est la matrice élémentaire unitaire (E=1 ou κ=1),
+#  identique pour tous les éléments sur grille régulière.
 # ============================================================
 
 """
-    compute_sensitivity(pr, m, ρ, u, ke0) -> dc::Vector{Float64}
+    compute_sensitivity(pr, dh, cv, ρ, u) -> dc::Vector{Float64}
 
-Calcule les sensibilités dC/dρₑ pour chaque élément.
+Calcule les sensibilités dC/dρₑ pour chaque élément via CellIterator Ferrite.
 
 # Arguments
 - `pr`  : SIMPParams
-- `m`   : TopOptMesh
-- `ρ`   : densités élémentaires (longueur nelems)
-- `u`   : vecteur solution global (déplacements ou températures)
-- `ke0` : matrice élémentaire unitaire (E=1 ou κ=1)
+- `dh`  : DofHandler Ferrite (fermé)
+- `cv`  : CellValues (reinit! appelé en interne)
+- `ρ`   : densités élémentaires (longueur = getncells)
+- `u`   : vecteur solution global
 
 # Retourne
-- `dc[e]` = dC/dρₑ < 0  (la compliance diminue quand on ajoute de la matière)
+`dc[e]` = dC/dρₑ < 0
 """
-function compute_sensitivity(pr::SIMPParams, m::TopOptMesh,
-                             ρ::Vector{Float64}, u::Vector{Float64},
-                             ke0::Matrix{Float64})
-    ne   = nelems(m)
-    dpn  = pr.physics === :mechanical ? 3 : 1
-    edof = dpn * 8
-    dc   = zeros(Float64, ne)
+function compute_sensitivity(pr::SIMPParams, dh::DofHandler,
+                              cv::CellValues, ρ::Vector{Float64},
+                              u::Vector{Float64})
+    ne  = getncells(dh.grid)
+    dc  = zeros(Float64, ne)
 
-    for ke_idx in 1:m.nz, je_idx in 1:m.ny, ie_idx in 1:m.nx
-        e     = elem_index(m, ie_idx, je_idx, ke_idx)
-        nodes = elem_nodes(m, ie_idx, je_idx, ke_idx)
+    # Matrice unitaire identique pour tous les éléments (grille régulière)
+    # On la calcule sur le premier élément
+    first_cell = first(CellIterator(dh))
+    reinit!(cv, first_cell)
+    ke0 = element_stiffness_unit(cv, pr)
 
-        # Extraire les dof locaux ue
-        ue = MVector{24,Float64}(undef)
-        if dpn == 3
-            for i in 1:8
-                n = nodes[i]
-                ue[3i-2] = u[3n-2]
-                ue[3i-1] = u[3n-1]
-                ue[3i  ] = u[3n  ]
-            end
-        else
-            for i in 1:8
-                ue[i] = u[nodes[i]]
-            end
-        end
-
-        # uₑᵀ ke0 uₑ  (scalaire)
-        ue_v  = SVector{24,Float64}(ue)
-        uke   = ke0 * Vector(ue_v[1:edof])
-        inner = dot(ue_v[1:edof], uke)
-
-        dc[e] = -material_derivative(pr, ρ[e]) * inner
+    for (e, cell) in enumerate(CellIterator(dh))
+        reinit!(cv, cell)
+        dofs = celldofs(cell)
+        ue   = u[dofs]
+        dc[e] = -material_derivative(pr, ρ[e]) * dot(ue, ke0 * ue)
     end
 
     dc

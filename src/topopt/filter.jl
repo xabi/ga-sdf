@@ -2,52 +2,54 @@
 #  topopt/filter.jl — Filtre spatial de densité
 # ============================================================
 #
-#  Le filtre de densité remplace chaque ρₑ par une moyenne
-#  pondérée des éléments voisins dans un rayon rmin :
+#    ρ̃ₑ = Σⱼ Hₑⱼ ρⱼ / Σⱼ Hₑⱼ,  Hₑⱼ = max(0, rmin - ‖cₑ - cⱼ‖)
 #
-#    ρ̃ₑ = Σⱼ Hₑⱼ ρⱼ / Σⱼ Hₑⱼ
-#
-#  avec  Hₑⱼ = max(0, rmin - ‖cₑ - cⱼ‖)
-#
-#  La matrice H est creuse et calculée une fois avant la boucle.
-#  Les sensibilités sont filtrées par la règle de dérivation en chaîne :
-#
-#    d̃c/dρₑ = Σⱼ Hⱼₑ · dc[j] / Σₖ Hⱼₖ
-#           = Hᵀ (dc / row_sums(H))
+#  H est calculée une fois avant la boucle. Les sensibilités sont
+#  filtrées par la règle de dérivation en chaîne (transposée de H).
 # ============================================================
 
 """
     build_filter(m::TopOptMesh, rmin::Float64) -> (H, Hs)
 
-Précalcule la matrice de filtre H (sparse) et les sommes de lignes Hs.
+Précalcule la matrice de filtre H (sparse, ne×ne) et les sommes Hs.
 
-- `H[e, j]`  = max(0, rmin - ‖cₑ - cⱼ‖)
-- `Hs[e]`    = Σⱼ H[e,j]   (normalisation)
-
-Seuls les éléments dans un rayon rmin sont inclus (fenêtre de recherche
-≤ ceil(rmin) éléments dans chaque direction).
+Les centres des éléments sont calculés analytiquement depuis `m`
+en supposant l'ordre lexicographique de Ferrite (ix fastest).
 """
 function build_filter(m::TopOptMesh, rmin::Float64)
-    ne    = nelems(m)
-    rows  = Int[]
-    cols  = Int[]
-    vals  = Float64[]
+    ne   = nelems(m)
+    rows = Int[]
+    cols = Int[]
+    vals = Float64[]
 
-    # rayon en nombre d'éléments (par dimension)
-    rx = ceil(Int, rmin - 1)
-    ry = ceil(Int, rmin - 1)
-    rz = ceil(Int, rmin - 1)
+    # Rayon de recherche en nombre d'éléments
+    rx = ceil(Int, rmin)
+    ry = ceil(Int, rmin)
+    rz = ceil(Int, rmin)
 
-    for ke_e in 1:m.nz, je_e in 1:m.ny, ie_e in 1:m.nx
-        e  = elem_index(m, ie_e, je_e, ke_e)
-        cx, cy, cz = elem_center(m, ie_e, je_e, ke_e)
+    # Centre de l'élément d'index linéaire e (ordre Ferrite = ix fastest)
+    center = function(e::Int)
+        e1 = e - 1
+        ix = e1 % m.nx
+        iy = (e1 ÷ m.nx) % m.ny
+        iz = e1 ÷ (m.nx * m.ny)
+        ((ix + 0.5) * m.hx, (iy + 0.5) * m.hy, (iz + 0.5) * m.hz)
+    end
 
-        for ke_j in max(1,ke_e-rz):min(m.nz,ke_e+rz),
-            je_j in max(1,je_e-ry):min(m.ny,je_e+ry),
-            ie_j in max(1,ie_e-rx):min(m.nx,ie_e+rx)
+    for e in 1:ne
+        cx, cy, cz = center(e)
 
-            j  = elem_index(m, ie_j, je_j, ke_j)
-            jx, jy, jz = elem_center(m, ie_j, je_j, ke_j)
+        e1 = e - 1
+        ie = e1 % m.nx
+        je = (e1 ÷ m.nx) % m.ny
+        ke = e1 ÷ (m.nx * m.ny)
+
+        for kj in max(0,ke-rz):min(m.nz-1,ke+rz),
+            jj in max(0,je-ry):min(m.ny-1,je+ry),
+            ij in max(0,ie-rx):min(m.nx-1,ie+rx)
+
+            j  = ij + m.nx*jj + m.nx*m.ny*kj + 1
+            jx, jy, jz = center(j)
 
             dist = sqrt((cx-jx)^2 + (cy-jy)^2 + (cz-jz)^2)
             h    = rmin - dist
@@ -60,26 +62,23 @@ function build_filter(m::TopOptMesh, rmin::Float64)
     end
 
     H  = sparse(rows, cols, vals, ne, ne)
-    Hs = vec(sum(H; dims=2))   # somme de chaque ligne
-
+    Hs = vec(sum(H; dims=2))
     return H, Hs
 end
 
 """
     apply_filter!(ρ_filt, dc_filt, ρ, dc, H, Hs)
 
-Applique le filtre spatial en place :
-- `ρ_filt[e]  = Σⱼ H[e,j] ρ[j] / Hs[e]`
-- `dc_filt[e] = Σⱼ H[j,e] dc[j] / Hs[j]`  (transposé pour les sensibilités)
+Applique le filtre :
+- `ρ_filt  = H ρ / Hs`
+- `dc_filt = Hᵀ (dc / Hs)`  (transposé pour les sensibilités)
 """
 function apply_filter!(ρ_filt::Vector{Float64}, dc_filt::Vector{Float64},
                        ρ::Vector{Float64}, dc::Vector{Float64},
                        H::SparseMatrixCSC{Float64}, Hs::Vector{Float64})
-    # Filtrage densité : ρ̃ = H ρ / Hs
     mul!(ρ_filt, H, ρ)
     ρ_filt ./= Hs
 
-    # Filtrage sensibilités : d̃c = Hᵀ (dc / Hs)
     dc_norm = dc ./ Hs
     mul!(dc_filt, H', dc_norm)
 end

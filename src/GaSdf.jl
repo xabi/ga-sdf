@@ -147,13 +147,14 @@ export size_aerospike, aerospike_spike_body_sdf, spike_setup
 
 # TopOpt
 export SIMPParams, TopOptMesh, TopOptResult
-export nelems, nnodes, node_id, elem_nodes, elem_index, elem_ijk, elem_center
-export ke_unit, ke_thermal, ke_mechanical, elasticity_tensor
-export assemble_K, apply_dirichlet!
+export nelems, nnodes_mesh, node_id
+export ferrite_grid, setup_dofhandler
+export make_cellvalues, element_stiffness, element_stiffness_unit
+export assemble_global_K!
 export compute_sensitivity, compliance
 export build_filter, apply_filter!
 export oc_update!, density_change
-export simp_solve, face_dofs, node_dofs
+export simp_solve, cell_centers
 export density_to_sdf, density_as_modulation, write_vtk
 
 end # module GaSdf
