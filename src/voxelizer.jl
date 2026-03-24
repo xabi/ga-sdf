@@ -119,6 +119,56 @@ function carve_sdf!(solid_grid::Array{Float32,3}, xs, ys, zs,
 end
 
 """
+    carve_path!(grid, xs, ys, zs, paths, profile, r_bound; up, fixed_up)
+
+Efficient path-first carving: iterate over frames and only touch voxels within
+`r_bound` of each frame centre.  O(n_frames × (r_bound/dx)³) vs the O(n_voxels
+× n_frames) cost of evaluating a sweep SDF over the full grid.
+
+For each frame M:
+  - transform voxel to local frame: p_l = motor_to_local(M, p)
+  - carve if profile(p_l[1], p_l[2]) < 0
+
+`profile` is any 2D SDF (x,y)->Float32 (e.g. `profile_figure8`, `profile_circle`).
+`r_bound` must be an upper bound on the profile radius (used to size the AABB).
+"""
+function carve_path!(solid_grid::Array{Float32,3}, xs, ys, zs,
+                     paths::Vector{Vector{Vec3}}, profile, r_bound::Float32;
+                     up::Vec3 = Vec3(0f0, 0f0, 1f0),
+                     fixed_up::Bool = false)
+    nx, ny, nz = size(solid_grid)
+    dx = Float32(xs[2] - xs[1])
+    dy = Float32(ys[2] - ys[1])
+    dz = Float32(zs[2] - zs[1])
+    pad_i = ceil(Int, r_bound / dx) + 1
+    pad_j = ceil(Int, r_bound / dy) + 1
+    pad_k = ceil(Int, r_bound / dz) + 1
+
+    for path in paths
+        length(path) < 2 && continue
+        F = Frames(path; up=up, fixed_up=fixed_up)
+        for M in F.motors
+            c = M.t
+            ci = clamp(round(Int, (c[1] - xs[1]) / dx) + 1, 1, nx)
+            cj = clamp(round(Int, (c[2] - ys[1]) / dy) + 1, 1, ny)
+            ck = clamp(round(Int, (c[3] - zs[1]) / dz) + 1, 1, nz)
+            i0 = max(1, ci - pad_i);  i1 = min(nx, ci + pad_i)
+            j0 = max(1, cj - pad_j);  j1 = min(ny, cj + pad_j)
+            k0 = max(1, ck - pad_k);  k1 = min(nz, ck + pad_k)
+            for kk in k0:k1, jj in j0:j1, ii in i0:i1
+                @inbounds solid_grid[ii, jj, kk] >= 0f0 && continue
+                p   = Vec3(xs[ii], ys[jj], zs[kk])
+                p_l = motor_to_local(M, p)
+                val = Float32(profile(p_l[1], p_l[2]))
+                if val < 0f0
+                    @inbounds solid_grid[ii, jj, kk] = max(solid_grid[ii, jj, kk], -val)
+                end
+            end
+        end
+    end
+end
+
+"""
     port_connectors(ports, solid_sdf, r_mm; step=nothing, max_steps=60)
 
 For each port (a point inside the solid), march along ∇solid_sdf until outside,

@@ -1464,23 +1464,26 @@ end
 # ─────────────────────────────────────────────────────────────
 
 """
-    channels_sdf(paths, profile; up) -> Function (p::Vec3 -> Float32)
-    channels_sdf(paths, radius)      -> Function (p::Vec3 -> Float32)
+    channels_sdf(paths, profile; up, fixed_up) -> Function (p::Vec3 -> Float32)
+    channels_sdf(paths, radius)                -> Function (p::Vec3 -> Float32)
 
 Build a SDF for all channels: union of `sdf_sweep` along each polyline.
 
-- `profile` : any 2D profile `(x,y) -> Float32` (e.g. `profile_circle`, `profile_figure8`)
-- `radius`  : shorthand for `profile_circle(radius)`
-- `up`      : hint vector for frame orientation (default Z)
+- `profile`   : any 2D profile `(x,y) -> Float32` (e.g. `profile_circle`, `profile_figure8`)
+- `radius`    : shorthand for `profile_circle(radius)`
+- `up`        : hint vector for frame orientation (default Z)
+- `fixed_up`  : if `true`, rebuild each frame from scratch using `up` (look-at style).
+                Use for helical paths where parallel transport would rotate the cross-section.
 """
 function channels_sdf(paths::Vector{Vector{Vec3}}, profile;
-                      up::Vec3=Vec3(0f0, 0f0, 1f0))
+                      up::Vec3=Vec3(0f0, 0f0, 1f0),
+                      fixed_up::Bool=false)
     valid = filter(path -> length(path) >= 2, paths)
     if length(valid) < length(paths)
         @warn "channels_sdf: $(length(paths) - length(valid)) path(s) with < 2 points dropped"
     end
     isempty(valid) && error("channels_sdf: no valid paths (all have < 2 points)")
-    fns = [(p -> sdf_sweep(p, Frames(path; up=up), profile)) for path in valid]
+    fns = [(p -> sdf_sweep(p, Frames(path; up=up, fixed_up=fixed_up), profile)) for path in valid]
     return p -> mapreduce(f -> f(p), sdf_union, fns)
 end
 

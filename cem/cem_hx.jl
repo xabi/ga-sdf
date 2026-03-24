@@ -62,6 +62,16 @@ struct HeatExchangerProblem <: CEMProblem
     wall_margin_mm  :: Float64
     progress_weight :: Float32
     spiral_dir      :: Float32
+    # Pitch multiplier: actual pitch = pitch_factor × D_outer per revolution.
+    # 1.0 = one tube diameter per turn (minimum, may cause crossings due to numerical drift).
+    # 1.5 = safe default. Increase if tubes still cross.
+    pitch_factor    :: Float64
+    # Optional: SDF of the lateral heat-exchange surface only (positive inside,
+    # zero on surface, negative outside).  When provided, path planning uses this
+    # instead of `solid` so that flat cap regions are excluded from the shell —
+    # same approach as spike_hot = -spike_sdf in the aerospike CEM.
+    # Example for a cylinder of radius R: p -> R - sqrt(p[1]^2 + p[2]^2)
+    lateral_sdf     :: Any
 end
 
 function HeatExchangerProblem(
@@ -81,14 +91,17 @@ function HeatExchangerProblem(
         n_channels      :: Int     = 1,
         wall_margin_mm  :: Float64 = 1.0,
         progress_weight :: Float32 = 0.15f0,
-        spiral_dir      :: Float32 = 1.0f0)
+        spiral_dir      :: Float32 = 1.0f0,
+        pitch_factor    :: Float64 = 2.3,
+        lateral_sdf            = nothing)
     HeatExchangerProblem(Q_W,
         fluid_hot, T_hot_in, dp_max_hot,
         fluid_cold, T_cold_in, dp_max_cold,
         k_wall, solid, entry_sdf, exit_sdf,
         bbox_min, bbox_max,
         r_lobe, w_wall, wall_t, resolution,
-        n_channels, wall_margin_mm, progress_weight, spiral_dir)
+        n_channels, wall_margin_mm, progress_weight, spiral_dir,
+        pitch_factor, lateral_sdf)
 end
 
 # ─────────────────────────────────────────────────────────────
@@ -196,40 +209,58 @@ function solve(prob::HeatExchangerProblem; verbose::Bool=true)
     D_outer_mm = 2.0 * (prob.r_lobe + prob.wall_t)
 
     # ── Field coverage paths ───────────────────────────────────
-    # Shift hot_sdf so its zero is exactly at channel_depth inside the solid.
-    # channel_depth accounts for the full figure-8 lobe extent in the worst case
-    # (lobe offset r_lobe+w_wall + outer radius r_lobe+wall_t + user margin).
+    # channel_depth: distance from the hot surface to the channel centre-line.
+    # Accounts for the full figure-8 lobe extent + user margin.
     _channel_depth = Float32(2 * prob.r_lobe + prob.w_wall + prob.wall_t + prob.wall_margin_mm)
-    hot_sdf = let s=prob.solid, cd=_channel_depth; p -> -Float32(s(p)) - cd end
 
-    # Expand entry/exit zones inward by channel_depth so they intersect the shell.
+    # hot_sdf convention (same as spike_hot = -spike_sdf):
+    #   hot_sdf(p) > 0  inside the wall material (channel side)
+    #   hot_sdf(p) = 0  on the hot surface
+    #   hot_sdf(p) < 0  outside (gas / ambient)
+    # Using lateral_sdf when provided excludes flat cap regions from the shell,
+    # matching the spike approach and giving a much smaller Laplace system.
+    hot_sdf = if prob.lateral_sdf !== nothing
+        let l=prob.lateral_sdf; p -> Float32(l(p)) end
+    else
+        let s=prob.solid; p -> -Float32(s(p)) end
+    end
+
+    # Expand entry/exit zones inward so they intersect the lateral shell.
     _expand = _channel_depth + Float32(D_outer_mm) * 0.6f0
     _entry_adj = let e=prob.entry_sdf, d=_expand; p -> Float32(e(p)) - d end
     _exit_adj  = let e=prob.exit_sdf,  d=_expand; p -> Float32(e(p)) - d end
 
+    # Estimate n_steps: one spiral covers L_cyl / D_outer turns, each 2π·r long.
+    # Add 30% margin and divide by n_channels (parallel paths share the load).
+    _r_path  = Float32(min(prob.bbox_max[1], prob.bbox_max[2])) - 2f0 - _channel_depth
+    _L_cyl   = Float32(prob.bbox_max[3] - prob.bbox_min[3]) - 2f0 * _channel_depth
+    _n_steps = max(10_000,
+                   ceil(Int, 1.5f0 * (_L_cyl / Float32(D_outer_mm)) *
+                             (2f0 * π * _r_path) /
+                             (prob.resolution * 0.4f0)))
+
     paths = field_coverage_paths(
         hot_sdf, _entry_adj, _exit_adj, prob.n_channels;
-        channel_depth   = 0f0,
+        channel_depth   = _channel_depth,
         channel_d       = Float32(D_outer_mm),
         bbox_min        = prob.bbox_min,
         bbox_max        = prob.bbox_max,
         resolution      = prob.resolution,
         solid_sdf       = prob.solid,
-        progress_weight = let D=Float32(D_outer_mm)
-            p -> D / (2f0 * π * max(sqrt(p[1]^2 + p[2]^2), D))
+        progress_weight = let D=Float32(D_outer_mm), f=Float32(prob.pitch_factor)
+            p -> f * D / (2f0 * π * max(sqrt(p[1]^2 + p[2]^2), D))
         end,
-        spiral_dir      = prob.spiral_dir)
+        spiral_dir      = prob.spiral_dir,
+        n_steps         = _n_steps)
 
     # ── Path length ────────────────────────────────────────────
     L_mm = sum(_path_length_mm(p) for p in paths)
     L_m  = L_mm * 1e-3
 
     # ── SDFs — one Frames per layer, unioned ───────────────────
-    frames_list = [Frames(p) for p in paths]
-
     _r, _w, _t = Float32(r), Float32(w), Float32(t)
-    sdf_tube   = channels_sdf(paths, profile_figure8(_r, 2f0*_w))
-    sdf_carved = let solid=prob.solid, ch=channels_sdf(paths, profile_figure8(_r + _t, 2f0*_w))
+    sdf_tube   = channels_sdf(paths, profile_figure8(_r, 2f0*_w);   fixed_up=true)
+    sdf_carved = let solid=prob.solid, ch=channels_sdf(paths, profile_figure8(_r + _t, 2f0*_w); fixed_up=true)
         p::Vec3 -> sdf_subtract(solid(p), ch(p))
     end
 
@@ -326,8 +357,9 @@ function render_hx(sol::HeatExchangerSolution;
     _r = Float32(p.r_lobe)
     _w = Float32(p.w_wall)
     _t = Float32(p.wall_t)
-    tube_outer = channels_sdf(sol.paths, profile_figure8(_r + _t, 2f0*_w))
-    carve_sdf!(grid, xs, ys, zs, tube_outer, sol.bbox_min, sol.bbox_max)
+    _profile  = profile_figure8(_r + _t, 2f0*_w)
+    _r_bound  = 2f0*(_r + _t) + Float32(p.w_wall)   # bounding radius of figure-8
+    carve_path!(grid, xs, ys, zs, sol.paths, _profile, _r_bound; fixed_up=true)
 
     t_vox = round(time()-t0, digits=2)
     verts, tris = isosurface(grid, MarchingCubes(iso=0.0f0), xs, ys, zs)

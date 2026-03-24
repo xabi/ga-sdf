@@ -909,37 +909,53 @@ GA-native replacement for `sdf_revolve(p, fn, f::LocalFrame)`.
     sdf_revolve(motor_to_local(M, p), fn)
 
 """
-    Frames(pts; up)
+    Frames(pts; up, fixed_up)
 
-Build a sequence of LocalFrames along polyline `pts` using parallel
-transport. The initial up-hint orients the first frame; subsequent
-frames are rotated minimally to follow the tangent (no twist).
+Build a sequence of LocalFrames along polyline `pts`.
+
+- `up` : world up-hint vector
+- `fixed_up=false` : parallel transport — first frame uses `up`, subsequent frames
+  rotate minimally to follow the tangent (no local twist, but accumulates global
+  rotation on closed loops such as helices).
+- `fixed_up=true` : look-at at every frame — each frame is built from scratch via
+  `Motor(pts[i], tangent, up)`. The cross-section never rotates relative to the
+  world regardless of path curvature. Use this for helical sweeps.
 
   F = Frames(waypoints)
   F = Frames(waypoints; up=Vec3(0,1,0))
+  F = Frames(waypoints; up=Vec3(0,0,1), fixed_up=true)  # helix-safe
 """
-function Frames(pts::Vector{Vec3}; up::Vec3=Vec3(0f0, 0f0, 1f0))
+function Frames(pts::Vector{Vec3}; up::Vec3=Vec3(0f0, 0f0, 1f0), fixed_up::Bool=false)
     n = length(pts)
     n < 2 && error("Frames requires at least 2 points")
 
     motors = Vector{Motor}(undef, n)
 
-    # First motor: align e3 → first tangent, orient laterals with up-hint
-    ez0       = normalize(pts[2] - pts[1])
-    motors[1] = Motor(pts[1], ez0, up)
+    if fixed_up
+        # Look-at at every frame: cross-section orientation fixed relative to world.
+        for i in 1:(n - 1)
+            ez_i      = normalize(pts[i+1] - pts[i])
+            motors[i] = Motor(pts[i], ez_i, up)
+        end
+        motors[n] = Motor(pts[n], normalize(pts[n] - pts[n-1]), up)
+    else
+        # First motor: align e3 → first tangent, orient laterals with up-hint
+        ez0       = normalize(pts[2] - pts[1])
+        motors[1] = Motor(pts[1], ez0, up)
 
-    # Parallel transport as motor composition:
-    #   M_{i}.r = R_align(prev_ez → next_ez) * M_{i-1}.r
-    # The lateral axes (ex, ey) are dragged automatically — no cross-product needed.
-    for i in 2:(n - 1)
-        ez_next   = normalize(pts[i+1] - pts[i])
-        ez_prev   = apply_rotor(motors[i-1].r, Vec3(0f0, 0f0, 1f0))
-        R_align   = _align_rotor(ez_prev, ez_next)
-        motors[i] = Motor(R_align * motors[i-1].r, pts[i])
+        # Parallel transport as motor composition:
+        #   M_{i}.r = R_align(prev_ez → next_ez) * M_{i-1}.r
+        # The lateral axes (ex, ey) are dragged automatically — no cross-product needed.
+        for i in 2:(n - 1)
+            ez_next   = normalize(pts[i+1] - pts[i])
+            ez_prev   = apply_rotor(motors[i-1].r, Vec3(0f0, 0f0, 1f0))
+            R_align   = _align_rotor(ez_prev, ez_next)
+            motors[i] = Motor(R_align * motors[i-1].r, pts[i])
+        end
+
+        # Last motor: same rotation as second-to-last, position at end
+        motors[n] = Motor(motors[n-1].r, pts[n])
     end
-
-    # Last motor: same rotation as second-to-last, position at end
-    motors[n] = Motor(motors[n-1].r, pts[n])
 
     total = sum(norm(pts[i+1] - pts[i]) for i in 1:(n-1))
     Frames(motors, total)

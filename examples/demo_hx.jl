@@ -38,6 +38,7 @@ function demo_hx_size(;
         fluid(:lox),  90.0, Float64(dp_max_cold),
         Float64(k_wall);
         solid           = p -> sdf_cylinder(p, R, Lh),
+        lateral_sdf     = let R=R; p -> R - sqrt(p[1]^2 + p[2]^2) end,
         entry_sdf       = p -> _slab(p, -Lh, 2f0),
         exit_sdf        = p -> _slab(p,  Lh, 2f0),
         bbox_min        = Vec3(-R - 2f0, -R - 2f0, -Lh - 2f0),
@@ -59,12 +60,13 @@ function demo_hx_cylinder(;
         dp_max_hot      = 50_000.0,
         dp_max_cold     = 30_000.0,
         k_wall          = 16.0,
-        R_mm            = 30.0,
-        L_mm            = 80.0,
+        R_mm            = 50.0,
+        L_mm            = 120.0,
         r_lobe          = 2.5,
         w_wall          = 0.4,
         wall_t          = 0.5,
-        resolution      = 0.5f0,
+        resolution      = 1.0f0,   # path planning resolution
+        render_res      = 0.5f0,   # STL render resolution
         n_channels      = 1,
         progress_weight = 0.15f0)
 
@@ -75,6 +77,7 @@ function demo_hx_cylinder(;
         fluid(:lox),  90.0, Float64(dp_max_cold),
         Float64(k_wall);
         solid           = p -> sdf_cylinder(p, R, Lh),
+        lateral_sdf     = let R=R; p -> R - sqrt(p[1]^2 + p[2]^2) end,
         entry_sdf       = p -> _slab(p, -Lh, 2f0),
         exit_sdf        = p -> _slab(p,  Lh, 2f0),
         bbox_min        = Vec3(-R - 2f0, -R - 2f0, -Lh - 2f0),
@@ -86,7 +89,7 @@ function demo_hx_cylinder(;
         n_channels      = n_channels,
         progress_weight = Float32(progress_weight)))
     println(sol)
-    render_hx(sol; prefix="hx_cyl", output_dir=OUTPUT_DIR_HX)
+    render_hx(sol; prefix="hx_cyl", resolution=render_res, output_dir=OUTPUT_DIR_HX)
     return sol
 end
 
@@ -115,6 +118,10 @@ function demo_hx_annular(;
         Float64(k_wall);
         solid           = p -> sdf_subtract(sdf_cylinder(p, Ro, Lh),
                                             sdf_cylinder(p, Ri, Lh + 1f0)),
+        lateral_sdf     = let Ro=Ro, Ri=Ri
+                              p -> min(Ro - sqrt(p[1]^2 + p[2]^2),
+                                       sqrt(p[1]^2 + p[2]^2) - Ri)
+                          end,
         entry_sdf       = p -> _slab(p, -Lh, 2f0),
         exit_sdf        = p -> _slab(p,  Lh, 2f0),
         bbox_min        = Vec3(-Ro - 2f0, -Ro - 2f0, -Lh - 2f0),
