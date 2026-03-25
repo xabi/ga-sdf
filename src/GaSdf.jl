@@ -38,6 +38,7 @@ include("harmonic_paths.jl")
 include("surface_paths.jl")
 include("manifold_routing.jl")
 include(joinpath("physics", "physics.jl"))
+include(joinpath("topopt", "topopt.jl"))
 include(joinpath("..", "cem", "cem_framework.jl"))
 include(joinpath("..", "cem", "cem_hx.jl"))
 include(joinpath("..", "cem", "cem_aerospike.jl"))
@@ -143,5 +144,17 @@ export render_hx
 
 # CEM Aerospike
 export size_aerospike, aerospike_spike_body_sdf, spike_setup
+
+# TopOpt
+export SIMPParams, TopOptMesh, TopOptResult
+export nelems, nnodes_mesh, node_id
+export ferrite_grid, setup_dofhandler
+export make_cellvalues, element_stiffness, element_stiffness_unit
+export assemble_global_K!
+export compute_sensitivity, compliance
+export build_filter, apply_filter!
+export oc_update!, density_change
+export simp_solve, cell_centers
+export density_to_sdf, density_as_modulation, write_vtk
 
 end # module GaSdf

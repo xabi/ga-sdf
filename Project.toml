@@ -4,6 +4,7 @@ version = "0.1.0"
 
 [deps]
 CUDA = "052768ef-5323-5732-b1bb-66c8b64840ba"
+Ferrite = "c7049c09-2f09-4a1b-9ba2-e470dc7168c0"
 FileIO = "5789e2e9-d7fb-5bc7-8068-2c6fae9b9549"
 GeometryBasics = "5c1252a2-5f33-56bf-86c9-59e7332b4326"
 LanguageServer = "2b0e0bc5-e4fd-59b4-8912-456d1b03d8d7"
