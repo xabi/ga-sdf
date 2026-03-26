@@ -72,6 +72,10 @@ struct HeatExchangerProblem <: CEMProblem
     # same approach as spike_hot = -spike_sdf in the aerospike CEM.
     # Example for a cylinder of radius R: p -> R - sqrt(p[1]^2 + p[2]^2)
     lateral_sdf     :: Any
+    # Concentric layers: n_layers=1 is a single spiral shell, n_layers=2 adds a
+    # second spiral nested inside at depth D_outer + layer_gap_mm, etc.
+    n_layers        :: Int
+    layer_gap_mm    :: Float64   # wall thickness between consecutive layers [mm]
 end
 
 function HeatExchangerProblem(
@@ -93,7 +97,9 @@ function HeatExchangerProblem(
         progress_weight :: Float32 = 0.15f0,
         spiral_dir      :: Float32 = 1.0f0,
         pitch_factor    :: Float64 = 2.3,
-        lateral_sdf            = nothing)
+        lateral_sdf            = nothing,
+        n_layers        :: Int     = 1,
+        layer_gap_mm    :: Float64 = 0.5)
     HeatExchangerProblem(Q_W,
         fluid_hot, T_hot_in, dp_max_hot,
         fluid_cold, T_cold_in, dp_max_cold,
@@ -101,7 +107,8 @@ function HeatExchangerProblem(
         bbox_min, bbox_max,
         r_lobe, w_wall, wall_t, resolution,
         n_channels, wall_margin_mm, progress_weight, spiral_dir,
-        pitch_factor, lateral_sdf)
+        pitch_factor, lateral_sdf,
+        Int(n_layers), Float64(layer_gap_mm))
 end
 
 # ─────────────────────────────────────────────────────────────
@@ -110,7 +117,9 @@ end
 
 struct HeatExchangerSolution <: CEMSolution
     problem      :: HeatExchangerProblem
-    paths        :: Vector{Vector{Vec3}}   # one Vec3[] per depth layer, same tube in series
+    paths        :: Vector{Vector{Vec3}}   # full path through all layers (for thermal sizing)
+    paths_layer  :: Vector{Vector{Vec3}}   # layer sections only — bridge removed (for figure-8 carving)
+    bridge_paths :: Vector{Vector{Vec3}}   # 2 circular Hermite splines per bridge (hot + cold lobe)
     # Thermal
     Q_W          :: Float64   # achieved [W]
     Q_target     :: Float64   # requested [W]
@@ -142,6 +151,20 @@ struct HeatExchangerSolution <: CEMSolution
     bbox_max     :: Vec3
     resolution   :: Float32
 end
+
+# ── Protocole CEM ────────────────────────────────────────────────────────────
+# sdf_carved = solid body minus channel envelope (wall material restant)
+# sdf_tube   = inner channel (figure-8, lobe interne seulement)
+geometry_sdf(s::HeatExchangerSolution)    = s.sdf_carved
+remaining_solid(s::HeatExchangerSolution) = s.sdf_carved
+base_solid(s::HeatExchangerSolution)      = s.problem.solid
+bbox(s::HeatExchangerSolution)            = (s.bbox_min, s.bbox_max)
+physics(s::HeatExchangerSolution)         = (
+    Q_W    = s.Q_W,    Q_target = s.Q_target, ε    = s.ε,
+    LMTD   = s.LMTD,  NTU      = s.NTU,
+    h_hot  = s.h_hot,  h_cold  = s.h_cold,
+    dp_hot = s.dp_hot, dp_cold = s.dp_cold,
+    L_mm   = s.L_mm,   D_outer_mm = s.D_outer_mm)
 
 function Base.show(io::IO, sol::HeatExchangerSolution)
     p = sol.problem
@@ -198,6 +221,62 @@ function _path_length_mm(path::Vector{Vec3})
 end
 
 # ─────────────────────────────────────────────────────────────
+# BRIDGE SPLINES
+# ─────────────────────────────────────────────────────────────
+
+"""
+    _hx_bridge_tubes(path, hot_sdf, cd, ls, n_layers, r_lobe, w_wall)
+
+For each layer-to-layer transition in `path`, generate 2 straight tubes —
+one per lobe.  Each tube is just a 2-point path [A0, A1] where A0/A1 are
+the lobe centres at the transition endpoints.  Simple, always inside the solid.
+
+Returns `bridge_paths::Vector{Vector{Vec3}}` (2 × (n_layers-1) tubes).
+"""
+function _hx_bridge_tubes(path::Vector{Vec3}, hot_sdf,
+                           cd::Float32, ls::Float32, n_layers::Int,
+                           r_lobe::Float32, w_wall::Float32)
+    n        = length(path)
+    lobe_off = r_lobe + w_wall * 0.5f0
+    n < 4 && return Vector{Vec3}[]
+
+    depths = [Float32(hot_sdf(p)) for p in path]
+
+    bridge_paths = Vector{Vec3}[]
+    for bridge_i in 0:(n_layers-2)
+        # True crossing: find where depth passes the midpoint between the two layers.
+        # This avoids false positives from label rounding near noisy path points.
+        mid = cd + (Float32(bridge_i) + 0.5f0) * ls   # midpoint depth between layers
+        i0 = nothing; i1 = nothing
+        for i in 2:n
+            if depths[i-1] < mid && depths[i] >= mid
+                # First upward crossing of the midpoint → actual bridge traversal
+                i0 = i - 1   # last point in layer bridge_i
+                i1 = i        # first point in layer bridge_i+1
+                break
+            end
+        end
+        (isnothing(i0) || isnothing(i1)) && continue
+
+        P0 = path[i0]; P1 = path[i1]
+        # Lobe direction: Z projected perpendicular to the bridge chord
+        chord_dir = let v = P1 - P0; norm(v) > 1f-6 ? normalize(v) : Vec3(0f0,0f0,1f0) end
+        ex = let v = Vec3(0f0,0f0,1f0) - dot(Vec3(0f0,0f0,1f0), chord_dir)*chord_dir
+                 norm(v) > 1f-6 ? normalize(v) : Vec3(1f0,0f0,0f0)
+             end
+
+        @printf("  bridge %d→%d: dist=%.1f mm  Δangle=%.1f°\n",
+                bridge_i, bridge_i+1, norm(P1-P0),
+                (atan(P1[2],P1[1]) - atan(P0[2],P0[1])) * 180f0/Float32(π))
+
+        for sign in (1f0, -1f0)
+            push!(bridge_paths, [P0 + sign*lobe_off*ex, P1 + sign*lobe_off*ex])
+        end
+    end
+    bridge_paths
+end
+
+# ─────────────────────────────────────────────────────────────
 # SOLVE
 # ─────────────────────────────────────────────────────────────
 
@@ -239,21 +318,159 @@ function solve(prob::HeatExchangerProblem; verbose::Bool=true)
                              (2f0 * π * _r_path) /
                              (prob.resolution * 0.4f0)))
 
+    _pw = let D=Float32(D_outer_mm), f=Float32(prob.pitch_factor)
+        p -> f * D / (2f0 * π * max(sqrt(p[1]^2 + p[2]^2), D))
+    end
+
+    # ── Labyrinth shell: all layers connected only at alternating ends ──
+    # Layer 0 goes entry→exit, layer 1 goes exit→entry, etc.
+    # Adjacent layers are bridged only near the alternating end, forcing the
+    # path to spiral fully before transitioning — one single Laplace solve.
+    layer_step = Float32(D_outer_mm + prob.layer_gap_mm)
+
+    # Odd layers travel in the opposite Φ-gradient direction (exit→entry), so
+    # cross(n, ∇φ) reverses automatically.  Flipping spiral_dir for odd layers
+    # restores the same angular sense → smooth bridge connection, no T-junction.
+    _sd_fn = if prob.n_layers > 1
+        let h=hot_sdf, cd=_channel_depth, ls=layer_step, nl=prob.n_layers,
+            sd=prob.spiral_dir
+            p -> begin
+                d = Float32(h(p))
+                layer_i = clamp(round(Int, (d - cd) / ls), 0, nl - 1)
+                isodd(layer_i) ? -sd : sd
+            end
+        end
+    else
+        prob.spiral_dir
+    end
+    # shell_half: half-width of each layer shell in the depth direction.
+    # Must be < layer_step/2 so adjacent shells don't merge.  Leave at least
+    # one voxel of separation between layers.
+    shell_half = if prob.n_layers > 1
+        min(max(Float32(D_outer_mm) * 0.6f0, prob.resolution * 1.1f0),
+            (layer_step - prob.resolution * 2f0) * 0.5f0)
+    else
+        max(Float32(D_outer_mm) * 0.6f0, prob.resolution * 1.1f0)
+    end
+
+    layer_shells = map(0:(prob.n_layers - 1)) do i
+        depth_i = _channel_depth + Float32(i) * layer_step
+        if prob.solid !== nothing
+            let h=hot_sdf, d=depth_i, r=shell_half, s=prob.solid
+                p -> Float32(s(p)) >= 0f0 ? 1f0 : abs(h(p) - d) - r
+            end
+        else
+            let h=hot_sdf, d=depth_i, r=shell_half
+                p -> abs(h(p) - d) - r
+            end
+        end
+    end
+
+    # Bridge between adjacent layer shells, open only near the junction end.
+    # gate(p) > 0 BLOCKS the bridge; gate(p) <= 0 OPENS it.
+    # "Open near exit face" means exit_sdf(p) < bridge_open  →  gate = exit_sdf - bridge_open.
+    bridge_open = Float32(D_outer_mm) * 1.5f0
+    bridges = map(0:(prob.n_layers - 2)) do i
+        depth_mid = _channel_depth + (Float32(i) + 0.5f0) * layer_step
+        gate = if iseven(i)   # junction at exit end (top)
+            let e=prob.exit_sdf,  w=bridge_open; p -> Float32(e(p)) - w end
+        else                  # junction at entry end (bottom)
+            let e=prob.entry_sdf, w=bridge_open; p -> Float32(e(p)) - w end
+        end
+        bh = layer_step / 2f0
+        if prob.solid !== nothing
+            let h=hot_sdf, d=depth_mid, bh=bh, g=gate, s=prob.solid
+                p -> (Float32(s(p)) >= 0f0 || g(p) > 0f0) ? 1f0 : abs(h(p) - d) - bh
+            end
+        else
+            let h=hot_sdf, d=depth_mid, bh=bh, g=gate
+                p -> g(p) > 0f0 ? 1f0 : abs(h(p) - d) - bh
+            end
+        end
+    end
+
+    labyrinth_shell = let ls=layer_shells, bs=bridges
+        p -> begin
+            v = minimum(s(p) for s in ls)
+            isempty(bs) && return v
+            min(v, minimum(b(p) for b in bs))
+        end
+    end
+
+    # Entry: end of layer 0.  Exit: far end of last layer.
+    # When the path starts and ends on the same face (odd last_i), the entry and
+    # exit zones overlap geometrically — we disambiguate by depth: entry is
+    # restricted to layer 0 (h < cd + 0.5*ls) and exit to layer last_i
+    # (h > cd + (last_i - 0.5)*ls).
+    last_i    = prob.n_layers - 1
+    last_doff = Float32(last_i) * layer_step
+    _entry_lab = if prob.n_layers > 1
+        let e=prob.entry_sdf, d=_expand, h=hot_sdf, th=_channel_depth + 0.5f0*layer_step
+            p -> max(Float32(e(p)) - d, Float32(h(p)) - th)
+        end
+    else
+        let e=prob.entry_sdf, d=_expand; p -> Float32(e(p)) - d end
+    end
+    _exit_lab = if prob.n_layers > 1
+        end_sdf_raw = iseven(last_i) ? prob.exit_sdf : prob.entry_sdf
+        depth_lo    = _channel_depth + (Float32(last_i) - 0.5f0) * layer_step
+        let e=end_sdf_raw, d=_expand + last_doff, h=hot_sdf, dlo=depth_lo
+            p -> max(Float32(e(p)) - d, -(Float32(h(p)) - dlo))
+        end
+    elseif iseven(last_i)
+        let e=prob.exit_sdf,  d=_expand + last_doff; p -> Float32(e(p)) - d end
+    else
+        let e=prob.entry_sdf, d=_expand + last_doff; p -> Float32(e(p)) - d end
+    end
+
+    # Layer-aware projection: project each point to the nearest layer or bridge
+    # centre, avoiding the mod-discontinuity that pulled paths back to layer 0.
+    # Steps between centroids: layer_step/2 (layers sit at 0, ls, 2ls, …;
+    # bridges sit at ls/2, 3ls/2, …).  We round to the nearest half-step index.
+    _sdf_eps   = max(prob.resolution * 0.5f0, 0.2f0)
+    _tgt_off   = shell_half * 0.3f0
+    project_fn = if prob.n_layers > 1
+        let h=hot_sdf, cd=_channel_depth, ls=layer_step, nl=prob.n_layers,
+            eps=_sdf_eps, off=_tgt_off, ent=prob.entry_sdf, exi=prob.exit_sdf,
+            bo=bridge_open
+            p -> begin
+                d      = Float32(h(p))
+                i_half = clamp(round(Int, 2f0 * (d - cd) / ls), 0, 2*(nl-1))
+                if i_half < 2*(nl-1)
+                    bridge_i = i_half ÷ 2
+                    gate = iseven(bridge_i) ? (Float32(exi(p)) - bo) : (Float32(ent(p)) - bo)
+                    if gate <= 0f0
+                        i_half = min(i_half + 1, 2*(nl-1))
+                    elseif isodd(i_half)
+                        i_half = max(i_half - 1, 0)
+                    end
+                elseif isodd(i_half)
+                    i_half = max(i_half - 1, 0)
+                end
+                target = cd + Float32(i_half) * ls * 0.5f0 + off
+                _project_to_level!(h, p, target, eps)
+            end
+        end
+    else
+        nothing   # default behaviour in field_coverage_paths
+    end
+
     paths = field_coverage_paths(
-        hot_sdf, _entry_adj, _exit_adj, prob.n_channels;
-        channel_depth   = _channel_depth,
-        channel_d       = Float32(D_outer_mm),
-        bbox_min        = prob.bbox_min,
-        bbox_max        = prob.bbox_max,
-        resolution      = prob.resolution,
-        solid_sdf       = prob.solid,
-        progress_weight = let D=Float32(D_outer_mm), f=Float32(prob.pitch_factor)
-            p -> f * D / (2f0 * π * max(sqrt(p[1]^2 + p[2]^2), D))
-        end,
-        spiral_dir      = prob.spiral_dir,
-        n_steps         = _n_steps)
+        hot_sdf, _entry_lab, _exit_lab, prob.n_channels;
+        channel_depth      = _channel_depth,
+        channel_d          = Float32(D_outer_mm),
+        bbox_min           = prob.bbox_min,
+        bbox_max           = prob.bbox_max,
+        resolution         = prob.resolution,
+        solid_sdf          = prob.solid,
+        progress_weight    = _pw,
+        spiral_dir         = _sd_fn,
+        n_steps            = prob.n_layers * _n_steps,
+        shell_sdf_override = labyrinth_shell,
+        project_fn         = project_fn)
 
     # ── Path length ────────────────────────────────────────────
+    isempty(paths) && error("HeatExchangerProblem: no paths generated — check shell / entry / exit zones")
     L_mm = sum(_path_length_mm(p) for p in paths)
     L_m  = L_mm * 1e-3
 
@@ -320,7 +537,20 @@ function solve(prob::HeatExchangerProblem; verbose::Bool=true)
         dp_cold > 1.05 * prob.dp_max_cold && @warn "ΔP_cold exceeds budget"
     end
 
-    HeatExchangerSolution(prob, paths,
+    # ── Bridge arcs: 2 Hermite arcs per layer transition ──────────
+    bridge_paths = Vector{Vec3}[]
+    if prob.n_layers > 1
+        for path in paths
+            bpaths = Base.invokelatest(_hx_bridge_tubes, path, hot_sdf,
+                         _channel_depth, layer_step, prob.n_layers,
+                         Float32(prob.r_lobe), Float32(prob.w_wall))
+            append!(bridge_paths, bpaths)
+        end
+        @printf("  bridge arcs generated: %d\n", length(bridge_paths))
+    end
+    paths_layer = paths   # full path kept for now; bridge section still figure-8
+
+    HeatExchangerSolution(prob, paths, paths_layer, bridge_paths,
         Q_actual, prob.Q_W, T_hot_out, T_cold_out, LMTD, NTU, ε, U, A_septum_m2,
         h_hot, h_cold, Re_hot, Re_cold, v_hot, v_cold, flow_hot, flow_cold,
         dp_hot, dp_cold,
@@ -360,8 +590,78 @@ function render_hx(sol::HeatExchangerSolution;
     _profile  = profile_figure8(_r + _t, 2f0*_w)
     _r_bound  = 2f0*(_r + _t) + Float32(p.w_wall)   # bounding radius of figure-8
     carve_path!(grid, xs, ys, zs, sol.paths, _profile, _r_bound; fixed_up=true)
+    if !isempty(sol.bridge_paths)
+        _bp = profile_circle(_r + _t)
+        carve_path!(grid, xs, ys, zs, sol.bridge_paths, _bp, _r + _t; fixed_up=false)
+    end
+
 
     t_vox = round(time()-t0, digits=2)
+    verts, tris = isosurface(grid, MarchingCubes(iso=0.0f0), xs, ys, zs)
+    mesh = GeometryBasics.Mesh(
+        [Point3f(v...) for v in verts],
+        [TriangleFace{Int}(t...) for t in tris])
+    save(outfile, mesh)
+    @printf("  → %s  (vox %.1fs, %d faces)\n", outfile, t_vox, length(faces(mesh)))
+end
+
+"""
+    render_hx_channels(sol; prefix, resolution, output_dir)
+
+Export `{prefix}.stl` — the channel volume only (what gets carved out).
+"""
+function render_hx_channels(sol::HeatExchangerSolution;
+                           prefix     :: String  = "hx_channels",
+                           resolution :: Float32 = sol.resolution,
+                           output_dir :: String  = "output",
+                           tight_bbox :: Bool    = true)
+    mkpath(output_dir)
+    outfile = joinpath(output_dir, "$(prefix).stl")
+    println("\n=== render HeatExchanger channels → $outfile ===")
+    @printf("  Resolution : %.2f mm\n", resolution)
+
+    p = sol.problem
+    _r = Float32(p.r_lobe)
+    _w = Float32(p.w_wall)
+    _t = Float32(p.wall_t)
+    _profile = profile_figure8(_r + _t, 2f0*Float32(p.w_wall))
+    _r_bound = 2f0*(_r + _t) + Float32(p.w_wall)
+
+    bbox_min = sol.bbox_min
+    bbox_max = sol.bbox_max
+    if tight_bbox
+        first_p = sol.paths[1][1]
+        minx = first_p[1]; maxx = first_p[1]
+        miny = first_p[2]; maxy = first_p[2]
+        minz = first_p[3]; maxz = first_p[3]
+        for path in Iterators.flatten((sol.paths, sol.bridge_paths))
+            for q in path
+                minx = min(minx, q[1]); maxx = max(maxx, q[1])
+                miny = min(miny, q[2]); maxy = max(maxy, q[2])
+                minz = min(minz, q[3]); maxz = max(maxz, q[3])
+            end
+        end
+        pad = _r_bound + resolution * 2f0
+        bbox_min = Vec3(minx - pad, miny - pad, minz - pad)
+        bbox_max = Vec3(maxx + pad, maxy + pad, maxz + pad)
+    end
+    @printf("  Volume     : %s → %s mm\n", bbox_min, bbox_max)
+
+    # Build grid manually and use paint_path! (frame-first, O(n_frames × r³))
+    # instead of voxelize(sdf_tube) which is O(n_voxels × n_frames).
+    t0   = time()
+    dx   = resolution
+    xs   = range(bbox_min[1], bbox_max[1]; step=dx) |> collect
+    ys   = range(bbox_min[2], bbox_max[2]; step=dx) |> collect
+    zs   = range(bbox_min[3], bbox_max[3]; step=dx) |> collect
+    grid = fill(_r_bound * 2f0, length(xs), length(ys), length(zs))
+    paint_path!(grid, xs, ys, zs, sol.paths, _profile, _r_bound; fixed_up=true)
+    if !isempty(sol.bridge_paths)
+        _bp = profile_circle(_r + _t)
+        paint_path!(grid, xs, ys, zs, sol.bridge_paths, _bp, _r + _t; fixed_up=false)
+    end
+    t_vox = round(time()-t0, digits=2)
+
     verts, tris = isosurface(grid, MarchingCubes(iso=0.0f0), xs, ys, zs)
     mesh = GeometryBasics.Mesh(
         [Point3f(v...) for v in verts],

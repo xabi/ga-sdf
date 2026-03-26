@@ -20,10 +20,25 @@
 
 ## Optimisation topologique
 
-- [ ] Étudier [Ferrite.jl](https://github.com/Ferrite-FEM/Ferrite.jl) — librairie FEM Julia moderne (maillages, éléments finis, assemblage) ; candidat idéal comme backend pour l'optim topo
-- [ ] Analyser [TopOpt.jl](https://github.com/JuliaTopOpt/TopOpt.jl) — voir comment il utilise une ancienne version de Ferrite, identifier les blocages de mise à jour et les fonctionnalités utiles
-- [ ] Décider : faire avancer `TopOpt.jl` (mise à jour Ferrite + PRs) ou démarrer un projet similaire from scratch avec Ferrite.jl actuel
-- [ ] Si nouveau projet : implémenter SIMP de base sur maillage hex avec Ferrite, couplé au pipeline SDF existant (density field → SDF via marching cubes)
+- [x] Ferrite.jl — backend FEM hex, SIMP + OC, mécanique + thermique
+- [x] Continuation adaptative p=1→2→3, projection Heaviside β, critère convergence sur ΔC
+- [x] Intégration SDF : `passive_from_sdf`, `topopt_to_sdf_fn`, `TopOptProblem`/`TopOptSolution`
+- [x] Démos : cantilever, pont symétrique, plaque avec trous, bracket autour d'un HX
+- [ ] `StructuralSolution` CEM — wrapper Lamé existant à fusionner/remplacer par TopOptSolution
+- [ ] Solveur itératif CG/AMG pour maillages > 200k DOFs (remplacer UMFPACK)
+
+## Accélération GPU
+
+État actuel (2026-03) : seule la voxelisation est GPU-accélérée (CUDA + Metal).
+Tout le reste est CPU — FEM Ferrite, path planning harmonique, topopt.
+
+Gains accessibles par ordre de facilité :
+
+- [ ] **Filtre topopt GPU** — remplacer `mul!(ρ_filt, H, ρ)` par `CUSPARSE.mv!` ; H déjà SparseMatrixCSC, gain 3-5×, effort faible
+- [ ] **harmonic_map GPU** — activer l'extension CUSOLVER de LinearSolve.jl pour le solveur Laplacien creux ; gain 2-5×, effort moyen (weak-dep déjà en place)
+- [ ] **carve_path! GPU** — porter les boucles de frames sur GPU ; `motor_to_local` est pur Float32 → kernelizable ; gain 2-3×, effort moyen
+- [ ] **Narrow-band sur GPU** — adapter la stratégie 2-passes CPU (coarse→active) aux kernels CUDA/Metal ; gain 2-3× sur la voxelisation, effort moyen
+- [ ] **Topopt FEM GPU** — réécrire l'assembly Ferrite avec KernelAbstractions ; gain 5-10×, effort très élevé (refactor complet)
 
 ## Manifold
 

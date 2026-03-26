@@ -42,6 +42,7 @@ include(joinpath("topopt", "topopt.jl"))
 include(joinpath("..", "cem", "cem_framework.jl"))
 include(joinpath("..", "cem", "cem_hx.jl"))
 include(joinpath("..", "cem", "cem_aerospike.jl"))
+include(joinpath("..", "cem", "cem_topopt.jl"))
 
 # ── Exports ───────────────────────────────────────────────────
 
@@ -57,6 +58,7 @@ export StructuralProblem, StructuralSolution
 export RenormProblem, RenormSolution
 export InfillProblem, InfillSolution
 export HeatExchangerProblem, HeatExchangerSolution
+export TopOptProblem, TopOptSolution, RectDomain
 
 # GPU
 export HAS_CUDA, HAS_METAL, GPU_BACKEND, gpu_info
@@ -99,6 +101,7 @@ export place, compose
 
 # Voxelizer
 export voxelize, offset, carve_sdf!, port_connectors, carve_channels!, recompute_sdf!
+export carve_path!, paint_path!
 
 # Harmonic paths
 export harmonic_map, coverage_paths, recursive_coverage_paths
@@ -133,14 +136,15 @@ export thrust_coefficient, specific_impulse, vandenkerckhove, nozzle_size
 export geometry_sdf, bbox, entry_sdf, exit_sdf
 export port_positions, port_exits, channel_radius
 export remaining_solid, base_solid, physics
-export covered_ports, solve, render
+export covered_ports, solve, render, render_all
+export apply_infill!, export_stl
 
 # CEM presets
 export WATER_60C, LOX, RP1, LH2
 export INCONEL718, STEEL316L, AL6061
 
 # CEM Heat Exchanger
-export render_hx
+export render_hx, render_hx_channels
 
 # CEM Aerospike
 export size_aerospike, aerospike_spike_body_sdf, spike_setup
@@ -152,9 +156,11 @@ export ferrite_grid, setup_dofhandler
 export make_cellvalues, element_stiffness, element_stiffness_unit
 export assemble_global_K!
 export compute_sensitivity, compliance
-export build_filter, apply_filter!
+export build_filter, filter_density!, filter_sensitivity!
+export project_heaviside!, heaviside_sensitivity!
 export oc_update!, density_change
 export simp_solve, cell_centers
 export density_to_sdf, density_as_modulation, write_vtk
+export passive_from_sdf, topopt_to_sdf_fn
 
 end # module GaSdf

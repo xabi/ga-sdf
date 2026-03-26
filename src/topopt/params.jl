@@ -35,6 +35,8 @@ Base.@kwdef struct SIMPParams
     volfrac  ::Float64 = 0.4
     # Filtre
     rmin     ::Float64 = 1.5
+    # Projection Heaviside (β=1 : désactivée, β=32 : forte)
+    β        ::Float64 = 32.0
     # OC
     maxiter  ::Int     = 100
     tol      ::Float64 = 1e-3

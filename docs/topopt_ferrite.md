@@ -152,27 +152,110 @@ thermique. Tout le reste est partagé.
 
 ## Intégration dans ga-sdf
 
-Le champ de densité `ρ ∈ [0,1]` sur grille hex est directement utilisable comme
-champ scalaire dans le pipeline SDF existant :
+### Fonctions de pont (export.jl)
 
-- Seuil `ρ > 0.5` → géométrie binaire → SDF via marching cubes
-- Utiliser `ρ` comme `density_fn` dans `sdf_adaptive_lattice` pour une infill
-  dont l'épaisseur suit la carte de densité optimisée
-- Combiner avec `InfillProblem` pour appliquer lattice/canaux uniquement dans
-  les zones denses
+| Fonction | Sens | Description |
+|---|---|---|
+| `density_to_sdf(result)` | topopt → SDF | Grille `Float32` (négatif = matière), pour marching cubes |
+| `density_as_modulation(result)` | topopt → SDF | Closure `Vec3→Float32`, module un lattice adaptatif |
+| `topopt_to_sdf_fn(result)` | topopt → SDF | Closure `Vec3→Float32` en convention SDF, pour booleans |
+| `passive_from_sdf(m, sdf_solid, sdf_void)` | SDF → topopt | Indices d'éléments passifs depuis une géométrie SDF |
+
+### Sens SDF → topopt : `passive_from_sdf`
+
+Permet d'injecter une géométrie CEM existante dans le domaine topopt :
+forcer solide la paroi externe d'un aerospike, forcer vide les canaux de refroidissement,
+et laisser l'optimiseur décider du reste.
+
+```julia
+# Domaine : boîte englobante du composant
+m  = TopOptMesh(80, 40, 20, lx=100f0, ly=50f0, lz=25f0)
+pr = SIMPParams(physics=:mechanical, volfrac=0.35, rmin=2.5)
+
+# Géométrie existante
+outer_shell = p -> sdf_sphere(p, 40f0) |> x -> max(x, -sdf_sphere(p, 38f0))  # coque
+cooling_ch  = p -> sdf_cylinder(p, 2f0, 60f0)  # canaux à vider
+
+passive_solid, passive_void = passive_from_sdf(m, outer_shell, cooling_ch)
+
+grid = ferrite_grid(m)
+dh   = setup_dofhandler(pr, grid)
+# ... BCs, charges ...
+result = simp_solve(pr, m, ch, f;
+                    passive_solid=passive_solid, passive_void=passive_void)
+```
+
+### Sens topopt → SDF : `topopt_to_sdf_fn`
+
+Retourne une closure `Vec3→Float32` utilisable directement dans les booleans ga-sdf.
+Contrairement à `density_to_sdf` (tableau discret), la closure est continue et
+s'intègre dans le pipeline SDF sans conversion intermédiaire.
+
+```julia
+result = simp_solve(pr, m, ch, f)
+
+struct_sdf = topopt_to_sdf_fn(result)          # Vec3 → Float32
+shell_sdf  = aerospike_spike_body_sdf(spike)
+
+# Intersecter la géométrie optimisée avec l'enveloppe CEM
+final_sdf  = p -> sdf_intersect(shell_sdf(p), struct_sdf(p))
+
+# Voxeliser et exporter
+vox = voxelize(final_sdf, bbox_min, bbox_max, resolution=1.0f0)
+export_stl(vox, "output/structural_spike.stl")
+```
+
+### Intégration dans la chaîne CEM : `TopOptProblem` / `TopOptSolution`
+
+Maillon CEM défini dans `cem/cem_topopt.jl` :
+
+```
+SpikeProblem → SpikeSolution
+  → CoolingProblem → CoolingSolution
+    → TopOptProblem → TopOptSolution   ← topopt ici
+      → InfillProblem → render
+```
+
+Le bbox, les contraintes passives (vide hors du remaining_solid amont)
+et l'offset de coordonnées sont tous déduits automatiquement de `upstream`.
+L'utilisateur ne fournit que la physique (SIMPParams) et les CL/charges
+via `setup_fn` :
+
+```julia
+cooling_sol = solve(CoolingProblem(...))
+
+topopt_pr = TopOptProblem(
+    cooling_sol,
+    SIMPParams(volfrac=0.35, rmin=2.0, physics=:mechanical),
+    (m, grid, dh) -> begin
+        ch = ConstraintHandler(dh)
+        add!(ch, Dirichlet(:u, getfacetset(grid, "left"), (x,t)->zeros(3)))
+        close!(ch); update!(ch, 0.0)
+        f = zeros(ndofs(dh))
+        f[3*node_id(m, m.nx, m.ny÷2, m.nz÷2) - 1] = -1.0
+        ch, f
+    end;
+    resolution_mm = 2.0)
+
+topopt_sol = solve(topopt_pr)
+
+# geometry_sdf retourne une closure Vec3→Float32 en coords monde
+sdf_fn = geometry_sdf(topopt_sol)
+vox    = voxelize(sdf_fn, bmin, bmax, 1.0f0)
+export_stl(vox, "output/structure.stl")
+```
 
 ---
 
 ## Pistes à explorer
 
-- [ ] Implémenter le cas mécanique de base (cantilever 3D) et valider contre les
-      résultats classiques de la littérature (99-line MATLAB, etc.)
-- [ ] Implémenter le cas thermique et valider sur un problème de conduction simple
-- [ ] Connecter la sortie density field au pipeline SDF (`marching_cubes` ou
-      `sdf_adaptive_lattice`)
-- [ ] Tester sur une géométrie réelle ga-sdf (ex : corps de tuyère, ailette de
-      refroidissement)
-- [ ] Évaluer si un solveur itératif (CG + préconditionneur) est nécessaire pour
-      les maillages fins (> 100k éléments)
-- [ ] Multi-physique : contrainte thermique + mécanique simultanée (deux solves,
-      une mise à jour OC commune)
+- [x] Implémenter le cas mécanique de base (cantilever 3D)
+- [x] Implémenter le cas thermique
+- [x] Connecter la sortie density field au pipeline SDF
+- [x] `passive_from_sdf` : domaine topopt depuis une géométrie SDF
+- [x] `topopt_to_sdf_fn` : résultat topopt comme closure SDF continue
+- [x] `TopOptProblem` / `TopOptSolution` dans la chaîne CEM
+- [ ] Tester sur une géométrie réelle (corps de tuyère, ailette)
+- [ ] Évaluer si un solveur itératif (CG + préconditionneur) est nécessaire
+      pour les maillages fins (> 100k éléments)
+- [ ] Multi-physique : contrainte thermique + mécanique simultanée

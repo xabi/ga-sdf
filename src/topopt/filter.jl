@@ -1,12 +1,20 @@
 # ============================================================
-#  topopt/filter.jl — Filtre spatial de densité
+#  topopt/filter.jl — Filtre spatial de densité + projection Heaviside
 # ============================================================
 #
-#    ρ̃ₑ = Σⱼ Hₑⱼ ρⱼ / Σⱼ Hₑⱼ,  Hₑⱼ = max(0, rmin - ‖cₑ - cⱼ‖)
+#  Pipeline complet (3 étapes) :
 #
-#  H est calculée une fois avant la boucle. Les sensibilités sont
-#  filtrées par la règle de dérivation en chaîne (transposée de H).
+#    ρ  →[filtre densité]→  ρ̃  →[Heaviside β]→  ρ̄  →[FEM]
+#
+#  1. Filtre densité   : ρ̃ = H·ρ / Hs  (lissage, anti-damier)
+#  2. Projection       : ρ̄ = H_β(ρ̃)   (pousse vers 0/1, β croissant)
+#  3. Règle de chaîne  : dC/dρ = dC/dρ̄ · dρ̄/dρ̃ · dρ̃/dρ
+#                              = filter_sensitivity!(heaviside_sensitivity!(dc))
+#
+#  Référence : Wang, Lazarov & Sigmund (2011), Struct. Multidisc. Optim.
 # ============================================================
+
+const _η_PROJ = 0.5   # seuil de projection (symétrique : même comportement pour ρ̄ et 1-ρ̄)
 
 """
     build_filter(m::TopOptMesh, rmin::Float64) -> (H, Hs)
@@ -67,18 +75,68 @@ function build_filter(m::TopOptMesh, rmin::Float64)
 end
 
 """
-    apply_filter!(ρ_filt, dc_filt, ρ, dc, H, Hs)
+    filter_density!(ρ_filt, ρ, H, Hs)
 
-Applique le filtre :
-- `ρ_filt  = H ρ / Hs`
-- `dc_filt = Hᵀ (dc / Hs)`  (transposé pour les sensibilités)
+Filtre de densité : `ρ̃ = H·ρ / Hs`.
+À appeler avant l'assemblage FEM pour obtenir la densité physique.
 """
-function apply_filter!(ρ_filt::Vector{Float64}, dc_filt::Vector{Float64},
-                       ρ::Vector{Float64}, dc::Vector{Float64},
-                       H::SparseMatrixCSC{Float64}, Hs::Vector{Float64})
+function filter_density!(ρ_filt::Vector{Float64}, ρ::Vector{Float64},
+                         H::SparseMatrixCSC{Float64}, Hs::Vector{Float64})
     mul!(ρ_filt, H, ρ)
     ρ_filt ./= Hs
+end
 
-    dc_norm = dc ./ Hs
-    mul!(dc_filt, H', dc_norm)
+"""
+    filter_sensitivity!(dc_filt, dc, H, Hs)
+
+Règle de la chaîne densité : `dc_filt = Hᵀ·(dc / Hs)`.
+`dc` doit être dC/dρ̃ (après application de `heaviside_sensitivity!`).
+"""
+function filter_sensitivity!(dc_filt::Vector{Float64}, dc::Vector{Float64},
+                              H::SparseMatrixCSC{Float64}, Hs::Vector{Float64})
+    mul!(dc_filt, H', dc ./ Hs)
+end
+
+"""
+    project_heaviside!(ρ_proj, ρ_filt, β)
+
+Projection de Heaviside lissée (Wang et al. 2011) :
+
+  ρ̄ = (tanh(β·η) + tanh(β·(ρ̃ - η))) / (tanh(β·η) + tanh(β·(1-η)))
+
+avec η = 0.5 (projection symétrique).
+
+- β = 1  : quasi-linéaire, transparent
+- β = 8  : projection modérée
+- β = 32 : projection forte, ρ̄ ≈ Heaviside(ρ̃ - 0.5)
+"""
+function project_heaviside!(ρ_proj::Vector{Float64}, ρ_filt::Vector{Float64},
+                             β::Float64)
+    η     = _η_PROJ
+    tη    = tanh(β * η)
+    denom = tη + tanh(β * (1.0 - η))
+    @inbounds for e in eachindex(ρ_proj)
+        ρ_proj[e] = (tη + tanh(β * (ρ_filt[e] - η))) / denom
+    end
+    ρ_proj
+end
+
+"""
+    heaviside_sensitivity!(dc, ρ_filt, β)
+
+Multiplie dc (= dC/dρ̄) par dρ̄/dρ̃ en place.
+À appeler **avant** `filter_sensitivity!` pour compléter la règle de chaîne.
+
+  dρ̄/dρ̃ = β · (1 - tanh²(β·(ρ̃ - η))) / (tanh(β·η) + tanh(β·(1-η)))
+"""
+function heaviside_sensitivity!(dc::Vector{Float64}, ρ_filt::Vector{Float64},
+                                 β::Float64)
+    η     = _η_PROJ
+    tη    = tanh(β * η)
+    denom = tη + tanh(β * (1.0 - η))
+    @inbounds for e in eachindex(dc)
+        t      = tanh(β * (ρ_filt[e] - η))
+        dc[e] *= β * (1.0 - t^2) / denom
+    end
+    dc
 end

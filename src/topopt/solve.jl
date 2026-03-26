@@ -62,11 +62,18 @@ f[3*mid_node - 1] = -1.0   # force en y
 result = simp_solve(pr, m, ch, f)
 ```
 """
+_simp_with_p(pr::SIMPParams, p::Float64) = SIMPParams(
+    physics=pr.physics, E0=pr.E0, Emin=pr.Emin, ν=pr.ν,
+    κ0=pr.κ0, κmin=pr.κmin,
+    p=p, volfrac=pr.volfrac, rmin=pr.rmin,
+    β=pr.β, maxiter=pr.maxiter, tol=pr.tol, verbose=pr.verbose)
+
 function simp_solve(pr::SIMPParams, m::TopOptMesh,
                     ch::ConstraintHandler, f::Vector{Float64};
-                    ρ_init      ::Union{Vector{Float64},Nothing} = nothing,
-                    passive_solid::Vector{Int} = Int[],
-                    passive_void ::Vector{Int} = Int[])
+                    ρ_init        ::Union{Vector{Float64},Nothing} = nothing,
+                    passive_solid ::Vector{Int} = Int[],
+                    passive_void  ::Vector{Int} = Int[],
+                    continuation  ::Bool        = true)
 
     dh = ch.dh
     ne = getncells(dh.grid)
@@ -80,58 +87,102 @@ function simp_solve(pr::SIMPParams, m::TopOptMesh,
     dc_filt = similar(ρ)
 
     # ── Pré-calculs ─────────────────────────────────────────────────────────
-    cv         = make_cellvalues(pr)
     K          = allocate_matrix(dh)
     H, Hs      = build_filter(m, pr.rmin)
     compliance_hist = Float64[]
+    linsolve   = nothing   # cache LinearSolve — initialisé à la 1ʳᵉ itération
+    ρ_proj      = similar(ρ)   # densité projetée ρ̄ = H_β(ρ̃)
+
+    # ── Continuation adaptative sur p + β (Heaviside) ────────────────────────
+    # Chaque phase tourne jusqu'à sa propre tolérance (pas de budget fixe).
+    # Tuple : (p, move_limit, stage_tol, β_projection)
+    #   β=1  → projection transparente (phase 1 : trouve la topologie)
+    #   β=8  → projection modérée      (phase 2 : commence la binarisation)
+    #   β=32 → projection forte        (phase 3 : converge vers 0/1 net)
+    p_schedule = continuation ?
+        [(1.0, 0.20, max(pr.tol * 10, 1e-2),  1.0),
+         (2.0, 0.10, max(pr.tol * 3,  3e-3),  8.0),
+         (3.0, 0.05, pr.tol,                  32.0)] :
+        [(pr.p, _OC_MOVE, pr.tol, pr.β)]
 
     converged = false
     iter      = 0
 
-    # ── Boucle SIMP + OC ────────────────────────────────────────────────────
+    for (stage_idx, (p_val, move_lim, stage_tol, β)) in enumerate(p_schedule)
+        pr_stage = continuation ? _simp_with_p(pr, p_val) : pr
+        cv = make_cellvalues(pr_stage)
+        stage_converged = false
+        pr.verbose && continuation &&
+            @printf("── continuation p=%.0f  move=%.2f  β=%.0f  tol=%.0e ──\n",
+                    p_val, move_lim, β, stage_tol)
+
     for it in 1:pr.maxiter
-        iter = it
+        iter += 1
+        iter > pr.maxiter && break   # budget total (toutes phases confondues)
 
-        # 1. Assemblage K
+        # 1. Filtre de densité : ρ̃ = H·ρ / Hs
+        filter_density!(ρ_filt, ρ, H, Hs)
+        _apply_passive!(ρ_filt, passive_solid, passive_void)
+
+        # 2. Projection Heaviside : ρ̄ = H_β(ρ̃)
+        project_heaviside!(ρ_proj, ρ_filt, β)
+        _apply_passive!(ρ_proj, passive_solid, passive_void)
+
+        # 3. Assemblage K avec la densité projetée ρ̄
         fill!(K.nzval, 0.0)
-        assemble_global_K!(K, dh, cv, ρ, pr)
+        assemble_global_K!(K, dh, cv, ρ_proj, pr_stage)
 
-        # 2. Application des CL (Ferrite modifie K et f_bc en place)
+        # 4a. Application des CL (Ferrite modifie K et f_bc en place)
         f_bc = copy(f)
         apply!(K, f_bc, ch)
 
-        # 3. Solve K u = f
-        ndof_sys = size(K, 1)
-        alg = ndof_sys < 20_000 ? LUFactorization() : KrylovJL_GMRES()
-        u   = LinearSolve.solve(LinearProblem(K, f_bc), alg).u
+        # 4. CL + solve K u = f  — UMFPACK, cache réutilisé (sparsité fixe)
+        if linsolve === nothing
+            linsolve = init(LinearProblem(K, f_bc), UMFPACKFactorization())
+        else
+            LinearSolve.reinit!(linsolve; A=K, b=f_bc)
+        end
+        u = solve!(linsolve).u
 
-        # 4. Compliance
+        # 5. Compliance
         C = compliance(u, f)
         push!(compliance_hist, C)
 
-        # 5. Sensibilités
-        dc = compute_sensitivity(pr, dh, cv, ρ, u)
+        # 6. Sensibilités dC/dρ̄ (par rapport à la densité projetée)
+        dc = compute_sensitivity(pr_stage, dh, cv, ρ_proj, u)
 
-        # 6. Filtre (densités + sensibilités)
-        apply_filter!(ρ_filt, dc_filt, ρ, dc, H, Hs)
+        # 7. Règle de la chaîne complète : dC/dρ = dC/dρ̄ · dρ̄/dρ̃ · dρ̃/dρ
+        heaviside_sensitivity!(dc, ρ_filt, β)   # dc ← dC/dρ̄ · dρ̄/dρ̃  (= dC/dρ̃)
+        for e in passive_solid; dc[e] = 0.0; end
+        for e in passive_void;  dc[e] = 0.0; end
+        filter_sensitivity!(dc_filt, dc, H, Hs) # dc_filt ← Hᵀ·(dc/Hs)  (= dC/dρ)
 
-        # 7. OC update
-        oc_update!(ρ_new, ρ, dc_filt, pr.volfrac)
+        # 8. OC update sur la variable de design ρ (move limit de la phase)
+        oc_update!(ρ_new, ρ, dc_filt, pr.volfrac; move=move_lim)
         _apply_passive!(ρ_new, passive_solid, passive_void)
 
-        # 8. Convergence
-        Δ = density_change(ρ_new, ρ)
+        # 9. Convergence : variation relative de compliance sur 2 périodes
+        #    |C[n] - C[n-2]| / C[n] — robuste aux 2-cycles (ρ oscille, C stabilise)
+        #    Nécessite ≥3 valeurs dans l'historique.
+        n_hist = length(compliance_hist)
+        Δ = n_hist >= 3 ? abs(compliance_hist[end] - compliance_hist[end-2]) / C : Inf
 
-        pr.verbose && @printf("iter %3d | C = %.4e | vol = %.3f | Δρ = %.4e\n",
-                               it, C, sum(ρ_new)/ne, Δ)
+        pr.verbose && @printf("iter %3d | C = %.4e | vol = %.3f | ΔC = %.4e\n",
+                               iter, C, sum(ρ_new)/ne, Δ)
 
         ρ, ρ_new = ρ_new, ρ
 
-        if Δ < pr.tol
-            converged = true
+        if Δ < stage_tol
+            stage_converged = true
             break
         end
+    end  # inner iter loop
+
+    # Convergence globale = dernière phase (p=3) converge
+    if stage_idx == length(p_schedule) && stage_converged
+        converged = true
     end
+    end  # p_schedule loop
 
     ρ_grid = reshape(ρ, m.nx, m.ny, m.nz)
     TopOptResult(ρ, ρ_grid, compliance_hist, m, pr, converged, iter)

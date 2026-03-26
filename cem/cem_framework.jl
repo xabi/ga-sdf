@@ -200,8 +200,9 @@ Examples:
     - `resolution`       : voxel size [mm] (default 1.0)
     - `entry_dilate`     : entry zone dilation in voxels (default 1)
     - `exit_dilate`      : exit zone dilation in voxels (default 1)
-    - `spiral_strength` : tangential bias along the surface (default 0)
+    - `spiral_strength` : tangential bias along the surface (default 0) [`:surface`/`:surface_revolution`]
     - `spiral_dir`      : spiral direction (+1 or -1) (default 1)
+    - `pitch_factor`    : tube diameters of axial advance per revolution (default 1.5) [`:field`]
 """
 struct CoolingProblem <: CEMProblem
     Q_flow_m3s       :: Float64       # total volumetric flow [m³/s]
@@ -226,6 +227,7 @@ struct CoolingProblem <: CEMProblem
     profile_fn       :: Any              # R(z) for :surface_revolution (nothing otherwise)
     z_base           :: Union{Float64,Nothing}   # entry z for :surface_revolution
     z_tip            :: Union{Float64,Nothing}   # exit  z for :surface_revolution
+    pitch_factor     :: Float64          # tube diameters per revolution (:field method)
 end
 
 function CoolingProblem(Q_flow_m3s, T_fluid_K, dp_max_Pa, hot_surface_sdf;
@@ -246,7 +248,8 @@ function CoolingProblem(Q_flow_m3s, T_fluid_K, dp_max_Pa, hot_surface_sdf;
                         path_method      = :harmonic,
                         profile_fn       = nothing,
                         z_base           = nothing,
-                        z_tip            = nothing)
+                        z_tip            = nothing,
+                        pitch_factor     = 1.5)
     depth = channel_depth_mm !== nothing ? Float64(channel_depth_mm) :
             Float64(channel_d_mm) / 2.0 + 0.5
     CoolingProblem(Float64(Q_flow_m3s), Float64(T_fluid_K), Float64(dp_max_Pa),
@@ -261,7 +264,8 @@ function CoolingProblem(Q_flow_m3s, T_fluid_K, dp_max_Pa, hot_surface_sdf;
                    Symbol(path_method),
                    profile_fn,
                    z_base !== nothing ? Float64(z_base) : nothing,
-                   z_tip  !== nothing ? Float64(z_tip)  : nothing)
+                   z_tip  !== nothing ? Float64(z_tip)  : nothing,
+                   Float64(pitch_factor))
 end
 
 # ─────────────────────────────────────────────────────────────
@@ -496,7 +500,7 @@ struct InfillSolution <: CEMSolution
     _bbox_max :: Vec3
 end
 
-geometry_sdf(s::InfillSolution) = error("InfillSolution has no analytical SDF — use _apply_infill!")
+geometry_sdf(s::InfillSolution) = error("InfillSolution has no analytical SDF — use apply_infill!")
 bbox(s::InfillSolution)         = (s._bbox_min, s._bbox_max)
 physics(s::InfillSolution)      = (wall_margin_mm  = s.problem.wall_margin_mm,
                                    min_volume_mm3  = s.problem.min_volume_mm3)
@@ -687,6 +691,14 @@ function solve(prob::CoolingProblem; verbose::Bool = true)
             n_channels   = n_ch,
             spiral_turns = Float64(prob.spiral_strength) * Float64(prob.spiral_dir))
     elseif prob.path_method === :field
+        _pw_field = let D=Float32(d_mm), nc=n_ch, pf=Float32(prob.pitch_factor)
+            p -> pf * nc * D / (2f0 * π * max(sqrt(p[1]^2 + p[2]^2), D))
+        end
+        _L_field  = Float32(bmax[3] - bmin[3])
+        _r_path   = Float32((bmax[1] - bmin[1]) / 2)
+        _n_steps  = max(10_000,
+                        ceil(Int, 1.5f0 * (_L_field / Float32(d_mm)) *
+                                  (2f0 * π * _r_path) / (prob.resolution * 0.4f0)))
         field_coverage_paths(
             hot_sdf, entry_fn, exit_fn, n_ch;
             channel_depth      = Float32(prob.channel_depth_mm),
@@ -695,9 +707,9 @@ function solve(prob::CoolingProblem; verbose::Bool = true)
             bbox_max           = bmax,
             resolution         = prob.resolution,
             solid_sdf          = solid_fn,
-            progress_weight    = Float32(clamp(prob.spiral_strength, 0.02, 0.5)),
+            progress_weight    = _pw_field,
             spiral_dir         = Float32(prob.spiral_dir >= 0 ? 1.0 : -1.0),
-            n_steps            = 8_000)
+            n_steps            = _n_steps)
     else
         surface_coverage_paths(
             hot_sdf, entry_fn, exit_fn, n_ch;
@@ -843,7 +855,7 @@ end
 """
     solve(::InfillProblem; verbose=true) → InfillSolution
 
-Records infill parameters.  Actual voxel-space work is done in `_apply_infill!`
+Records infill parameters.  Actual voxel-space work is done in `apply_infill!`
 (called from `render_all`) once the grid is fully carved.
 """
 function solve(prob::InfillProblem; verbose=true)
@@ -854,7 +866,7 @@ function solve(prob::InfillProblem; verbose=true)
 end
 
 """
-    _apply_infill!(grid, xs, ys, zs, infill)
+    apply_infill!(grid, xs, ys, zs, infill)
 
 Voxel-space infill: find connected deep-interior zones then carve lattice.
 
@@ -868,7 +880,7 @@ Steps:
   3. Keep components ≥ min_volume_mm3
   4. Carve lattice_fn into those voxels
 """
-function _apply_infill!(grid::Array{Float32,3}, xs, ys, zs, infill::InfillSolution)
+function apply_infill!(grid::Array{Float32,3}, xs, ys, zs, infill::InfillSolution)
     prob = infill.problem
     m    = prob.wall_margin_mm
     nx, ny, nz = size(grid)
@@ -968,7 +980,7 @@ end
 # RENDERING
 # ─────────────────────────────────────────────────────────────
 
-function _export_stl(grid, xs, ys, zs, filename::String)
+function export_stl(grid, xs, ys, zs, filename::String)
     verts, tris = isosurface(grid, MarchingCubes(iso=0.0f0), xs, ys, zs)
     mesh = GeometryBasics.Mesh(
         [Point3f(v...) for v in verts],
@@ -998,7 +1010,7 @@ function render(sol::CEMSolution;
     println("Voxelization   : $(round(time()-t0, digits=2))s")
     tolerance != 0f0 && (grid = offset(grid, tolerance))
     t1 = time()
-    _export_stl(grid, xs, ys, zs, output)
+    export_stl(grid, xs, ys, zs, output)
     println("Marching Cubes : $(round(time()-t1, digits=2))s")
     println("Total          : $(round(time()-t0, digits=2))s")
 end
@@ -1012,6 +1024,68 @@ function render(prob::CEMProblem; solve_kwargs=(), render_kwargs...)
     sol = solve(prob; solve_kwargs...)
     render(sol; render_kwargs...)
     sol
+end
+
+"""
+    render_all(sol::CoolingSolution; prefix, resolution, output_dir, carved_manifolds, infill)
+
+Voxelize a `CoolingSolution` and export two STL files:
+- `<output_dir>/<prefix>_solid.stl`   — solid body with channels carved
+- `<output_dir>/<prefix>_channels.stl` — channels alone
+"""
+function render_all(sol::CoolingSolution;
+                    prefix           :: String               = "out",
+                    resolution       :: Float32              = 0.5f0,
+                    output_dir       :: String               = "output",
+                    carved_manifolds :: Vector{ManifoldSolution} = ManifoldSolution[],
+                    infill           :: Union{InfillSolution,Nothing} = nothing)
+    resolution = Float32(resolution)
+    mkpath(output_dir)
+    (bmin, bmax) = bbox(sol)
+
+    solid_path = joinpath(output_dir, "$(prefix)_solid.stl")
+    ch_path    = joinpath(output_dir, "$(prefix)_channels.stl")
+    println("\n=== render CoolingSolution → $solid_path ===")
+    println("Volume     : $bmin → $bmax mm")
+    println("Resolution : $resolution mm")
+    t0 = time()
+
+    grid, xs, ys, zs = voxelize(sol._solid_sdf, bmin, bmax, resolution; use_gpu=false)
+    println("Voxelization   : $(round(time()-t0, digits=2))s")
+
+    ch_grid = fill(1f0, size(grid)...)
+
+    plenum_covered = Set{Vec3}()
+    for m in carved_manifolds
+        m.carved || continue
+        for p in covered_ports(m)
+            push!(plenum_covered, p)
+        end
+    end
+    free_ports = filter(p -> !any(q -> sqrt(sum((p-q).^2)) < 0.5f0, plenum_covered),
+                        vcat(sol._ports_entry, sol._ports_exit))
+
+    connectors = port_connectors(free_ports, sol._solid_sdf, sol.channel_radius_mm)
+    carve_channels!(grid, ch_grid, xs, ys, zs, sol.paths, sol.channel_radius_mm)
+    carve_channels!(grid, ch_grid, xs, ys, zs, connectors, sol.channel_radius_mm)
+
+    for mani in carved_manifolds
+        mani.carved || continue
+        (mbmin, mbmax) = bbox(mani)
+        carve_sdf!(grid, xs, ys, zs, mani._geometry_sdf, mbmin, mbmax)
+    end
+
+    if infill !== nothing
+        recompute_sdf!(grid, resolution)
+        apply_infill!(grid, xs, ys, zs, infill)
+    end
+
+    t1 = time()
+    export_stl(grid, xs, ys, zs, solid_path)
+    println("Marching Cubes : $(round(time()-t1, digits=2))s")
+    println("Total          : $(round(time()-t0, digits=2))s")
+
+    export_stl(ch_grid, xs, ys, zs, ch_path)
 end
 
 # ─────────────────────────────────────────────────────────────
