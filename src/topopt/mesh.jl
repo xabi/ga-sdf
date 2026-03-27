@@ -47,8 +47,8 @@ Ferrite crée automatiquement les facesets suivants :
 """
 function ferrite_grid(m::TopOptMesh)
     generate_grid(Hexahedron, (m.nx, m.ny, m.nz),
-                  Vec{3}((0.0, 0.0, 0.0)),
-                  Vec{3}((m.hx * m.nx, m.hy * m.ny, m.hz * m.nz)))
+                  Ferrite.Vec{3}((0.0, 0.0, 0.0)),
+                  Ferrite.Vec{3}((m.hx * m.nx, m.hy * m.ny, m.hz * m.nz)))
 end
 
 """

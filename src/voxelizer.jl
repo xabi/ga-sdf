@@ -121,9 +121,12 @@ end
 """
     carve_path!(grid, xs, ys, zs, paths, profile, r_bound; up, fixed_up)
 
-Efficient path-first carving: iterate over frames and only touch voxels within
-`r_bound` of each frame centre.  O(n_frames × (r_bound/dx)³) vs the O(n_voxels
-× n_frames) cost of evaluating a sweep SDF over the full grid.
+Efficient path-first carving for **arbitrary cross-section profiles** (figure-8,
+ellipse, rect, …).  Use this whenever the channel cross-section is not circular.
+For circular channels, prefer `carve_channels!` which is simpler and equally fast.
+
+Iterates over Frames (one Motor per path point) and only touches voxels within
+`r_bound` of each frame centre.  O(n_frames × (r_bound/dx)³).
 
 For each frame M:
   - transform voxel to local frame: p_l = motor_to_local(M, p)
@@ -169,6 +172,50 @@ function carve_path!(solid_grid::Array{Float32,3}, xs, ys, zs,
 end
 
 """
+    paint_path!(grid, xs, ys, zs, paths, profile, r_bound; fixed_up)
+
+Frame-first SDF painting for **channel-only** grids.  Identical layout to
+`carve_path!` but stores `min(grid, profile_val)` — so the channel interior
+becomes negative and the exterior stays at its initial positive value.
+
+Initialise `grid` to a large positive constant before calling, then run
+marching cubes on the result to extract the channel surface.
+O(n_frames × (r_bound/dx)³).
+"""
+function paint_path!(grid::Array{Float32,3}, xs, ys, zs,
+                     paths::Vector{Vector{Vec3}}, profile, r_bound::Float32;
+                     up::Vec3 = Vec3(0f0, 0f0, 1f0),
+                     fixed_up::Bool = false)
+    nx, ny, nz = size(grid)
+    dx = Float32(xs[2] - xs[1])
+    dy = Float32(ys[2] - ys[1])
+    dz = Float32(zs[2] - zs[1])
+    pad_i = ceil(Int, r_bound / dx) + 1
+    pad_j = ceil(Int, r_bound / dy) + 1
+    pad_k = ceil(Int, r_bound / dz) + 1
+
+    for path in paths
+        length(path) < 2 && continue
+        F = Frames(path; up=up, fixed_up=fixed_up)
+        for M in F.motors
+            c = M.t
+            ci = clamp(round(Int, (c[1] - xs[1]) / dx) + 1, 1, nx)
+            cj = clamp(round(Int, (c[2] - ys[1]) / dy) + 1, 1, ny)
+            ck = clamp(round(Int, (c[3] - zs[1]) / dz) + 1, 1, nz)
+            i0 = max(1, ci - pad_i);  i1 = min(nx, ci + pad_i)
+            j0 = max(1, cj - pad_j);  j1 = min(ny, cj + pad_j)
+            k0 = max(1, ck - pad_k);  k1 = min(nz, ck + pad_k)
+            for kk in k0:k1, jj in j0:j1, ii in i0:i1
+                p   = Vec3(xs[ii], ys[jj], zs[kk])
+                p_l = motor_to_local(M, p)
+                val = Float32(profile(p_l[1], p_l[2]))
+                @inbounds grid[ii, jj, kk] = min(grid[ii, jj, kk], val)
+            end
+        end
+    end
+end
+
+"""
     port_connectors(ports, solid_sdf, r_mm; step=nothing, max_steps=60)
 
 For each port (a point inside the solid), march along ∇solid_sdf until outside,
@@ -208,14 +255,15 @@ end
 """
     carve_channels!(solid_grid, ch_grid, xs, ys, zs, paths, r_mm)
 
-Voxel-space boolean subtraction of cylindrical channels from a solid voxel grid.
+Efficient path-first carving for **circular channels**.  Use this for round tubes.
+For non-circular profiles (figure-8, ellipse, …), use `carve_path!` instead.
 
 For each path segment (capsule), iterates only over voxels in its local bounding box.
-Voxels within radius `r_mm` of a segment are updated:
+O(n_segments × (r_mm/dx)³).  Updates both grids in-place:
 - `solid_grid[i,j,k] = max(val, r_mm - dist)` → carves the channel from the solid.
 - `ch_grid[i,j,k]    = min(val, dist - r_mm)` → builds the channel tube (negative inside).
 
-Both grids are modified in-place. Initialize `ch_grid` to +1f0 before calling.
+Initialize `ch_grid` to +1f0 before calling.
 """
 function carve_channels!(solid_grid::Array{Float32,3},
                          ch_grid::Array{Float32,3},

@@ -976,16 +976,20 @@ function field_coverage_paths(
     resolution       :: Float32 = 1.0f0,
     solid_sdf               = nothing,
     progress_weight          = 0.15f0,   # Float32 or (p::Vec3) -> Float32
-    spiral_dir       :: Float32 = 1.0f0,
+    spiral_dir               = 1.0f0,   # Float32 or (p::Vec3) -> Float32
     n_steps          :: Int     = 8_000,
     entry_dilate     :: Int     = 0,
     exit_dilate      :: Int     = 0,
+    shell_sdf_override       = nothing,  # bypass internal shell construction
+    project_fn               = nothing,  # custom projection fn(p::Vec3) -> Vec3; overrides _project_to_level!
 )
     println("=== Field coverage paths ===")
 
     # ── 1. Shell mask + harmonic map ─────────────────────────────────────────
     shell_half = max(channel_d * 0.6f0, resolution * 1.1f0)
-    shell_sdf  = if solid_sdf !== nothing
+    shell_sdf  = if shell_sdf_override !== nothing
+        shell_sdf_override
+    elseif solid_sdf !== nothing
         let d = channel_depth, r = shell_half, sol = solid_sdf
             p -> Float32(sol(p)) >= 0f0 ? 1f0 :
                  abs(Float32(hot_surface_sdf(p)) - d) - r
@@ -1024,7 +1028,8 @@ function field_coverage_paths(
     n_ch = length(starts)
 
     # ── 3. Velocity: iso-contour following + exit drift (pw = per-path adaptive)
-    sd = spiral_dir
+    # spiral_dir may be a scalar Float32 or a function p::Vec3 -> Float32
+    _sd_fn = spiral_dir isa Function ? spiral_dir : (p -> Float32(spiral_dir))
 
     function velocity(p::Vec3, pw_local::Float32)
         # Surface normal
@@ -1042,6 +1047,7 @@ function field_coverage_paths(
         d = d / dn
 
         # Lateral: cross(n, d) → follows iso-contour of φ on the surface
+        sd = _sd_fn(p)
         l = sd * Vec3(n[2]*d[3] - n[3]*d[2],
                       n[3]*d[1] - n[1]*d[3],
                       n[1]*d[2] - n[2]*d[1])
@@ -1059,6 +1065,8 @@ function field_coverage_paths(
     exit_thr     = 0.95f0
     max_pts      = n_steps   # outer loop is the sole length limit
     target_depth = channel_depth + shell_half * 0.3f0
+    _do_project  = project_fn !== nothing ? project_fn :
+                   (p -> _project_to_level!(hot_surface_sdf, p, target_depth, sdf_eps))
 
     # Adaptive pw: boost x1.5 when stagnating, recover toward base when progressing.
     # Cap at 0.5 to avoid RK4 steps overshooting outside the shell.
@@ -1098,13 +1106,13 @@ function field_coverage_paths(
             k4 = velocity(pos[i] +       dt*k3,  pw_eff[i])
             p_new = pos[i] + (dt/6f0)*(k1 + 2f0*k2 + 2f0*k3 + k4)
 
-            p_new = _project_to_level!(hot_surface_sdf, p_new, target_depth, sdf_eps)
+            p_new = _do_project(p_new)
             φ_new = _φ_at(φ, xs, ys, zs, p_new)
 
             if isnan(φ_new)
                 for scale in (0.5f0, 0.25f0, 0.1f0)
                     p_try = pos[i] + scale * (p_new - pos[i])
-                    p_try = _project_to_level!(hot_surface_sdf, p_try, target_depth, sdf_eps)
+                    p_try = _do_project(p_try)
                     φ_try = _φ_at(φ, xs, ys, zs, p_try)
                     if !isnan(φ_try); p_new = p_try; φ_new = φ_try; break; end
                 end

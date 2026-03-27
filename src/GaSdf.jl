@@ -55,7 +55,6 @@ export SpikeProblem, SpikeSolution
 export CoolingProblem, CoolingSolution
 export ManifoldProblem, ManifoldSolution
 export StructuralProblem, StructuralSolution
-export RenormProblem, RenormSolution
 export InfillProblem, InfillSolution
 export HeatExchangerProblem, HeatExchangerSolution
 export TopOptProblem, TopOptSolution, RectDomain
@@ -100,7 +99,7 @@ export sdf_helix, sdf_thread, sdf_knurl
 export place, compose
 
 # Voxelizer
-export voxelize, offset, carve_sdf!, port_connectors, carve_channels!, recompute_sdf!
+export voxelize, offset, carve_sdf!, port_connectors, carve_channels!
 export carve_path!, paint_path!
 
 # Harmonic paths
@@ -150,7 +149,7 @@ export render_hx, render_hx_channels
 export size_aerospike, aerospike_spike_body_sdf, spike_setup
 
 # TopOpt
-export SIMPParams, TopOptMesh, TopOptResult
+export SIMPParams, TopOptMesh, TopOptResult, FilterCache
 export nelems, nnodes_mesh, node_id
 export ferrite_grid, setup_dofhandler
 export make_cellvalues, element_stiffness, element_stiffness_unit

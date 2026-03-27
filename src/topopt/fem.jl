@@ -122,8 +122,8 @@ function assemble_global_K!(K::SparseMatrixCSC, dh::DofHandler,
                              pr::SIMPParams)
     assembler = start_assemble(K)
     for (e, cell) in enumerate(CellIterator(dh))
-        reinit!(cv, cell)
+        Ferrite.reinit!(cv, cell)
         ke = element_stiffness(cv, ρ[e], pr)
-        assemble!(assembler, celldofs(cell), ke)
+        Ferrite.assemble!(assembler, celldofs(cell), ke)
     end
 end

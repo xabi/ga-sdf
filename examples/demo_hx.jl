@@ -68,7 +68,11 @@ function demo_hx_cylinder(;
         resolution      = 1.0f0,   # path planning resolution
         render_res      = 0.5f0,   # STL render resolution
         n_channels      = 1,
-        progress_weight = 0.15f0)
+        n_layers        = 2,
+        layer_gap_mm    = 3.0,
+        progress_weight = 0.10f0,
+        pitch_factor    = 2.8,
+        spiral_dir      = 1.0f0)
 
     R = Float32(R_mm);  Lh = Float32(L_mm / 2)
     sol = solve(HeatExchangerProblem(
@@ -87,9 +91,14 @@ function demo_hx_cylinder(;
         wall_t          = Float64(wall_t),
         resolution      = Float32(resolution),
         n_channels      = n_channels,
-        progress_weight = Float32(progress_weight)))
+        n_layers        = n_layers,
+        layer_gap_mm    = layer_gap_mm,
+        progress_weight = Float32(progress_weight),
+        pitch_factor    = Float64(pitch_factor),
+        spiral_dir      = Float32(spiral_dir)))
     println(sol)
     render_hx(sol; prefix="hx_cyl", resolution=render_res, output_dir=OUTPUT_DIR_HX)
+    Base.invokelatest(render_hx_channels, sol; prefix="hx_cyl_channels", resolution=render_res, output_dir=OUTPUT_DIR_HX, tight_bbox=true)
     return sol
 end
 
@@ -134,6 +143,7 @@ function demo_hx_annular(;
         progress_weight = Float32(progress_weight)))
     println(sol)
     render_hx(sol; prefix="hx_ann", output_dir=OUTPUT_DIR_HX)
+    Base.invokelatest(render_hx_channels, sol; prefix="hx_ann_channels", output_dir=OUTPUT_DIR_HX, tight_bbox=true)
     return sol
 end
 

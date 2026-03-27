@@ -88,7 +88,7 @@ function simp_solve(pr::SIMPParams, m::TopOptMesh,
 
     # ── Pré-calculs ─────────────────────────────────────────────────────────
     K          = allocate_matrix(dh)
-    H, Hs      = build_filter(m, pr.rmin)
+    fc         = build_filter(m, pr.rmin)
     compliance_hist = Float64[]
     linsolve   = nothing   # cache LinearSolve — initialisé à la 1ʳᵉ itération
     ρ_proj      = similar(ρ)   # densité projetée ρ̄ = H_β(ρ̃)
@@ -121,7 +121,7 @@ function simp_solve(pr::SIMPParams, m::TopOptMesh,
         iter > pr.maxiter && break   # budget total (toutes phases confondues)
 
         # 1. Filtre de densité : ρ̃ = H·ρ / Hs
-        filter_density!(ρ_filt, ρ, H, Hs)
+        filter_density!(ρ_filt, ρ, fc)
         _apply_passive!(ρ_filt, passive_solid, passive_void)
 
         # 2. Projection Heaviside : ρ̄ = H_β(ρ̃)
@@ -155,7 +155,7 @@ function simp_solve(pr::SIMPParams, m::TopOptMesh,
         heaviside_sensitivity!(dc, ρ_filt, β)   # dc ← dC/dρ̄ · dρ̄/dρ̃  (= dC/dρ̃)
         for e in passive_solid; dc[e] = 0.0; end
         for e in passive_void;  dc[e] = 0.0; end
-        filter_sensitivity!(dc_filt, dc, H, Hs) # dc_filt ← Hᵀ·(dc/Hs)  (= dC/dρ)
+        filter_sensitivity!(dc_filt, dc, fc)     # dc_filt ← Hᵀ·(dc/Hs)  (= dC/dρ)
 
         # 8. OC update sur la variable de design ρ (move limit de la phase)
         oc_update!(ρ_new, ρ, dc_filt, pr.volfrac; move=move_lim)

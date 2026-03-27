@@ -18,67 +18,6 @@ using Printf
 
 const OUTPUT_DIR = joinpath(@__DIR__, "..", "output")
 
-"""Render both the cooled solid and the channels alone into output/."""
-function render_all(sol::CoolingSolution; prefix="out", resolution=0.5f0,
-                    carved_manifolds::Vector{ManifoldSolution}=ManifoldSolution[],
-                    infill::Union{InfillSolution,Nothing}=nothing)
-    resolution = Float32(resolution)
-    mkpath(OUTPUT_DIR)
-    (bmin, bmax) = bbox(sol)
-
-    solid_path = joinpath(OUTPUT_DIR, "$(prefix)_solid.stl")
-    ch_path    = joinpath(OUTPUT_DIR, "$(prefix)_channels.stl")
-    println("\n=== render CoolingSolution → $solid_path ===")
-    println("Volume     : $bmin → $bmax mm")
-    println("Resolution : $resolution mm")
-    t0 = time()
-
-    # 1. Voxelize the solid body (cheap — simple analytical SDF)
-    grid, xs, ys, zs = voxelize(sol._solid_sdf, bmin, bmax, resolution; use_gpu=false)
-    println("Voxelization   : $(round(time()-t0, digits=2))s")
-
-    # 2. Carve channels + port connectors (through-holes at entry/exit)
-    ch_grid = fill(1f0, size(grid)...)
-
-    # Ports covered by a plenum manifold don't need individual connectors —
-    # the plenum tube already opens the path from the solid to the trunk.
-    plenum_covered = Set{Vec3}()
-    for m in carved_manifolds
-        m.carved || continue
-        for p in covered_ports(m)
-            push!(plenum_covered, p)
-        end
-    end
-    free_ports = filter(p -> !any(q -> norm(p - q) < 0.5f0, plenum_covered),
-                        vcat(sol._ports_entry, sol._ports_exit))
-
-    connectors = port_connectors(free_ports, sol._solid_sdf, sol.channel_radius_mm)
-    carve_channels!(grid, ch_grid, xs, ys, zs, sol.paths, sol.channel_radius_mm)
-    carve_channels!(grid, ch_grid, xs, ys, zs, connectors, sol.channel_radius_mm)
-
-    # 3. Carve plenum/annular manifolds into the solid
-    for mani in carved_manifolds
-        mani.carved || continue
-        (mbmin, mbmax) = bbox(mani)
-        carve_sdf!(grid, xs, ys, zs, mani._geometry_sdf, mbmin, mbmax)
-    end
-
-    # 4. Renorm + infill
-    if infill !== nothing
-        # Recompute SDF from the carved binary grid so eligibility check
-        # correctly reflects all cavity surfaces (channels + manifolds).
-        recompute_sdf!(grid, resolution)
-        _apply_infill!(grid, xs, ys, zs, infill)
-    end
-
-    t1 = time()
-    _export_stl(grid, xs, ys, zs, solid_path)
-    println("Marching Cubes : $(round(time()-t1, digits=2))s")
-    println("Total          : $(round(time()-t0, digits=2))s")
-
-    _export_stl(ch_grid, xs, ys, zs, ch_path)
-end
-
 # ─────────────────────────────────────────────────────────────
 # ── Problem 1 : Hollow sphere, hot inside, 8 meridional channels
 # ─────────────────────────────────────────────────────────────
@@ -140,7 +79,7 @@ function demo_sphere(;
     println("Physics : ", physics(cool_sol))
 
     # Render ──────────────────────────────────────────────────
-    render_all(cool_sol; prefix="sphere_cooling", resolution=resolution)
+    render_all(cool_sol; prefix="sphere_cooling", resolution=resolution, output_dir=OUTPUT_DIR)
 
     return cool_sol
 end
@@ -195,7 +134,7 @@ function demo_cylinder(;
         z_tip            = Float64( h/2 - cap_h)))
 
     println(cool_sol)
-    render_all(cool_sol; prefix="cylinder_cooling", resolution=resolution)
+    render_all(cool_sol; prefix="cylinder_cooling", resolution=resolution, output_dir=OUTPUT_DIR)
 
     return cool_sol
 end
@@ -302,11 +241,11 @@ function demo_cone(;
     println("\nRendering combined solid...")
     mkpath(OUTPUT_DIR)
     grid, xs, ys, zs = voxelize(combined_sdf, bbox_min, bbox_max, resolution; use_gpu=false)
-    _export_stl(grid, xs, ys, zs, joinpath(OUTPUT_DIR, "cone_cooling_solid.stl"))
+    export_stl(grid, xs, ys, zs, joinpath(OUTPUT_DIR, "cone_cooling_solid.stl"))
 
     all_ch_sdf = p -> sdf_union(surface_sol._channel_sdf(p), tube_ch(p))
     grid2, xs2, ys2, zs2 = voxelize(all_ch_sdf, bbox_min, bbox_max, resolution; use_gpu=false)
-    _export_stl(grid2, xs2, ys2, zs2, joinpath(OUTPUT_DIR, "cone_cooling_channels.stl"))
+    export_stl(grid2, xs2, ys2, zs2, joinpath(OUTPUT_DIR, "cone_cooling_channels.stl"))
 
     return surface_sol
 end
@@ -367,7 +306,7 @@ function demo_cone_field(;
         spiral_dir       = Float64(spiral_dir)))
 
     println(sol)
-    render_all(sol; prefix="cone_field", resolution=resolution)
+    render_all(sol; prefix="cone_field", resolution=resolution, output_dir=OUTPUT_DIR)
     return sol
 end
 
@@ -427,7 +366,7 @@ function demo_bicone_field(;
         spiral_dir       = Float64(spiral_dir)))
 
     println(sol)
-    render_all(sol; prefix="bicone_$(path_method)", resolution=resolution)
+    render_all(sol; prefix="bicone_$(path_method)", resolution=resolution, output_dir=OUTPUT_DIR)
     return sol
 end
 
@@ -486,32 +425,30 @@ function demo_bicone_full(;
 
     println(cool_sol)
 
-    # ── 2. Outlet manifold (collect) — renorm après cooling
-    renorm1   = solve(RenormProblem(cool_sol))
+    # ── 2. Outlet manifold (collect)
     trunk_out = Vec3(0f0, 0f0, -Float32(H) * 0.4f0)
     mani_out  = solve(ManifoldProblem(:collect, 2e-5, trunk_out, cool_sol;
-                      topology=topology, dp_max_Pa=20_000.0, upstream=renorm1))
+                      topology=topology, dp_max_Pa=20_000.0, upstream=cool_sol))
 
-    # ── 3. Inlet manifold (distribute) — renorm après mani_out
-    renorm2   = solve(RenormProblem(mani_out))
+    # ── 3. Inlet manifold (distribute)
     trunk_in  = Vec3(0f0, 0f0, -Float32(H) * 0.4f0)
     mani_in   = solve(ManifoldProblem(:distribute, 2e-5, trunk_in, cool_sol;
-                      topology=:annular, dp_max_Pa=20_000.0, upstream=renorm2))
+                      topology=:annular, dp_max_Pa=20_000.0, upstream=mani_out))
 
     # ── 4. Render ────────────────────────────────────────────
     # Bicone brut (sans canaux) pour référence
     grid0, xs0, ys0, zs0 = voxelize(bicone_solid, bbox_min, bbox_max, resolution; use_gpu=false)
-    _export_stl(grid0, xs0, ys0, zs0, joinpath(OUTPUT_DIR, "bicone_full_raw.stl"))
+    export_stl(grid0, xs0, ys0, zs0, joinpath(OUTPUT_DIR, "bicone_full_raw.stl"))
 
     # Infill — gyroid dans les zones profondes
-    renorm3    = solve(RenormProblem(mani_in))
-    infill_sol = solve(InfillProblem(renorm3, 2.0;
+    infill_sol = solve(InfillProblem(mani_in, 2.0;
                        min_volume_mm3 = 300,
                        lattice_fn     = (p, t) -> sdf_gyroid(p, 0.25f0, t),
                        lattice_t      = 0.3f0))
 
     # Cooling solid + canaux + plenums creusés + infill
     render_all(cool_sol; prefix="bicone_full_cooling", resolution=resolution,
+               output_dir=OUTPUT_DIR,
                carved_manifolds=ManifoldSolution[mani_in, mani_out],
                infill=infill_sol)
 
@@ -521,7 +458,7 @@ function demo_bicone_full(;
         mani.carved && continue   # plenum : pas de pièce séparée
         (mbmin, mbmax) = bbox(mani)
         grid, xs, ys, zs = voxelize(mani._geometry_sdf, mbmin, mbmax, resolution; use_gpu=false)
-        _export_stl(grid, xs, ys, zs, joinpath(OUTPUT_DIR, "bicone_full_$(name).stl"))
+        export_stl(grid, xs, ys, zs, joinpath(OUTPUT_DIR, "bicone_full_$(name).stl"))
     end
 
     println("\nDone.")
@@ -562,7 +499,7 @@ function demo_mypart(; resolution=0.8f0)
         resolution       = resolution))
 
     println(sol)
-    render_all(sol; prefix="mypart_cooling", resolution=resolution)
+    render_all(sol; prefix="mypart_cooling", resolution=resolution, output_dir=OUTPUT_DIR)
     return sol
 end
 =#

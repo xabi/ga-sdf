@@ -423,39 +423,6 @@ base_solid(s::ManifoldSolution) = s.problem.upstream !== nothing ? base_solid(s.
 
 # ─────────────────────────────────────────────────────────────
 
-"""
-    RenormProblem(upstream)
-
-Marker problem: tells the renderer to call `recompute_sdf!` on the voxel grid
-after all upstream carvings, before the next problem uses it.
-
-Lazy at solve time — no voxelization performed until render.
-Delegates all protocol methods (bbox, remaining_solid, base_solid, …) to upstream.
-"""
-struct RenormProblem <: CEMProblem
-    upstream :: CEMSolution
-end
-
-struct RenormSolution <: CEMSolution
-    problem   :: RenormProblem
-    _bbox_min :: Vec3
-    _bbox_max :: Vec3
-end
-
-geometry_sdf(s::RenormSolution)    = geometry_sdf(s.problem.upstream)
-bbox(s::RenormSolution)            = (s._bbox_min, s._bbox_max)
-remaining_solid(s::RenormSolution) = remaining_solid(s.problem.upstream)
-base_solid(s::RenormSolution)      = base_solid(s.problem.upstream)
-port_positions(s::RenormSolution)  = port_positions(s.problem.upstream)
-port_exits(s::RenormSolution)      = port_exits(s.problem.upstream)
-channel_radius(s::RenormSolution)  = channel_radius(s.problem.upstream)
-physics(s::RenormSolution)         = physics(s.problem.upstream)
-
-function solve(prob::RenormProblem; verbose=true)
-    verbose && println("RenormProblem — SDF will be recomputed at render time")
-    (bmin, bmax) = bbox(prob.upstream)
-    RenormSolution(prob, bmin, bmax)
-end
 
 # ─────────────────────────────────────────────────────────────
 
@@ -870,15 +837,16 @@ end
 
 Voxel-space infill: find connected deep-interior zones then carve lattice.
 
-Requires `recompute_sdf!` to have been called on the grid beforehand so that
-`grid[i,j,k]` correctly reflects distance to ALL surfaces (outer wall,
-channels, manifold cavities).
-
 Steps:
-  1. Erode by wall_margin → eligible voxels (grid[i,j,k] + margin < 0)
-  2. DFS connected components on eligible voxels
-  3. Keep components ≥ min_volume_mm3
-  4. Carve lattice_fn into those voxels
+  1. Erode par wall_margin → voxels éligibles via SDF analytique de `remaining_solid`
+  2. DFS (Depth-First Search, parcours en profondeur) composantes connexes
+  3. Garder composantes ≥ min_volume_mm3
+  4. Creuser lattice_fn dans ces voxels
+
+Le test d'éligibilité utilise `remaining_solid(prob.upstream)` — la SDF analytique
+de la géométrie restante (paroi extérieure moins tous les canaux creusés).
+Cela évite de recomputer les distances sur la grille entière (BFS approché) :
+la SDF analytique est exacte et ne nécessite pas de pré-traitement.
 """
 function apply_infill!(grid::Array{Float32,3}, xs, ys, zs, infill::InfillSolution)
     prob = infill.problem
@@ -886,10 +854,23 @@ function apply_infill!(grid::Array{Float32,3}, xs, ys, zs, infill::InfillSolutio
     nx, ny, nz = size(grid)
     res  = length(xs) > 1 ? xs[2] - xs[1] : 1f0
 
-    # ── 1. Eligible voxels: grid already renormalized — simple threshold ──────
+    # SDF analytique du solide restant (paroi − canaux − manifolds).
+    # remaining_solid(upstream) compose toutes les soustractions en amont.
+    # Valeur < 0 = intérieur solide ; valeur = distance à la surface la plus proche.
+    solid_sdf = remaining_solid(prob.upstream)
+
+    # ── 1. Eligible voxels ────────────────────────────────────────────────────
+    # Pré-filtre rapide : grid[i,j,k] < 0 identifie correctement les voxels
+    # solides (le signe est fiable même si les distances proches des canaux
+    # ne le sont pas). On n'évalue la SDF analytique (coûteuse) que pour les
+    # candidats solides, pas pour les 100% de voxels de la grille.
     eligible = falses(nx, ny, nz)
-    for k in 1:nz, j in 1:ny, i in 1:nx
-        @inbounds grid[i,j,k] + m < 0f0 && (@inbounds eligible[i,j,k] = true)
+    Threads.@threads for k in 1:nz
+        for j in 1:ny, i in 1:nx
+            @inbounds grid[i,j,k] >= 0f0 && continue   # void — skip
+            p = Vec3(xs[i], ys[j], zs[k])
+            solid_sdf(p) + m < 0f0 && (@inbounds eligible[i,j,k] = true)
+        end
     end
 
     # ── 2. DFS connected components ───────────────────────────────────────────
@@ -1076,7 +1057,6 @@ function render_all(sol::CoolingSolution;
     end
 
     if infill !== nothing
-        recompute_sdf!(grid, resolution)
         apply_infill!(grid, xs, ys, zs, infill)
     end
 

@@ -8,7 +8,10 @@
 #    demo_spike_full()       # 4. + infill
 # ============================================================
 
-include(joinpath(@__DIR__, "demo_cooling.jl"))
+using GaSdf
+using Printf
+
+const OUTPUT_DIR = joinpath(@__DIR__, "..", "output")
 
 # ─────────────────────────────────────────────────────────────
 # Step 1 — Geometry only
@@ -41,7 +44,7 @@ function demo_spike_raw(;
     mkpath(OUTPUT_DIR)
     grid, xs, ys, zs = voxelize(geo.spike_sdf, geo.bbox_min, geo.bbox_max,
                                 Float32(resolution); use_gpu=false)
-    _export_stl(grid, xs, ys, zs, joinpath(OUTPUT_DIR, "spike_raw.stl"))
+    export_stl(grid, xs, ys, zs, joinpath(OUTPUT_DIR, "spike_raw.stl"))
 end
 
 # ─────────────────────────────────────────────────────────────
@@ -97,7 +100,7 @@ function demo_spike_cool(;
         spiral_dir       = Float64(spiral_dir)))
 
     println(cool_sol)
-    render_all(cool_sol; prefix="spike_cool", resolution=resolution)
+    render_all(cool_sol; prefix="spike_cool", resolution=resolution, output_dir=OUTPUT_DIR)
     return cool_sol
 end
 
@@ -153,17 +156,16 @@ function demo_spike_manifolds(;
         z_tip            = Float64(-L_spike + cap_h_exit),
         spiral_dir       = Float64(spiral_dir)))
 
-    renorm1   = solve(RenormProblem(cool_sol))
     trunk_out = Vec3(0f0, 0f0, h_base + 2f0)
     mani_out  = solve(ManifoldProblem(:collect, 2e-5, trunk_out, cool_sol;
-                      topology=:plenum, dp_max_Pa=20_000.0, upstream=renorm1))
+                      topology=:plenum, dp_max_Pa=20_000.0, upstream=cool_sol))
 
-    renorm2  = solve(RenormProblem(mani_out))
     trunk_in = Vec3(0f0, 0f0, h_base + 4f0)
     mani_in  = solve(ManifoldProblem(:distribute, 2e-5, trunk_in, cool_sol;
-                     topology=:annular, dp_max_Pa=20_000.0, upstream=renorm2))
+                     topology=:annular, dp_max_Pa=20_000.0, upstream=mani_out))
 
     render_all(cool_sol; prefix="spike_mani", resolution=resolution,
+               output_dir=OUTPUT_DIR,
                carved_manifolds=ManifoldSolution[mani_in, mani_out])
 
     return cool_sol, mani_in, mani_out
@@ -221,23 +223,21 @@ function demo_spike_full(;
         z_tip            = Float64(-L_spike + cap_h_exit),
         spiral_dir       = Float64(spiral_dir)))
 
-    renorm1   = solve(RenormProblem(cool_sol))
     trunk_out = Vec3(0f0, 0f0, h_base + 2f0)
     mani_out  = solve(ManifoldProblem(:collect, 2e-5, trunk_out, cool_sol;
-                      topology=:dome, dp_max_Pa=20_000.0, upstream=renorm1))
+                      topology=:dome, dp_max_Pa=20_000.0, upstream=cool_sol))
 
-    renorm2  = solve(RenormProblem(mani_out))
     trunk_in = Vec3(0f0, 0f0, h_base + 4f0)
     mani_in  = solve(ManifoldProblem(:distribute, 2e-5, trunk_in, cool_sol;
-                     topology=:annular, dp_max_Pa=20_000.0, upstream=renorm2))
+                     topology=:annular, dp_max_Pa=20_000.0, upstream=mani_out))
 
-    renorm3    = solve(RenormProblem(mani_in))
-    infill_sol = solve(InfillProblem(renorm3, 2.0;
+    infill_sol = solve(InfillProblem(mani_in, 2.0;
                        min_volume_mm3 = 200,
                        lattice_fn     = (p, t) -> sdf_gyroid(p, 0.25f0, t),
                        lattice_t      = 0.3f0))
 
     render_all(cool_sol; prefix="spike_full", resolution=resolution,
+               output_dir=OUTPUT_DIR,
                carved_manifolds=ManifoldSolution[mani_in, mani_out],
                infill=infill_sol)
 

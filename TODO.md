@@ -34,7 +34,7 @@ Tout le reste est CPU — FEM Ferrite, path planning harmonique, topopt.
 
 Gains accessibles par ordre de facilité :
 
-- [ ] **Filtre topopt GPU** — remplacer `mul!(ρ_filt, H, ρ)` par `CUSPARSE.mv!` ; H déjà SparseMatrixCSC, gain 3-5×, effort faible
+- [x] **Filtre topopt GPU** — remplacer `mul!(ρ_filt, H, ρ)` par `CUSPARSE.mv!` ; H déjà SparseMatrixCSC, gain 3-5×, effort faible
 - [ ] **harmonic_map GPU** — activer l'extension CUSOLVER de LinearSolve.jl pour le solveur Laplacien creux ; gain 2-5×, effort moyen (weak-dep déjà en place)
 - [ ] **carve_path! GPU** — porter les boucles de frames sur GPU ; `motor_to_local` est pur Float32 → kernelizable ; gain 2-3×, effort moyen
 - [ ] **Narrow-band sur GPU** — adapter la stratégie 2-passes CPU (coarse→active) aux kernels CUDA/Metal ; gain 2-3× sur la voxelisation, effort moyen

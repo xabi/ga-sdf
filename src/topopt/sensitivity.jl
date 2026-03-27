@@ -34,11 +34,11 @@ function compute_sensitivity(pr::SIMPParams, dh::DofHandler,
     # Matrice unitaire identique pour tous les éléments (grille régulière)
     # On la calcule sur le premier élément
     first_cell = first(CellIterator(dh))
-    reinit!(cv, first_cell)
+    Ferrite.reinit!(cv, first_cell)
     ke0 = element_stiffness_unit(cv, pr)
 
     for (e, cell) in enumerate(CellIterator(dh))
-        reinit!(cv, cell)
+        Ferrite.reinit!(cv, cell)
         dofs = celldofs(cell)
         ue   = u[dofs]
         dc[e] = -material_derivative(pr, ρ[e]) * dot(ue, ke0 * ue)

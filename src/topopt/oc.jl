@@ -32,12 +32,12 @@ Mise à jour OC par bisection sur le multiplicateur de Lagrange.
 `ρ_new` mis à jour (pointe vers le même buffer).
 """
 function oc_update!(ρ_new::Vector{Float64}, ρ::Vector{Float64},
-                    dc::Vector{Float64}, volfrac::Float64)
+                    dc::Vector{Float64}, volfrac::Float64;
+                    move::Float64 = _OC_MOVE)
     ne = length(ρ)
 
     # Bisection sur λ ∈ [l1, l2]
     l1, l2 = 0.0, 1e9
-    move    = _OC_MOVE
 
     while (l2 - l1) / (l1 + l2 + eps()) > 1e-6
         lmid = 0.5 * (l1 + l2)
