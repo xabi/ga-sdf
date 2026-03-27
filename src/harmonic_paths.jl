@@ -70,12 +70,8 @@ function harmonic_map(mask::BitArray{3}, entry_mask::BitArray{3}, exit_mask::Bit
         end
     end
 
-    A    = sparse(rows, cols, vals, n, n)
-    prob = LinearProblem(A, b)
-    # Small systems: direct LU (fast, exact)
-    # Large systems: GMRES (no full factorization, O(n·k) memory)
-    alg    = n < 20_000 ? LUFactorization() : KrylovJL_GMRES()
-    φ_flat = LinearSolve.solve(prob, alg).u
+    A      = sparse(rows, cols, vals, n, n)
+    φ_flat = _harmonic_solve(A, b, n)
 
     # ── Rebuild 3D field ──────────────────────────────────────────────────────
     φ = fill(NaN, nx, ny, nz)
@@ -84,6 +80,32 @@ function harmonic_map(mask::BitArray{3}, entry_mask::BitArray{3}, exit_mask::Bit
         φ[i, j, k] = φ_flat[idx[i, j, k]]
     end
     return φ
+end
+
+# ── Harmonic solve dispatch ────────────────────────────────────────────────────
+
+# CPU : LU pour petits systèmes, GMRES (Krylov.jl) pour grands
+function _harmonic_solve(A::SparseMatrixCSC, b::Vector{Float64}, n::Int)
+    if HAS_CUDA && n >= 20_000
+        return _harmonic_solve_cuda(A, b, n)
+    end
+    alg = n < 20_000 ? LUFactorization() : KrylovJL_GMRES()
+    @printf("Harmonic solve : %s  (n=%d)\n",
+            n < 20_000 ? "LU CPU" : "GMRES CPU", n)
+    LinearSolve.solve(LinearProblem(A, b), alg).u
+end
+
+# GPU : transfert A→CuSparseMatrixCSR, b→CuArray, GMRES via Krylov.jl CUDA
+if HAS_CUDA
+    @eval begin
+        function _harmonic_solve_cuda(A, b, n)
+            @printf("Harmonic solve : GMRES GPU/CUSPARSE  (n=%d)\n", n)
+            A_d = CUDA.CUSPARSE.CuSparseMatrixCSR(A)
+            b_d = CUDA.CuArray(b)
+            sol = LinearSolve.solve(LinearProblem(A_d, b_d), KrylovJL_GMRES())
+            Array(sol.u)
+        end
+    end
 end
 
 function _dilate_mask(mask::BitArray{3}, inside::BitArray{3}, niter::Int)
@@ -982,6 +1004,7 @@ function field_coverage_paths(
     exit_dilate      :: Int     = 0,
     shell_sdf_override       = nothing,  # bypass internal shell construction
     project_fn               = nothing,  # custom projection fn(p::Vec3) -> Vec3; overrides _project_to_level!
+    project_fn_builder       = nothing,  # (φ, xs, ys, zs) -> (p::Vec3 -> Vec3); built after harmonic solve
 )
     println("=== Field coverage paths ===")
 
@@ -1019,6 +1042,11 @@ function field_coverage_paths(
 
     println("Solving Laplace ∇²φ = 0...")
     φ = harmonic_map(mask, entry_mask, exit_mask)
+
+    # project_fn_builder: build φ-aware projection now that the field is available
+    if project_fn_builder !== nothing && project_fn === nothing
+        project_fn = project_fn_builder(φ, xs, ys, zs)
+    end
 
     # ── 2. Seed entry frontier, project onto iso-surface ─────────────────────
     starts  = _sample_entry_points(entry_mask, mask, xs, ys, zs, n_channels)

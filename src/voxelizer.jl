@@ -8,13 +8,76 @@
 
 if HAS_CUDA
     @eval begin
-        function voxelize_kernel_cuda!(grid, scene_fn, xs, ys, zs, nx, ny, nz)
+        # ── Voxelization kernels ───────────────────────────────────────────────
+
+        function narrowband_coarse_kernel_cuda!(grid, active, scene_fn,
+                                                xs, ys, zs,
+                                                nx::Int32, ny::Int32, nz::Int32,
+                                                cnx::Int32, cny::Int32, cnz::Int32,
+                                                F::Int32, band::Float32)
+            idx = (blockIdx().x - 1i32) * blockDim().x + threadIdx().x
+            idx > cnx * cny * cnz && return
+
+            ci = ((idx - 1i32) % cnx) + 1i32
+            cj = ((idx - 1i32) ÷ cnx % cny) + 1i32
+            ck = ((idx - 1i32) ÷ (cnx * cny)) + 1i32
+
+            ii0 = (ci - 1i32) * F + 1i32
+            jj0 = (cj - 1i32) * F + 1i32
+            kk0 = (ck - 1i32) * F + 1i32
+
+            d = scene_fn(Vec3(xs[ii0], ys[jj0], zs[kk0]))
+
+            ii1 = min(ii0 + F - 1i32, nx)
+            jj1 = min(jj0 + F - 1i32, ny)
+            kk1 = min(kk0 + F - 1i32, nz)
+
+            if abs(d) <= band
+                for kk in kk0:kk1, jj in jj0:jj1, ii in ii0:ii1
+                    @inbounds active[ii, jj, kk] = 0x01
+                end
+            else
+                for kk in kk0:kk1, jj in jj0:jj1, ii in ii0:ii1
+                    @inbounds grid[ii, jj, kk] = d
+                end
+            end
+            return
+        end
+
+        function narrowband_fine_kernel_cuda!(grid, active, scene_fn,
+                                              xs, ys, zs,
+                                              nx::Int32, ny::Int32, nz::Int32)
             idx = (blockIdx().x - 1i32) * blockDim().x + threadIdx().x
             idx > nx * ny * nz && return
             i = ((idx - 1i32) % nx) + 1i32
             j = ((idx - 1i32) ÷ nx % ny) + 1i32
             k = ((idx - 1i32) ÷ (nx * ny)) + 1i32
+            @inbounds active[i, j, k] == 0x00 && return
             @inbounds grid[i, j, k] = scene_fn(Vec3(xs[i], ys[j], zs[k]))
+            return
+        end
+
+        # ── carve_path! kernel ─────────────────────────────────────────────────
+        # work[1,tid]=motor_idx  work[2,tid]=i  work[3,tid]=j  work[4,tid]=k
+        function carve_path_kernel_cuda!(solid_grid, work, motors,
+                                          xs, ys, zs, profile,
+                                          nx::Int32, ny::Int32, nz::Int32,
+                                          n_work::Int32)
+            tid = (blockIdx().x - 1i32) * blockDim().x + threadIdx().x
+            tid > n_work && return
+
+            mi = @inbounds work[1, tid]
+            ii = @inbounds work[2, tid]
+            jj = @inbounds work[3, tid]
+            kk = @inbounds work[4, tid]
+
+            M   = @inbounds motors[mi]
+            p_l = motor_to_local(M, Vec3(xs[ii], ys[jj], zs[kk]))
+            val = profile(p_l[1], p_l[2])
+
+            if val < 0f0
+                CUDA.@atomic solid_grid[ii, jj, kk] = max(solid_grid[ii, jj, kk], -val)
+            end
             return
         end
     end
@@ -22,12 +85,49 @@ end
 
 if HAS_METAL
     @eval begin
-        function voxelize_kernel_metal!(grid, scene_fn, xs, ys, zs, nx, ny, nz)
+        function narrowband_coarse_kernel_metal!(grid, active, scene_fn,
+                                                 xs, ys, zs,
+                                                 nx::Int32, ny::Int32, nz::Int32,
+                                                 cnx::Int32, cny::Int32, cnz::Int32,
+                                                 F::Int32, band::Float32)
+            idx = Int32(thread_position_in_grid_1d()) + Int32(1)
+            idx > cnx * cny * cnz && return
+
+            ci = ((idx - Int32(1)) % cnx) + Int32(1)
+            cj = ((idx - Int32(1)) ÷ cnx % cny) + Int32(1)
+            ck = ((idx - Int32(1)) ÷ (cnx * cny)) + Int32(1)
+
+            ii0 = (ci - Int32(1)) * F + Int32(1)
+            jj0 = (cj - Int32(1)) * F + Int32(1)
+            kk0 = (ck - Int32(1)) * F + Int32(1)
+
+            d = scene_fn(Vec3(xs[ii0], ys[jj0], zs[kk0]))
+
+            ii1 = min(ii0 + F - Int32(1), nx)
+            jj1 = min(jj0 + F - Int32(1), ny)
+            kk1 = min(kk0 + F - Int32(1), nz)
+
+            if abs(d) <= band
+                for kk in kk0:kk1, jj in jj0:jj1, ii in ii0:ii1
+                    @inbounds active[ii, jj, kk] = UInt8(1)
+                end
+            else
+                for kk in kk0:kk1, jj in jj0:jj1, ii in ii0:ii1
+                    @inbounds grid[ii, jj, kk] = d
+                end
+            end
+            return
+        end
+
+        function narrowband_fine_kernel_metal!(grid, active, scene_fn,
+                                               xs, ys, zs,
+                                               nx::Int32, ny::Int32, nz::Int32)
             idx = Int32(thread_position_in_grid_1d()) + Int32(1)
             idx > nx * ny * nz && return
             i = ((idx - Int32(1)) % nx) + Int32(1)
             j = ((idx - Int32(1)) ÷ nx % ny) + Int32(1)
             k = ((idx - Int32(1)) ÷ (nx * ny)) + Int32(1)
+            @inbounds active[i, j, k] == UInt8(0) && return
             @inbounds grid[i, j, k] = scene_fn(Vec3(xs[i], ys[j], zs[k]))
             return
         end
@@ -119,7 +219,7 @@ function carve_sdf!(solid_grid::Array{Float32,3}, xs, ys, zs,
 end
 
 """
-    carve_path!(grid, xs, ys, zs, paths, profile, r_bound; up, fixed_up)
+    carve_path!(grid, xs, ys, zs, paths, profile, r_bound; up, fixed_up, use_gpu)
 
 Efficient path-first carving for **arbitrary cross-section profiles** (figure-8,
 ellipse, rect, …).  Use this whenever the channel cross-section is not circular.
@@ -134,11 +234,28 @@ For each frame M:
 
 `profile` is any 2D SDF (x,y)->Float32 (e.g. `profile_figure8`, `profile_circle`).
 `r_bound` must be an upper bound on the profile radius (used to size the AABB).
+
+`use_gpu=true` (default) dispatches to CUDA when available.
+Profile closures must capture only Float32/isbitstype values for GPU use.
 """
 function carve_path!(solid_grid::Array{Float32,3}, xs, ys, zs,
                      paths::Vector{Vector{Vec3}}, profile, r_bound::Float32;
                      up::Vec3 = Vec3(0f0, 0f0, 1f0),
-                     fixed_up::Bool = false)
+                     fixed_up::Bool = false,
+                     use_gpu::Bool = true)
+    if use_gpu && HAS_CUDA
+        _carve_path_cuda!(solid_grid, xs, ys, zs, paths, profile, r_bound;
+                          up=up, fixed_up=fixed_up)
+        return
+    end
+    _carve_path_cpu!(solid_grid, xs, ys, zs, paths, profile, r_bound;
+                     up=up, fixed_up=fixed_up)
+end
+
+function _carve_path_cpu!(solid_grid::Array{Float32,3}, xs, ys, zs,
+                           paths::Vector{Vector{Vec3}}, profile, r_bound::Float32;
+                           up::Vec3 = Vec3(0f0, 0f0, 1f0),
+                           fixed_up::Bool = false)
     nx, ny, nz = size(solid_grid)
     dx = Float32(xs[2] - xs[1])
     dy = Float32(ys[2] - ys[1])
@@ -411,13 +528,98 @@ end
 if HAS_CUDA
     @eval begin
         function _voxelize_cuda(scene_fn, xs, ys, zs, nx, ny, nz)
-            xs_d, ys_d, zs_d = CUDA.CuArray(xs), CUDA.CuArray(ys), CUDA.CuArray(zs)
-            grid_d  = CUDA.CuArray{Float32}(undef, nx, ny, nz)
-            n_total = Int32(nx * ny * nz)
-            @cuda threads=256 blocks=cld(n_total, 256) voxelize_kernel_cuda!(
-                grid_d, scene_fn, xs_d, ys_d, zs_d, Int32(nx), Int32(ny), Int32(nz))
+            F    = Int32(4)
+            resolution = length(xs) > 1 ? xs[2] - xs[1] : 1f0
+            band = Float32(F) * resolution * sqrt(3f0) * 2f0
+
+            cnx = Int32(cld(nx, F))
+            cny = Int32(cld(ny, F))
+            cnz = Int32(cld(nz, F))
+            n_coarse = cnx * cny * cnz
+            n_fine   = Int32(nx * ny * nz)
+
+            xs_d = CUDA.CuArray(xs)
+            ys_d = CUDA.CuArray(ys)
+            zs_d = CUDA.CuArray(zs)
+            grid_d   = CUDA.CuArray{Float32}(undef, nx, ny, nz)
+            active_d = CUDA.zeros(UInt8, nx, ny, nz)
+
+            @cuda threads=256 blocks=cld(n_coarse, 256) narrowband_coarse_kernel_cuda!(
+                grid_d, active_d, scene_fn,
+                xs_d, ys_d, zs_d,
+                Int32(nx), Int32(ny), Int32(nz),
+                cnx, cny, cnz, F, band)
             CUDA.synchronize()
+
+            @cuda threads=256 blocks=cld(n_fine, 256) narrowband_fine_kernel_cuda!(
+                grid_d, active_d, scene_fn,
+                xs_d, ys_d, zs_d,
+                Int32(nx), Int32(ny), Int32(nz))
+            CUDA.synchronize()
+
+            pct = round(100f0 * Float32(CUDA.sum(active_d)) / Float32(n_fine), digits=1)
+            println("Narrow-band GPU: $(pct)% active (coarse ×$(F))")
             return Array(grid_d), xs, ys, zs
+        end
+
+        function _carve_path_cuda!(solid_grid::Array{Float32,3}, xs, ys, zs,
+                                    paths::Vector{Vector{Vec3}}, profile, r_bound::Float32;
+                                    up::Vec3 = Vec3(0f0, 0f0, 1f0),
+                                    fixed_up::Bool = false)
+            nx, ny, nz = size(solid_grid)
+            dx = Float32(xs[2] - xs[1])
+            dy = Float32(ys[2] - ys[1])
+            dz = Float32(zs[2] - zs[1])
+            pad_i = Int32(ceil(Int, r_bound / dx) + 1)
+            pad_j = Int32(ceil(Int, r_bound / dy) + 1)
+            pad_k = Int32(ceil(Int, r_bound / dz) + 1)
+
+            # ── Build flat work list on CPU ────────────────────────────────────
+            all_motors = Motor[]
+            work_items = NTuple{4, Int32}[]
+
+            for path in paths
+                length(path) < 2 && continue
+                F_frames = Frames(path; up=up, fixed_up=fixed_up)
+                for M in F_frames.motors
+                    push!(all_motors, M)
+                    mi = Int32(length(all_motors))
+                    c  = M.t
+                    ci = clamp(Int32(round(Int, (c[1] - xs[1]) / dx)) + Int32(1), Int32(1), Int32(nx))
+                    cj = clamp(Int32(round(Int, (c[2] - ys[1]) / dy)) + Int32(1), Int32(1), Int32(ny))
+                    ck = clamp(Int32(round(Int, (c[3] - zs[1]) / dz)) + Int32(1), Int32(1), Int32(nz))
+                    i0 = max(Int32(1), ci - pad_i);  i1 = min(Int32(nx), ci + pad_i)
+                    j0 = max(Int32(1), cj - pad_j);  j1 = min(Int32(ny), cj + pad_j)
+                    k0 = max(Int32(1), ck - pad_k);  k1 = min(Int32(nz), ck + pad_k)
+                    for kk in k0:k1, jj in j0:j1, ii in i0:i1
+                        push!(work_items, (mi, ii, jj, kk))
+                    end
+                end
+            end
+
+            isempty(work_items) && return
+
+            N = length(work_items)
+            work_mat = Matrix{Int32}(undef, 4, N)
+            for (n, (mi, ii, jj, kk)) in enumerate(work_items)
+                work_mat[1, n] = mi
+                work_mat[2, n] = ii
+                work_mat[3, n] = jj
+                work_mat[4, n] = kk
+            end
+
+            motors_d = CUDA.CuArray(all_motors)
+            work_d   = CUDA.CuArray(work_mat)
+            grid_d   = CUDA.CuArray(solid_grid)
+            xs_d = CUDA.CuArray(xs); ys_d = CUDA.CuArray(ys); zs_d = CUDA.CuArray(zs)
+
+            n_work = Int32(N)
+            @cuda threads=256 blocks=cld(n_work, 256) carve_path_kernel_cuda!(
+                grid_d, work_d, motors_d,
+                xs_d, ys_d, zs_d, profile,
+                Int32(nx), Int32(ny), Int32(nz), n_work)
+            CUDA.synchronize()
+            copyto!(solid_grid, grid_d)
         end
     end
 end
@@ -425,12 +627,33 @@ end
 if HAS_METAL
     @eval begin
         function _voxelize_metal(scene_fn, xs, ys, zs, nx, ny, nz)
-            xs_d, ys_d, zs_d = MtlArray(xs), MtlArray(ys), MtlArray(zs)
-            grid_d  = MtlArray{Float32}(undef, nx, ny, nz)
-            n_total = Int32(nx * ny * nz)
-            @metal threads=256 groups=cld(n_total, 256) voxelize_kernel_metal!(
-                grid_d, scene_fn, xs_d, ys_d, zs_d, Int32(nx), Int32(ny), Int32(nz))
+            F    = Int32(4)
+            resolution = length(xs) > 1 ? xs[2] - xs[1] : 1f0
+            band = Float32(F) * resolution * sqrt(3f0) * 2f0
+
+            cnx = Int32(cld(nx, F))
+            cny = Int32(cld(ny, F))
+            cnz = Int32(cld(nz, F))
+            n_coarse = cnx * cny * cnz
+            n_fine   = Int32(nx * ny * nz)
+
+            xs_d = MtlArray(xs); ys_d = MtlArray(ys); zs_d = MtlArray(zs)
+            grid_d   = MtlArray{Float32}(undef, nx, ny, nz)
+            active_d = fill!(MtlArray{UInt8}(undef, nx, ny, nz), 0x00)
+
+            @metal threads=256 groups=cld(n_coarse, 256) narrowband_coarse_kernel_metal!(
+                grid_d, active_d, scene_fn,
+                xs_d, ys_d, zs_d,
+                Int32(nx), Int32(ny), Int32(nz),
+                cnx, cny, cnz, F, band)
             Metal.synchronize()
+
+            @metal threads=256 groups=cld(n_fine, 256) narrowband_fine_kernel_metal!(
+                grid_d, active_d, scene_fn,
+                xs_d, ys_d, zs_d,
+                Int32(nx), Int32(ny), Int32(nz))
+            Metal.synchronize()
+
             return Array(grid_d), xs, ys, zs
         end
     end

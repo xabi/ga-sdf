@@ -90,7 +90,8 @@ function simp_solve(pr::SIMPParams, m::TopOptMesh,
     K          = allocate_matrix(dh)
     fc         = build_filter(m, pr.rmin)
     compliance_hist = Float64[]
-    linsolve   = nothing   # cache LinearSolve — initialisé à la 1ʳᵉ itération
+    linsolve   = nothing   # cache LinearSolve — réinitialisé à chaque phase
+    Pl_icc     = nothing   # ICC préconditionneur — reconstruit à chaque phase
     ρ_proj      = similar(ρ)   # densité projetée ρ̄ = H_β(ρ̃)
 
     # ── Continuation adaptative sur p + β (Heaviside) ────────────────────────
@@ -112,6 +113,8 @@ function simp_solve(pr::SIMPParams, m::TopOptMesh,
         pr_stage = continuation ? _simp_with_p(pr, p_val) : pr
         cv = make_cellvalues(pr_stage)
         stage_converged = false
+        linsolve = nothing   # reset pour reconstruire ICC à chaque phase
+        Pl_icc   = nothing
         pr.verbose && continuation &&
             @printf("── continuation p=%.0f  move=%.2f  β=%.0f  tol=%.0e ──\n",
                     p_val, move_lim, β, stage_tol)
@@ -136,9 +139,21 @@ function simp_solve(pr::SIMPParams, m::TopOptMesh,
         f_bc = copy(f)
         apply!(K, f_bc, ch)
 
-        # 4. CL + solve K u = f  — UMFPACK, cache réutilisé (sparsité fixe)
+        # 4. CL + solve K u = f
+        #   < 50k DOFs : UMFPACK  (LU direct, rapide)
+        #   ≥ 50k DOFs : CG + AMG (Algebraic MultiGrid, ~50 iters, scalable)
+        nd = ndofs(dh)
         if linsolve === nothing
-            linsolve = init(LinearProblem(K, f_bc), UMFPACKFactorization())
+            if nd < 50_000
+                linsolve = init(LinearProblem(K, f_bc), UMFPACKFactorization())
+                pr.verbose && @printf("  Solveur : UMFPACK  (nd=%d)\n", nd)
+            else
+                Pl_icc = AlgebraicMultigrid.aspreconditioner(
+                             AlgebraicMultigrid.smoothed_aggregation(K))
+                linsolve = init(LinearProblem(K, f_bc), KrylovJL_CG(); Pl=Pl_icc)
+                pr.verbose && @printf("  Solveur : CG+AMG  (nd=%d  phase p=%.0f)\n",
+                                      nd, p_val)
+            end
         else
             LinearSolve.reinit!(linsolve; A=K, b=f_bc)
         end

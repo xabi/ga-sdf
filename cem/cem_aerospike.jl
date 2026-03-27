@@ -283,8 +283,8 @@ Diamond orientation:
 Returns: `(spike_sdf, spike_hot, profile_fn, bbox_min, bbox_max, R_throat, L_spike, R_mount, h_base)`
 """
 function spike_setup(params;
-                     h_base::Float32     = params.L_spike * 1.5f0,
-                     R_mount::Float32    = params.wall_t * 2f0,
+                     h_base::Float32     = params.L_spike * 2.0f0,
+                     R_mount::Float32    = params.R_spike_t * 0.3f0,
                      base_power::Float32 = 2f0)
     spike_sdf, R_throat, L_spike =
         aerospike_spike_body_sdf(params, h_base, R_mount, base_power)

@@ -4,6 +4,7 @@ using LinearAlgebra
 using StaticArrays
 using SparseArrays
 using LinearSolve
+using AlgebraicMultigrid
 using Random
 using Printf
 using Statistics: mean
