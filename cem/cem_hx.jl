@@ -267,65 +267,79 @@ function solve(prob::HeatExchangerProblem; verbose::Bool=true)
         p -> f * D / (2f0 * π * max(sqrt(p[1]^2 + p[2]^2), D))
     end
 
-    # ── Spirale hélicoïdale continue ─────────────────────────────────────────
-    # Une seule coque épaisse couvrant toutes les profondeurs d_start→d_end.
-    # Pas de bridges : la projection φ-dépendante fait progresser la profondeur
-    # continûment avec l'avancement harmonique du chemin.
-    layer_step = Float32(D_outer_mm + prob.layer_gap_mm)
+    # ── Boustrophedon radial par couche ──────────────────────────────────────
+    # Chaque couche = une révolution complète à profondeur fixe.
+    # À la fin de la couche, step vers la profondeur suivante.
+    # Les couches paires vont entry→exit, les couches impaires exit→entry.
+    layer_step  = Float32(D_outer_mm + prob.layer_gap_mm)
+    _sdf_eps    = max(prob.resolution * 0.5f0, 0.2f0)
+    _depth_band = Float32(D_outer_mm) * 0.8f0
 
-    d_start  = _channel_depth
-    d_end    = _channel_depth + Float32(prob.n_layers - 1) * layer_step
-    d_center = (d_start + d_end) * 0.5f0
-    d_half   = (d_end - d_start) * 0.5f0 + Float32(D_outer_mm) * 0.6f0
+    all_paths = [Vec3[] for _ in 1:prob.n_channels]
 
-    # Coque unique couvrant toutes les profondeurs
-    helix_shell = if prob.solid !== nothing
-        let h=hot_sdf, dc=d_center, dh=d_half, s=prob.solid
-            p -> Float32(s(p)) >= 0f0 ? 1f0 : abs(h(p) - dc) - dh
-        end
-    else
-        let h=hot_sdf, dc=d_center, dh=d_half
-            p -> abs(h(p) - dc) - dh
-        end
-    end
+    for l in 0:(prob.n_layers - 1)
+        d_l = _channel_depth + Float32(l) * layer_step
 
-    # Entry ancré à la profondeur d_start, exit à d_end
-    _depth_band   = Float32(D_outer_mm) * 0.9f0
-    _entry_expand = d_start + Float32(D_outer_mm) * 0.6f0
-    _exit_expand  = d_end   + Float32(D_outer_mm) * 0.6f0
-    _exit_face    = prob.exit_sdf   # spirale continue : toujours face opposée
-
-    _entry_helix = let e=prob.entry_sdf, ed=_entry_expand, h=hot_sdf, ds=d_start, db=_depth_band
-        p -> max(Float32(e(p)) - ed, abs(h(p) - ds) - db)
-    end
-    _exit_helix = let e=_exit_face, ed=_exit_expand, h=hot_sdf, de=d_end, db=_depth_band
-        p -> max(Float32(e(p)) - ed, abs(h(p) - de) - db)
-    end
-
-    # Projection φ-dépendante : profondeur cible = d_start + (d_end - d_start) * φ(p)
-    _sdf_eps = max(prob.resolution * 0.5f0, 0.2f0)
-    _pfn_builder = let h=hot_sdf, ds=d_start, de=d_end, eps=_sdf_eps
-        (phi, xs, ys, zs) ->
-            p -> begin
-                phi_p  = clamp(Float32(_φ_at(phi, xs, ys, zs, p)), 0f0, 1f0)
-                target = ds + (de - ds) * phi_p
-                _project_to_level!(h, p, target, eps)
+        # Coque étroite à cette profondeur uniquement
+        layer_shell = if prob.solid !== nothing
+            let h=hot_sdf, dl=d_l, db=_depth_band, s=prob.solid
+                p -> Float32(s(p)) >= 0f0 ? 1f0 : abs(h(p) - dl) - db
             end
+        else
+            let h=hot_sdf, dl=d_l, db=_depth_band
+                p -> abs(h(p) - dl) - db
+            end
+        end
+
+        # Entry / exit ancrés à cette profondeur, alternés (boustrophedon)
+        _expand_l = d_l + Float32(D_outer_mm) * 0.6f0
+        _e1 = let e=prob.entry_sdf, ed=_expand_l, h=hot_sdf, dl=d_l, db=_depth_band
+            p -> max(Float32(e(p)) - ed, abs(h(p) - dl) - db)
+        end
+        _e2 = let e=prob.exit_sdf, ed=_expand_l, h=hot_sdf, dl=d_l, db=_depth_band
+            p -> max(Float32(e(p)) - ed, abs(h(p) - dl) - db)
+        end
+        _entry_l, _exit_l = iseven(l) ? (_e1, _e2) : (_e2, _e1)
+
+        # Projection à profondeur fixe pour cette couche
+        dl_f32 = Float32(d_l)
+        _proj_l = let h=hot_sdf, dl=dl_f32, eps=_sdf_eps
+            p -> _project_to_level!(h, p, dl, eps)
+        end
+
+        layer_paths = field_coverage_paths(
+            hot_sdf, _entry_l, _exit_l, prob.n_channels;
+            channel_depth      = d_l,
+            channel_d          = Float32(D_outer_mm),
+            bbox_min           = prob.bbox_min,
+            bbox_max           = prob.bbox_max,
+            resolution         = prob.resolution,
+            solid_sdf          = nothing,
+            progress_weight    = _pw,
+            spiral_dir         = prob.spiral_dir,
+            n_steps            = _n_steps,
+            shell_sdf_override = layer_shell,
+            project_fn         = _proj_l)
+
+        # Concaténer avec transition linéaire entre couches
+        for i in 1:prob.n_channels
+            lp = i <= length(layer_paths) ? layer_paths[i] : Vec3[]
+            isempty(lp) && continue
+            if !isempty(all_paths[i])
+                p_end   = all_paths[i][end]
+                p_start = lp[1]
+                dv  = p_start - p_end
+                n_t = max(2, ceil(Int, sqrt(dv[1]^2 + dv[2]^2 + dv[3]^2) /
+                                        Float32(prob.resolution)))
+                for t in 1:n_t
+                    push!(all_paths[i], p_end + (Float32(t) / Float32(n_t)) * dv)
+                end
+            end
+            append!(all_paths[i], lp)
+        end
     end
 
-    paths = field_coverage_paths(
-        hot_sdf, _entry_helix, _exit_helix, prob.n_channels;
-        channel_depth      = d_start,
-        channel_d          = Float32(D_outer_mm),
-        bbox_min           = prob.bbox_min,
-        bbox_max           = prob.bbox_max,
-        resolution         = prob.resolution,
-        solid_sdf          = nothing,
-        progress_weight    = _pw,
-        spiral_dir         = prob.spiral_dir,
-        n_steps            = prob.n_layers * _n_steps,
-        shell_sdf_override = helix_shell,
-        project_fn_builder = _pfn_builder)
+    paths = filter(p -> length(p) >= 2, all_paths)
 
     # ── Path length ────────────────────────────────────────────
     isempty(paths) && error("HeatExchangerProblem: no paths generated — check shell / entry / exit zones")
