@@ -2,6 +2,12 @@
 #  cem_hx.jl — Figure-8 two-fluid heat exchanger
 # ============================================================
 
+using Printf
+using GeometryBasics: Point3f, TriangleFace, Mesh
+using Meshing: isosurface, MarchingCubes
+using FileIO: save
+import GaSdf: _project_to_level!, _sdf_grad
+
 # ─────────────────────────────────────────────────────────────
 # PROBLEM
 # ─────────────────────────────────────────────────────────────
@@ -11,10 +17,9 @@
                          fluid_hot,  T_hot_in,  dp_max_hot,
                          fluid_cold, T_cold_in, dp_max_cold,
                          k_wall;
-                         solid, entry_sdf, exit_sdf,
-                         bbox_min, bbox_max, ...)
+                         solid, bbox_min, bbox_max, ...)
 
-Two-fluid figure-8 heat exchanger — one serpentine tube.
+Two-fluid figure-8 heat exchanger — single continuous boustrophedon helix.
 
 **Positional:**
 - `Q_W`         : target heat load [W]
@@ -27,18 +32,20 @@ Two-fluid figure-8 heat exchanger — one serpentine tube.
 - `k_wall`      : septum thermal conductivity [W/(m·K)]
 
 **Keywords (geometry):**
-- `solid`       : SDF of the host body (< 0 inside)
-- `entry_sdf`   : SDF of the hot-fluid entry zone (thin slab)
-- `exit_sdf`    : SDF of the hot-fluid exit zone (opposite face)
-- `bbox_min/max`: bounding box [mm]
-- `r_lobe`      : lobe radius [mm]          (default 3.0)
-- `w_wall`      : septum half-thickness [mm] (default 0.4)  → total = 2w
-- `wall_t`      : outer tube wall [mm]       (default 0.5)
-- `resolution`  : voxel step [mm]            (default 0.5)
-- `n_channels`      : number of parallel paths (default 1)
-- `wall_margin_mm`  : clearance between tube outer edge and solid surface [mm] (default 1.0)
-- `progress_weight` : drift toward exit (0=pure iso-contour, 1=straight; default 0.15)
-- `spiral_dir`      : +1 or -1 (default 1)
+- `solid`          : SDF of the host body (< 0 inside)
+- `bbox_min/max`   : bounding box [mm]
+- `r_lobe`         : lobe radius [mm]          (default 3.0)
+- `w_wall`         : septum half-thickness [mm] (default 0.4)
+- `wall_t`         : outer tube wall [mm]       (default 0.5)
+- `resolution`     : path + render step [mm]    (default 0.5)
+- `wall_margin_mm` : clearance from surface to channel centre [mm] (default 1.0)
+- `spiral_dir`     : +1 or -1                   (default 1)
+- `pitch_factor`   : vertical advance / D_outer per turn (default 2.3)
+- `lateral_sdf`    : optional — distance from the lateral heat-exchange surface
+                     (positive inside wall). When provided, caps are excluded.
+                     Example for cylinder of radius R: `p -> R - sqrt(p[1]²+p[2]²)`
+- `n_layers`       : concentric helical layers   (default 1)
+- `layer_gap_mm`   : radial gap between layers [mm] (default 0.5)
 """
 struct HeatExchangerProblem <: CEMProblem
     Q_W             :: Float64
@@ -50,32 +57,18 @@ struct HeatExchangerProblem <: CEMProblem
     dp_max_cold     :: Float64
     k_wall          :: Float64
     solid           :: Any
-    entry_sdf       :: Any
-    exit_sdf        :: Any
     bbox_min        :: Vec3
     bbox_max        :: Vec3
     r_lobe          :: Float64
     w_wall          :: Float64
     wall_t          :: Float64
     resolution      :: Float32
-    n_channels      :: Int
     wall_margin_mm  :: Float64
-    progress_weight :: Float32
     spiral_dir      :: Float32
-    # Pitch multiplier: actual pitch = pitch_factor × D_outer per revolution.
-    # 1.0 = one tube diameter per turn (minimum, may cause crossings due to numerical drift).
-    # 1.5 = safe default. Increase if tubes still cross.
     pitch_factor    :: Float64
-    # Optional: SDF of the lateral heat-exchange surface only (positive inside,
-    # zero on surface, negative outside).  When provided, path planning uses this
-    # instead of `solid` so that flat cap regions are excluded from the shell —
-    # same approach as spike_hot = -spike_sdf in the aerospike CEM.
-    # Example for a cylinder of radius R: p -> R - sqrt(p[1]^2 + p[2]^2)
     lateral_sdf     :: Any
-    # Concentric layers: n_layers=1 is a single spiral shell, n_layers=2 adds a
-    # second spiral nested inside at depth D_outer + layer_gap_mm, etc.
     n_layers        :: Int
-    layer_gap_mm    :: Float64   # wall thickness between consecutive layers [mm]
+    layer_gap_mm    :: Float64
 end
 
 function HeatExchangerProblem(
@@ -84,30 +77,24 @@ function HeatExchangerProblem(
         fluid_cold :: FluidProps, T_cold_in :: Float64, dp_max_cold :: Float64,
         k_wall     :: Float64;
         solid,
-        entry_sdf,
-        exit_sdf,
         bbox_min        :: Vec3,
         bbox_max        :: Vec3,
         r_lobe          :: Float64 = 3.0,
         w_wall          :: Float64 = 0.4,
         wall_t          :: Float64 = 0.5,
         resolution      :: Float32 = 0.5f0,
-        n_channels      :: Int     = 1,
-        wall_margin_mm  :: Float64 = 1.0,
-        progress_weight :: Float32 = 0.15f0,
+        wall_margin_mm  :: Float64 = 3.0,
         spiral_dir      :: Float32 = 1.0f0,
         pitch_factor    :: Float64 = 2.3,
         lateral_sdf            = nothing,
         n_layers        :: Int     = 1,
-        layer_gap_mm    :: Float64 = 0.5)
+        layer_gap_mm    :: Float64 = 1.5)
     HeatExchangerProblem(Q_W,
         fluid_hot, T_hot_in, dp_max_hot,
         fluid_cold, T_cold_in, dp_max_cold,
-        k_wall, solid, entry_sdf, exit_sdf,
-        bbox_min, bbox_max,
+        k_wall, solid, bbox_min, bbox_max,
         r_lobe, w_wall, wall_t, resolution,
-        n_channels, wall_margin_mm, progress_weight, spiral_dir,
-        pitch_factor, lateral_sdf,
+        wall_margin_mm, spiral_dir, pitch_factor, lateral_sdf,
         Int(n_layers), Float64(layer_gap_mm))
 end
 
@@ -117,44 +104,45 @@ end
 
 struct HeatExchangerSolution <: CEMSolution
     problem      :: HeatExchangerProblem
-    paths        :: Vector{Vector{Vec3}}   # full path through all layers (for thermal sizing)
-    paths_layer  :: Vector{Vector{Vec3}}   # layer sections only — bridge removed (for figure-8 carving)
-    bridge_paths :: Vector{Vector{Vec3}}   # 2 circular Hermite splines per bridge (hot + cold lobe)
+    paths        :: Vector{Vector{Vec3}}   # helix path(s) incl. radial exit extensions
     # Thermal
-    Q_W          :: Float64   # achieved [W]
-    Q_target     :: Float64   # requested [W]
+    Q_W          :: Float64
+    Q_target     :: Float64
     T_hot_out    :: Float64
     T_cold_out   :: Float64
     LMTD         :: Float64
     NTU          :: Float64
     ε            :: Float64
-    U            :: Float64   # overall HTC [W/(m²·K)]
-    A_septum_m2  :: Float64   # heat transfer area (septum) [m²]
+    U            :: Float64
+    A_septum_m2  :: Float64
     h_hot        :: Float64
     h_cold       :: Float64
     # Flow
     Re_hot       :: Float64
     Re_cold      :: Float64
-    v_hot        :: Float64   # [m/s]
+    v_hot        :: Float64
     v_cold       :: Float64
-    flow_hot     :: Float64   # [m³/s]
+    flow_hot     :: Float64
     flow_cold    :: Float64
-    dp_hot       :: Float64   # [Pa]
+    dp_hot       :: Float64
     dp_cold      :: Float64
     # Geometry
-    L_mm         :: Float64   # tube path length [mm]
+    L_mm         :: Float64
     D_outer_mm   :: Float64
     # SDFs
-    sdf_carved   :: Any       # solid with tube hole (wall material)
-    sdf_tube     :: Any       # figure-8 inner channel
+    sdf_carved   :: Any
+    sdf_tube     :: Any
     bbox_min     :: Vec3
     bbox_max     :: Vec3
     resolution   :: Float32
+    # Spiral endpoints (before tangential extension) + outward tangents
+    entry_point   :: Vec3
+    entry_tangent :: Vec3
+    exit_point    :: Vec3
+    exit_tangent  :: Vec3
 end
 
 # ── Protocole CEM ────────────────────────────────────────────────────────────
-# sdf_carved = solid body minus channel envelope (wall material restant)
-# sdf_tube   = inner channel (figure-8, lobe interne seulement)
 geometry_sdf(s::HeatExchangerSolution)    = s.sdf_carved
 remaining_solid(s::HeatExchangerSolution) = s.sdf_carved
 base_solid(s::HeatExchangerSolution)      = s.problem.solid
@@ -198,9 +186,6 @@ end
 # INTERNAL HELPERS
 # ─────────────────────────────────────────────────────────────
 
-# Velocity from dp budget (turbulent Blasius, Darcy-Weisbach):
-#   ΔP = 0.316 Re^(−0.25) · (L/D) · ρv²/2
-#   → v^1.75 = ΔP · D^1.25 / (0.158 · ρ^0.75 · μ^0.25 · L)
 function _hx_v_from_dp(dp_Pa::Float64, D_m::Float64,
                         ρ::Float64, μ::Float64, L_m::Float64)
     dp_Pa ≤ 0.0 && return 0.0
@@ -220,6 +205,20 @@ function _path_length_mm(path::Vector{Vec3})
     Float64(L)
 end
 
+# Génère une tige qui sort du solide depuis p_start dans la direction dir.
+function _port_stem(solid, p_start::Vec3, dir::Vec3, r_tube::Float32, step::Float32)
+    d2 = dir[1]^2 + dir[2]^2 + dir[3]^2
+    dir = d2 > 1f-10 ? dir / sqrt(d2) : Vec3(0f0, 0f0, -1f0)
+    pts = Vec3[p_start]
+    p   = p_start
+    for _ in 1:500
+        Float32(solid(p)) > r_tube * 1.5f0 && break
+        p = p + step * dir
+        push!(pts, p)
+    end
+    push!(pts, p + dir * r_tube * 2f0)   # léger overshoot
+    pts
+end
 
 # ─────────────────────────────────────────────────────────────
 # SOLVE
@@ -232,129 +231,109 @@ function solve(prob::HeatExchangerProblem; verbose::Bool=true)
     t = Float32(prob.wall_t)
     D_outer_mm = 2.0 * (prob.r_lobe + prob.wall_t)
 
-    # ── Field coverage paths ───────────────────────────────────
-    # channel_depth: distance from the hot surface to the channel centre-line.
-    # Accounts for the full figure-8 lobe extent + user margin.
     _channel_depth = Float32(2 * prob.r_lobe + prob.w_wall + prob.wall_t + prob.wall_margin_mm)
 
-    # hot_sdf convention (same as spike_hot = -spike_sdf):
-    #   hot_sdf(p) > 0  inside the wall material (channel side)
-    #   hot_sdf(p) = 0  on the hot surface
-    #   hot_sdf(p) < 0  outside (gas / ambient)
-    # Using lateral_sdf when provided excludes flat cap regions from the shell,
-    # matching the spike approach and giving a much smaller Laplace system.
     hot_sdf = if prob.lateral_sdf !== nothing
         let l=prob.lateral_sdf; p -> Float32(l(p)) end
     else
         let s=prob.solid; p -> -Float32(s(p)) end
     end
 
-    # Expand entry/exit zones inward so they intersect the lateral shell.
-    _expand = _channel_depth + Float32(D_outer_mm) * 0.6f0
-    _entry_adj = let e=prob.entry_sdf, d=_expand; p -> Float32(e(p)) - d end
-    _exit_adj  = let e=prob.exit_sdf,  d=_expand; p -> Float32(e(p)) - d end
+    # ── Profils paramétriques z(t) et d(t) ───────────────────────────────────
+    layer_step = Float32(D_outer_mm + prob.layer_gap_mm)
+    _sdf_eps   = max(prob.resolution * 0.5f0, 0.2f0)
 
-    # Estimate n_steps: one spiral covers L_cyl / D_outer turns, each 2π·r long.
-    # Add 30% margin and divide by n_channels (parallel paths share the load).
-    _r_path  = Float32(min(prob.bbox_max[1], prob.bbox_max[2])) - 2f0 - _channel_depth
-    _L_cyl   = Float32(prob.bbox_max[3] - prob.bbox_min[3]) - 2f0 * _channel_depth
-    _n_steps = max(10_000,
-                   ceil(Int, 1.5f0 * (_L_cyl / Float32(D_outer_mm)) *
-                             (2f0 * π * _r_path) /
-                             (prob.resolution * 0.4f0)))
+    pitch             = Float32(prob.pitch_factor * D_outer_mm)
+    z_min             = Float32(prob.bbox_min[3]) + _channel_depth
+    z_max             = Float32(prob.bbox_max[3]) - _channel_depth
+    L_cyl             = z_max - z_min
+    n_turns_per_layer = max(1.0f0, L_cyl / pitch)
+    total_turns       = n_turns_per_layer * Float32(prob.n_layers)
+    r_est             = min(Float32(prob.bbox_max[1]), Float32(prob.bbox_max[2])) - _channel_depth
+    # transition en moins d'un tour : trans_frac exprimé en fraction de couche
+    trans_frac        = min(0.6f0, 0.3f0 / max(n_turns_per_layer, 1f0))
 
-    _pw = let D=Float32(D_outer_mm), f=Float32(prob.pitch_factor)
-        p -> f * D / (2f0 * π * max(sqrt(p[1]^2 + p[2]^2), D))
+    n_total      = max(100, ceil(Int, total_turns * 2f0 * π * r_est / Float32(prob.resolution)))
+    angular_step = total_turns * 2f0 * π / Float32(n_total)
+
+    # z(t) : triangle pur boustrophedon
+    function z_profile(t_glob::Float32)
+        layer_t = t_glob * Float32(prob.n_layers)
+        l       = clamp(floor(Int, layer_t), 0, prob.n_layers - 1)
+        t_l     = layer_t - Float32(l)
+        iseven(l) ? z_min + t_l * L_cyl : z_max - t_l * L_cyl
     end
 
-    # ── Boustrophedon radial par couche ──────────────────────────────────────
-    # Chaque couche = une révolution complète à profondeur fixe.
-    # À la fin de la couche, step vers la profondeur suivante.
-    # Les couches paires vont entry→exit, les couches impaires exit→entry.
-    layer_step  = Float32(D_outer_mm + prob.layer_gap_mm)
-    _sdf_eps    = max(prob.resolution * 0.5f0, 0.2f0)
-    _depth_band = Float32(D_outer_mm) * 0.8f0
-
-    all_paths = [Vec3[] for _ in 1:prob.n_channels]
-
-    for l in 0:(prob.n_layers - 1)
-        d_l = _channel_depth + Float32(l) * layer_step
-
-        # Coque étroite à cette profondeur uniquement
-        layer_shell = if prob.solid !== nothing
-            let h=hot_sdf, dl=d_l, db=_depth_band, s=prob.solid
-                p -> Float32(s(p)) >= 0f0 ? 1f0 : abs(h(p) - dl) - db
-            end
+    # d(t) : constante par couche, transition smooth < 1 tour au changement de couche
+    function d_profile(t_glob::Float32)
+        layer_t  = t_glob * Float32(prob.n_layers)
+        l        = clamp(floor(Int, layer_t), 0, prob.n_layers - 1)
+        t_l      = layer_t - Float32(l)
+        d_l      = _channel_depth + Float32(l) * layer_step
+        if t_l > 1f0 - trans_frac && l < prob.n_layers - 1
+            s = (t_l - (1f0 - trans_frac)) / trans_frac
+            s = s * s * (3f0 - 2f0 * s)
+            d_l + layer_step * s
         else
-            let h=hot_sdf, dl=d_l, db=_depth_band
-                p -> abs(h(p) - dl) - db
-            end
-        end
-
-        # Entry / exit ancrés à cette profondeur, alternés (boustrophedon)
-        _expand_l = d_l + Float32(D_outer_mm) * 0.6f0
-        _e1 = let e=prob.entry_sdf, ed=_expand_l, h=hot_sdf, dl=d_l, db=_depth_band
-            p -> max(Float32(e(p)) - ed, abs(h(p) - dl) - db)
-        end
-        _e2 = let e=prob.exit_sdf, ed=_expand_l, h=hot_sdf, dl=d_l, db=_depth_band
-            p -> max(Float32(e(p)) - ed, abs(h(p) - dl) - db)
-        end
-        _entry_l, _exit_l = iseven(l) ? (_e1, _e2) : (_e2, _e1)
-
-        # Projection à profondeur fixe pour cette couche
-        dl_f32 = Float32(d_l)
-        _proj_l = let h=hot_sdf, dl=dl_f32, eps=_sdf_eps
-            p -> _project_to_level!(h, p, dl, eps)
-        end
-
-        layer_paths = field_coverage_paths(
-            hot_sdf, _entry_l, _exit_l, prob.n_channels;
-            channel_depth      = d_l,
-            channel_d          = Float32(D_outer_mm),
-            bbox_min           = prob.bbox_min,
-            bbox_max           = prob.bbox_max,
-            resolution         = prob.resolution,
-            solid_sdf          = nothing,
-            progress_weight    = _pw,
-            spiral_dir         = prob.spiral_dir,
-            n_steps            = _n_steps,
-            shell_sdf_override = layer_shell,
-            project_fn         = _proj_l)
-
-        # Concaténer avec transition linéaire entre couches
-        for i in 1:prob.n_channels
-            lp = i <= length(layer_paths) ? layer_paths[i] : Vec3[]
-            isempty(lp) && continue
-            if !isempty(all_paths[i])
-                p_end   = all_paths[i][end]
-                p_start = lp[1]
-                dv  = p_start - p_end
-                n_t = max(2, ceil(Int, sqrt(dv[1]^2 + dv[2]^2 + dv[3]^2) /
-                                        Float32(prob.resolution)))
-                for t in 1:n_t
-                    push!(all_paths[i], p_end + (Float32(t) / Float32(n_t)) * dv)
-                end
-            end
-            append!(all_paths[i], lp)
+            d_l
         end
     end
 
-    paths = filter(p -> length(p) >= 2, all_paths)
+    path = Vec3[]
+    p_seed = _project_to_level!(hot_sdf,
+                 Vec3(r_est, 0f0, z_min), _channel_depth, _sdf_eps)
+    push!(path, p_seed)
+
+    for i in 1:n_total
+        t_glob = Float32(i) / Float32(n_total)
+
+        p_cur = path[end]
+        g  = _sdf_grad(hot_sdf, p_cur, _sdf_eps)
+        g2 = g[1]^2 + g[2]^2 + g[3]^2
+        gn = g2 > 1f-12 ? g / sqrt(g2) : Vec3(0f0, 0f0, 1f0)
+        lat = Vec3(-gn[2], gn[1], 0f0)
+        l2  = lat[1]^2 + lat[2]^2
+        lat = l2 > 1f-12 ? lat / sqrt(l2) : Vec3(1f0, 0f0, 0f0)
+
+        r_cur  = sqrt(p_cur[1]^2 + p_cur[2]^2)
+        p_lat  = p_cur + prob.spiral_dir * lat * (angular_step * r_cur)
+        p_raw  = Vec3(p_lat[1], p_lat[2], z_profile(t_glob))
+        p_proj = _project_to_level!(hot_sdf, p_raw, d_profile(t_glob), _sdf_eps)
+        push!(path, p_proj)
+    end
+
+    # ── Endpoints de la spirale + tangentes locales ───────────────────────
+    _nv_ep(a, b) = let v=a-b, n=sqrt(v[1]^2+v[2]^2+v[3]^2); n>1f-6 ? v/n : Vec3(1f0,0f0,0f0) end
+    spiral_entry   = path[1]
+    spiral_entry_t = _nv_ep(path[1], path[2])      # direction backward = sortant de l'entrée
+    spiral_exit    = path[end]
+    spiral_exit_t  = _nv_ep(path[end], path[end-1]) # direction forward  = sortant de la sortie
+
+    paths = [path]
 
     # ── Path length ────────────────────────────────────────────
-    isempty(paths) && error("HeatExchangerProblem: no paths generated — check shell / entry / exit zones")
     L_mm = sum(_path_length_mm(p) for p in paths)
     L_m  = L_mm * 1e-3
 
-    # ── SDFs — one Frames per layer, unioned ───────────────────
-    _r, _w, _t = Float32(r), Float32(w), Float32(t)
-    sdf_tube   = channels_sdf(paths, profile_figure8(_r, 2f0*_w);   fixed_up=true)
-    sdf_carved = let solid=prob.solid, ch=channels_sdf(paths, profile_figure8(_r + _t, 2f0*_w); fixed_up=true)
-        p::Vec3 -> sdf_subtract(solid(p), ch(p))
+    # ── SDFs ───────────────────────────────────────────────────
+    _r, _w, _t = r, w, t
+    sdf_tube   = channels_sdf(paths, profile_figure8(_r, 2f0*_w); fixed_up=true)
+    sdf_carved = let s=prob.solid,
+                     ch=channels_sdf(paths, profile_figure8(_r+_t, 2f0*_w); fixed_up=true)
+        p::Vec3 -> sdf_subtract(Float32(s(p)), ch(p))
+    end
+
+    # ── Bbox étendue aux extensions radiales ───────────────────
+    pad  = Float32(D_outer_mm) + Float32(prob.wall_t) + 2f0
+    bmin = prob.bbox_min
+    bmax = prob.bbox_max
+    for q in path
+        bmin = Vec3(min(bmin[1], q[1]-pad), min(bmin[2], q[2]-pad), min(bmin[3], q[3]-pad))
+        bmax = Vec3(max(bmax[1], q[1]+pad), max(bmax[2], q[2]+pad), max(bmax[3], q[3]+pad))
     end
 
     # ── Thermal sizing ─────────────────────────────────────────
-    A_septum_m2 = 2.0 * prob.r_lobe * 1e-3 * L_m   # septum width × length
+    A_septum_m2 = 2.0 * prob.r_lobe * 1e-3 * L_m
     D_h_m       = 2.0 * prob.r_lobe * 1e-3
     A_lobe_m2   = π * (prob.r_lobe * 1e-3)^2
 
@@ -391,44 +370,156 @@ function solve(prob::HeatExchangerProblem; verbose::Bool=true)
     LMTD = abs(ΔT1 - ΔT2) < 1e-6 * abs(ΔT1) ? ΔT1 :
                (ΔT1 - ΔT2) / log(abs(ΔT1 / max(ΔT2, 1e-9)))
 
-    dp_hot  = darcy_pressure_drop(blasius_friction(max(Re_hot,  100.0)),
-                                  L_m, D_h_m, fh.ρ, v_hot)
-    dp_cold = darcy_pressure_drop(blasius_friction(max(Re_cold, 100.0)),
-                                  L_m, D_h_m, fc.ρ, v_cold)
+    dp_hot  = darcy_pressure_drop(blasius_friction(max(Re_hot,  100.0)), L_m, D_h_m, fh.ρ, v_hot)
+    dp_cold = darcy_pressure_drop(blasius_friction(max(Re_cold, 100.0)), L_m, D_h_m, fc.ρ, v_cold)
 
     if verbose
-        @printf("HeatExchangerProblem: L=%.0f mm  A_sep=%.4f m²\n",
-                L_mm, A_septum_m2)
-        @printf("  Re_hot=%.0f  Re_cold=%.0f  U=%.0f W/(m²·K)\n",
-                Re_hot, Re_cold, U)
-        @printf("  NTU=%.2f  ε=%.3f  Q_actual=%.0f / %.0f W\n",
-                NTU, ε, Q_actual, prob.Q_W)
+        @printf("HeatExchangerProblem: L=%.0f mm  A_sep=%.4f m²\n", L_mm, A_septum_m2)
+        @printf("  Re_hot=%.0f  Re_cold=%.0f  U=%.0f W/(m²·K)\n", Re_hot, Re_cold, U)
+        @printf("  NTU=%.2f  ε=%.3f  Q_actual=%.0f / %.0f W\n", NTU, ε, Q_actual, prob.Q_W)
         Q_actual < 0.9 * prob.Q_W &&
             @warn "Q_actual < 90% of target — try larger body or higher dp_max"
         dp_hot  > 1.05 * prob.dp_max_hot  && @warn "ΔP_hot  exceeds budget"
         dp_cold > 1.05 * prob.dp_max_cold && @warn "ΔP_cold exceeds budget"
     end
 
-    bridge_paths = Vector{Vec3}[]   # spirale continue — pas de bridges
-    paths_layer  = paths
-
-    HeatExchangerSolution(prob, paths, paths_layer, bridge_paths,
+    HeatExchangerSolution(prob, paths,
         Q_actual, prob.Q_W, T_hot_out, T_cold_out, LMTD, NTU, ε, U, A_septum_m2,
         h_hot, h_cold, Re_hot, Re_cold, v_hot, v_cold, flow_hot, flow_cold,
         dp_hot, dp_cold,
         L_mm, D_outer_mm,
         sdf_carved, sdf_tube,
-        prob.bbox_min, prob.bbox_max, prob.resolution)
+        bmin, bmax, prob.resolution,
+        spiral_entry, spiral_entry_t, spiral_exit, spiral_exit_t)
 end
 
 # ─────────────────────────────────────────────────────────────
-# RENDER
+# CLOSEST-POINT SWEEP  (carve_path_cps! / paint_path_cps!)
 # ─────────────────────────────────────────────────────────────
+#
+# Au lieu du min-union sur tous les points du chemin, chaque voxel
+# est évalué uniquement au point du chemin le plus proche.
+# → septum et parois extérieurs toujours solides, sans post-process.
+
+function _cps_tangents(path::Vector{Vec3})
+    n = length(path)
+    tangs = Vector{Vec3}(undef, n)
+    for i in 1:n
+        v = i < n ? path[i+1] - path[i] : path[n] - path[n-1]
+        nv = sqrt(v[1]^2 + v[2]^2 + v[3]^2)
+        tangs[i] = nv > 1f-10 ? v / nv : Vec3(0f0, 0f0, 1f0)
+    end
+    tangs
+end
+
+# Direction "droite" dans le plan XY (perpendiculaire au tangent projeté)
+@inline function _cps_right(tang::Vec3)
+    txy = sqrt(tang[1]^2 + tang[2]^2)
+    txy > 1f-6 ? (-tang[2]/txy, tang[1]/txy) : (1f0, 0f0)
+end
+
+# Passe 1 : construit la grille des distances carrées minimales aux chemin(s)
+function _cps_build_dist2!(dist2, xs, ys, zs, paths, r_bound)
+    nx, ny, nz = length(xs), length(ys), length(zs)
+    dxg = xs[2]-xs[1]; dyg = ys[2]-ys[1]; dzg = zs[2]-zs[1]
+    r2  = r_bound^2
+    n_ix = ceil(Int, r_bound/dxg) + 1
+    n_iy = ceil(Int, r_bound/dyg) + 1
+    n_iz = ceil(Int, r_bound/dzg) + 1
+
+    for path in paths, p in path
+        ix0 = clamp(searchsortedfirst(xs, p[1]), 1, nx)
+        iy0 = clamp(searchsortedfirst(ys, p[2]), 1, ny)
+        iz0 = clamp(searchsortedfirst(zs, p[3]), 1, nz)
+        for iz in max(1,iz0-n_iz):min(nz,iz0+n_iz)
+            dz2 = (zs[iz]-p[3])^2; dz2 > r2 && continue
+            for iy in max(1,iy0-n_iy):min(ny,iy0+n_iy)
+                dy2 = dz2+(ys[iy]-p[2])^2; dy2 > r2 && continue
+                for ix in max(1,ix0-n_ix):min(nx,ix0+n_ix)
+                    d2 = dy2+(xs[ix]-p[1])^2
+                    if d2 < dist2[ix,iy,iz]
+                        dist2[ix,iy,iz] = d2
+                    end
+                end
+            end
+        end
+    end
+end
+
+# Passe 2 : applique le profil uniquement au point le plus proche
+function _cps_apply!(grid, dist2, xs, ys, zs, paths, profile, r_bound;
+                     fixed_up::Bool=true, mode::Symbol=:min)
+    nx, ny, nz = length(xs), length(ys), length(zs)
+    dxg = xs[2]-xs[1]; dyg = ys[2]-ys[1]; dzg = zs[2]-zs[1]
+    r2  = r_bound^2
+    tol = (max(dxg, dyg, dzg))^2  # tolérance pour égalité de distance
+    n_ix = ceil(Int, r_bound/dxg) + 1
+    n_iy = ceil(Int, r_bound/dyg) + 1
+    n_iz = ceil(Int, r_bound/dzg) + 1
+
+    for path in paths
+        tangs = _cps_tangents(path)
+        for (pj, p) in enumerate(path)
+            rx, ry = _cps_right(tangs[pj])
+            ix0 = clamp(searchsortedfirst(xs, p[1]), 1, nx)
+            iy0 = clamp(searchsortedfirst(ys, p[2]), 1, ny)
+            iz0 = clamp(searchsortedfirst(zs, p[3]), 1, nz)
+            for iz in max(1,iz0-n_iz):min(nz,iz0+n_iz)
+                dz = zs[iz]-p[3]; dz2 = dz*dz; dz2 > r2 && continue
+                for iy in max(1,iy0-n_iy):min(ny,iy0+n_iy)
+                    dy = ys[iy]-p[2]; dy2 = dz2+dy*dy; dy2 > r2 && continue
+                    for ix in max(1,ix0-n_ix):min(nx,ix0+n_ix)
+                        dx = xs[ix]-p[1]
+                        d2 = dy2+dx*dx
+                        # Appliquer seulement si ce point est le plus proche (±tol)
+                        d2 > dist2[ix,iy,iz] + tol && continue
+                        u  = fixed_up ? dx*rx + dy*ry : dx
+                        v  = fixed_up ? dz : dy
+                        sv = profile(u, v)
+                        if mode === :min
+                            grid[ix,iy,iz] = min(grid[ix,iy,iz], sv)
+                        else  # :set
+                            if sv < grid[ix,iy,iz]
+                                grid[ix,iy,iz] = sv
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+end
+
+"""
+    carve_path_cps!(grid, xs, ys, zs, paths, profile, r_bound; fixed_up=true)
+
+Creuse les lobes du profil dans `grid` (solid SDF) en évaluant le profil
+au point du chemin le plus proche seulement → septum et parois toujours solides.
+"""
+function carve_path_cps!(grid, xs, ys, zs, paths, profile, r_bound; fixed_up::Bool=true)
+    dist2 = fill(Inf32, length(xs), length(ys), length(zs))
+    _cps_build_dist2!(dist2, xs, ys, zs, paths, Float32(r_bound))
+    _cps_apply!(grid, dist2, xs, ys, zs, paths, profile, Float32(r_bound);
+                fixed_up, mode=:min)
+end
+
+"""
+    paint_path_cps!(grid, xs, ys, zs, paths, profile, r_bound; fixed_up=true)
+
+Peint les canaux (lobes négatifs) dans `grid` initialisé à grande valeur positive.
+Septum et parois restent positifs (invisibles à l'isosurface).
+"""
+function paint_path_cps!(grid, xs, ys, zs, paths, profile, r_bound; fixed_up::Bool=true)
+    dist2 = fill(Inf32, length(xs), length(ys), length(zs))
+    _cps_build_dist2!(dist2, xs, ys, zs, paths, Float32(r_bound))
+    _cps_apply!(grid, dist2, xs, ys, zs, paths, profile, Float32(r_bound);
+                fixed_up, mode=:set)
+end
 
 """
     render_hx(sol; prefix, resolution, output_dir)
 
-Export `{prefix}.stl` — the physical part (solid body with the channel carved out).
+Export `{prefix}.stl` — solid body with channel carved out + port stems.
 """
 function render_hx(sol::HeatExchangerSolution;
                    prefix     :: String  = "hx",
@@ -440,27 +531,21 @@ function render_hx(sol::HeatExchangerSolution;
     @printf("  Volume     : %s → %s mm\n", sol.bbox_min, sol.bbox_max)
     @printf("  Resolution : %.2f mm\n", resolution)
 
-    t0 = time()
-    # Step 1 — voxelize the solid body (simple SDF → GPU-compatible)
-    grid, xs, ys, zs = voxelize(sol.problem.solid, sol.bbox_min, sol.bbox_max, resolution)
-
-    # Step 2 — carve figure-8 tube envelope in voxel space (CPU, local iteration)
-    p = sol.problem
+    p  = sol.problem
     _r = Float32(p.r_lobe)
     _w = Float32(p.w_wall)
     _t = Float32(p.wall_t)
-    _profile  = profile_figure8(_r + _t, 2f0*_w)
-    _r_bound  = 2f0*(_r + _t) + Float32(p.w_wall)   # bounding radius of figure-8
-    carve_path!(grid, xs, ys, zs, sol.paths, _profile, _r_bound; fixed_up=true)
-    if !isempty(sol.bridge_paths)
-        _bp = profile_circle(_r + _t)
-        carve_path!(grid, xs, ys, zs, sol.bridge_paths, _bp, _r + _t; fixed_up=false)
-    end
+    _r_bound = 2f0*(_r + _t) + _w
+    _profile = profile_figure8(_r + _t, 2f0*_w)
 
+    t0 = time()
+
+    grid, xs, ys, zs = voxelize(p.solid, sol.bbox_min, sol.bbox_max, resolution)
+    carve_path_cps!(grid, xs, ys, zs, sol.paths, _profile, _r_bound; fixed_up=true)
 
     t_vox = round(time()-t0, digits=2)
     verts, tris = isosurface(grid, MarchingCubes(iso=0.0f0), xs, ys, zs)
-    mesh = GeometryBasics.Mesh(
+    mesh = Mesh(
         [Point3f(v...) for v in verts],
         [TriangleFace{Int}(t...) for t in tris])
     save(outfile, mesh)
@@ -470,38 +555,37 @@ end
 """
     render_hx_channels(sol; prefix, resolution, output_dir)
 
-Export `{prefix}.stl` — the channel volume only (what gets carved out).
+Export `{prefix}.stl` — channel volume only (figure-8 + port bores).
 """
 function render_hx_channels(sol::HeatExchangerSolution;
-                           prefix     :: String  = "hx_channels",
-                           resolution :: Float32 = sol.resolution,
-                           output_dir :: String  = "output",
-                           tight_bbox :: Bool    = true)
+                             prefix     :: String  = "hx_channels",
+                             resolution :: Float32 = sol.resolution,
+                             output_dir :: String  = "output",
+                             tight_bbox :: Bool    = true)
     mkpath(output_dir)
     outfile = joinpath(output_dir, "$(prefix).stl")
     println("\n=== render HeatExchanger channels → $outfile ===")
     @printf("  Resolution : %.2f mm\n", resolution)
 
-    p = sol.problem
-    _r = Float32(p.r_lobe)
-    _w = Float32(p.w_wall)
-    _t = Float32(p.wall_t)
-    _profile = profile_figure8(_r + _t, 2f0*Float32(p.w_wall))
-    _r_bound = 2f0*(_r + _t) + Float32(p.w_wall)
+    p        = sol.problem
+    _r       = Float32(p.r_lobe)
+    _w       = Float32(p.w_wall)
+    _t       = Float32(p.wall_t)
+    _r_bound = 2f0*(_r + _t) + _w
+    _profile = profile_figure8(_r + _t, 2f0*_w)
 
     bbox_min = sol.bbox_min
     bbox_max = sol.bbox_max
     if tight_bbox
-        first_p = sol.paths[1][1]
+        all_pts = Iterators.flatten(sol.paths)
+        first_p = first(all_pts)
         minx = first_p[1]; maxx = first_p[1]
         miny = first_p[2]; maxy = first_p[2]
         minz = first_p[3]; maxz = first_p[3]
-        for path in Iterators.flatten((sol.paths, sol.bridge_paths))
-            for q in path
-                minx = min(minx, q[1]); maxx = max(maxx, q[1])
-                miny = min(miny, q[2]); maxy = max(maxy, q[2])
-                minz = min(minz, q[3]); maxz = max(maxz, q[3])
-            end
+        for q in all_pts
+            minx = min(minx, q[1]); maxx = max(maxx, q[1])
+            miny = min(miny, q[2]); maxy = max(maxy, q[2])
+            minz = min(minz, q[3]); maxz = max(maxz, q[3])
         end
         pad = _r_bound + resolution * 2f0
         bbox_min = Vec3(minx - pad, miny - pad, minz - pad)
@@ -509,23 +593,17 @@ function render_hx_channels(sol::HeatExchangerSolution;
     end
     @printf("  Volume     : %s → %s mm\n", bbox_min, bbox_max)
 
-    # Build grid manually and use paint_path! (frame-first, O(n_frames × r³))
-    # instead of voxelize(sdf_tube) which is O(n_voxels × n_frames).
     t0   = time()
     dx   = resolution
     xs   = range(bbox_min[1], bbox_max[1]; step=dx) |> collect
     ys   = range(bbox_min[2], bbox_max[2]; step=dx) |> collect
     zs   = range(bbox_min[3], bbox_max[3]; step=dx) |> collect
     grid = fill(_r_bound * 2f0, length(xs), length(ys), length(zs))
-    paint_path!(grid, xs, ys, zs, sol.paths, _profile, _r_bound; fixed_up=true)
-    if !isempty(sol.bridge_paths)
-        _bp = profile_circle(_r + _t)
-        paint_path!(grid, xs, ys, zs, sol.bridge_paths, _bp, _r + _t; fixed_up=false)
-    end
+    paint_path_cps!(grid, xs, ys, zs, sol.paths, _profile, _r_bound; fixed_up=true)
     t_vox = round(time()-t0, digits=2)
 
     verts, tris = isosurface(grid, MarchingCubes(iso=0.0f0), xs, ys, zs)
-    mesh = GeometryBasics.Mesh(
+    mesh = Mesh(
         [Point3f(v...) for v in verts],
         [TriangleFace{Int}(t...) for t in tris])
     save(outfile, mesh)
