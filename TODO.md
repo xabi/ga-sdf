@@ -36,6 +36,9 @@ Gains accessibles par ordre de facilité :
 - [x] **carve_path! GPU** — liste de work items (motor_idx,i,j,k) uploadée en CuArray, kernel CUDA avec `CUDA.@atomic max` ; dispatch via `use_gpu=true`
 - [x] **Narrow-band sur GPU** — 2 kernels CUDA/Metal (coarse→mark active, fine→éval active) ; même stratégie que CPU, UInt8 active mask
 - [ ] **Topopt FEM GPU** — réécrire l'assembly Ferrite avec KernelAbstractions ; gain 5-10×, effort très élevé (refactor complet)
+- [ ] **CPS GPU / index spatial** — `_cps_build_dist2!` + `_cps_apply!` actuellement CPU multithread (3× speedup à 12 threads). Limite pratique : ~0.4mm sur CPU (247s). Pour descendre à 0.3mm ou moins, deux options :
+  - Index spatial par tranche z : pour chaque iz ne checker que les points de chemin dans la bande [z−r, z+r], via vecteur trié par z des path points → O(n_z × n_points_in_band) au lieu de O(n_z × n_points_total)
+  - Port CUDA : kernel similaire à `carve_path_kernel_cuda!`, `CUDA.@atomic max/min` sur grille, gain estimé 10-50×
 
 ## Manifold
 
