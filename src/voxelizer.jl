@@ -361,15 +361,15 @@ function _cps_build_dist2!(dist2, xs, ys, zs, paths, r_bound)
     r2  = r_bound^2
     n_ix = ceil(Int, r_bound/dxg) + 1
     n_iy = ceil(Int, r_bound/dyg) + 1
-    n_iz = ceil(Int, r_bound/dzg) + 1
-    for path in paths, p in path
-        ix0 = clamp(searchsortedfirst(xs, p[1]), 1, nx)
-        iy0 = clamp(searchsortedfirst(ys, p[2]), 1, ny)
-        iz0 = clamp(searchsortedfirst(zs, p[3]), 1, nz)
-        for iz in max(1,iz0-n_iz):min(nz,iz0+n_iz)
-            dz2 = (zs[iz]-p[3])^2; dz2 > r2 && continue
+    # Parallélise sur les tranches z — chaque thread écrit dans son propre iz
+    Threads.@threads for iz in 1:nz
+        z = zs[iz]
+        for path in paths, p in path
+            dz2 = (z - p[3])^2; dz2 > r2 && continue
+            iy0 = clamp(searchsortedfirst(ys, p[2]), 1, ny)
             for iy in max(1,iy0-n_iy):min(ny,iy0+n_iy)
                 dy2 = dz2+(ys[iy]-p[2])^2; dy2 > r2 && continue
+                ix0 = clamp(searchsortedfirst(xs, p[1]), 1, nx)
                 for ix in max(1,ix0-n_ix):min(nx,ix0+n_ix)
                     d2 = dy2+(xs[ix]-p[1])^2
                     d2 < dist2[ix,iy,iz] && (dist2[ix,iy,iz] = d2)
@@ -387,31 +387,29 @@ function _cps_apply!(grid, dist2, xs, ys, zs, paths, profile, r_bound;
     tol = (max(dxg, dyg, dzg))^2
     n_ix = ceil(Int, r_bound/dxg) + 1
     n_iy = ceil(Int, r_bound/dyg) + 1
-    n_iz = ceil(Int, r_bound/dzg) + 1
 
-    for path in paths
+    # Précalcul des tangentes / rights (hors de la boucle parallèle)
+    path_data = map(paths) do path
         tangs   = _cps_tangents(path)
         rights  = [_cps_right(t) for t in tangs]
         is_vert = [sqrt(tangs[i][1]^2 + tangs[i][2]^2) <= 1f-6 for i in eachindex(tangs)]
-        # Segments verticaux : emprunter le right du voisin non-vertical le plus proche.
-        # Passe arrière d'abord → les intros récupèrent l'orientation de la spirale.
-        for i in length(rights)-1:-1:1
-            is_vert[i] && (rights[i] = rights[i+1])
-        end
-        for i in 2:length(rights)
-            is_vert[i] && (rights[i] = rights[i-1])
-        end
+        for i in length(rights)-1:-1:1; is_vert[i] && (rights[i] = rights[i+1]); end
+        for i in 2:length(rights);      is_vert[i] && (rights[i] = rights[i-1]); end
+        (path, rights, is_vert)
+    end
 
-        for (pj, p) in enumerate(path)
-            rx, ry = rights[pj]
-            vert   = is_vert[pj]
-            ix0 = clamp(searchsortedfirst(xs, p[1]), 1, nx)
-            iy0 = clamp(searchsortedfirst(ys, p[2]), 1, ny)
-            iz0 = clamp(searchsortedfirst(zs, p[3]), 1, nz)
-            for iz in max(1,iz0-n_iz):min(nz,iz0+n_iz)
-                dz = zs[iz]-p[3]; dz2 = dz*dz; dz2 > r2 && continue
+    # Parallélise sur les tranches z — chaque thread écrit dans son propre iz
+    Threads.@threads for iz in 1:nz
+        z = zs[iz]
+        for (path, rights, is_vert) in path_data
+            for (pj, p) in enumerate(path)
+                dz = z - p[3]; dz2 = dz*dz; dz2 > r2 && continue
+                rx, ry = rights[pj]
+                vert   = is_vert[pj]
+                iy0 = clamp(searchsortedfirst(ys, p[2]), 1, ny)
                 for iy in max(1,iy0-n_iy):min(ny,iy0+n_iy)
                     dy = ys[iy]-p[2]; dy2 = dz2+dy*dy; dy2 > r2 && continue
+                    ix0 = clamp(searchsortedfirst(xs, p[1]), 1, nx)
                     for ix in max(1,ix0-n_ix):min(nx,ix0+n_ix)
                         dx = xs[ix]-p[1]
                         d2 = dy2+dx*dx
@@ -420,9 +418,9 @@ function _cps_apply!(grid, dist2, xs, ys, zs, paths, profile, r_bound;
                         v = if !fixed_up
                             dy
                         elseif vert
-                            -dx*ry + dy*rx   # XY-perp au right → trous ronds en face
+                            -dx*ry + dy*rx
                         else
-                            dz               # fixed-up pour spirales horizontales
+                            dz
                         end
                         sv = profile(u, v)
                         if mode === :carve

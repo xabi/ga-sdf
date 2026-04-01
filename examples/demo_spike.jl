@@ -67,7 +67,8 @@ function demo_spike_cool(;
         cap_h_exit  = 3.0,
         n_ch        = 12,
         resolution  = 0.5,
-        spiral_dir  = 1.0)
+        spiral_dir  = 1.0,
+        cps         = false)
 
     params      = size_aerospike(Float64(F_N), Float64(p_c))
     cap_h_entry = Float32(cap_h_entry)
@@ -100,7 +101,7 @@ function demo_spike_cool(;
         spiral_dir       = Float64(spiral_dir)))
 
     println(cool_sol)
-    render_all(cool_sol; prefix="spike_cool", resolution=resolution, output_dir=OUTPUT_DIR)
+    render_all(cool_sol; prefix="spike_cool", resolution=resolution, output_dir=OUTPUT_DIR, cps=cps)
     return cool_sol
 end
 
@@ -124,7 +125,8 @@ function demo_spike_manifolds(;
         cap_h_exit  = 3.0,
         n_ch        = 12,
         resolution  = 0.5,
-        spiral_dir  = 1.0)
+        spiral_dir  = 1.0,
+        cps         = false)
 
     params      = size_aerospike(Float64(F_N), Float64(p_c))
     cap_h_entry = Float32(cap_h_entry)
@@ -166,7 +168,8 @@ function demo_spike_manifolds(;
 
     render_all(cool_sol; prefix="spike_mani", resolution=resolution,
                output_dir=OUTPUT_DIR,
-               carved_manifolds=ManifoldSolution[mani_in, mani_out])
+               carved_manifolds=ManifoldSolution[mani_in, mani_out],
+               cps=cps)
 
     return cool_sol, mani_in, mani_out
 end
@@ -191,7 +194,8 @@ function demo_spike_full(;
         cap_h_exit  = 3.0,
         n_ch        = 12,
         resolution  = 0.3,
-        spiral_dir  = 1.0)
+        spiral_dir  = 1.0,
+        cps         = false)
 
     params      = size_aerospike(Float64(F_N), Float64(p_c))
     cap_h_entry = Float32(cap_h_entry)
@@ -239,7 +243,8 @@ function demo_spike_full(;
     render_all(cool_sol; prefix="spike_full", resolution=resolution,
                output_dir=OUTPUT_DIR,
                carved_manifolds=ManifoldSolution[mani_in, mani_out],
-               infill=infill_sol)
+               infill=infill_sol,
+               cps=cps)
 
     return cool_sol, mani_in, mani_out, infill_sol
 end
