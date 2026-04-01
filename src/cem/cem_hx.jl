@@ -2,11 +2,6 @@
 #  cem_hx.jl — Figure-8 two-fluid heat exchanger
 # ============================================================
 
-using Printf
-using GeometryBasics: Point3f, TriangleFace, Mesh
-using Meshing: isosurface, MarchingCubes
-using FileIO: save
-import GaSdf: _project_to_level!, _sdf_grad
 
 # ─────────────────────────────────────────────────────────────
 # PROBLEM
@@ -279,6 +274,10 @@ function solve(prob::HeatExchangerProblem; verbose::Bool=true)
         end
     end
 
+    # Ramp angulaire : ~0.25 tour de montée/descente en régime de chaque côté
+    n_ramp = max(4, min(n_total ÷ 4,
+                        round(Int, 0.25f0 * 2f0*π*r_est / Float32(prob.resolution))))
+
     path = Vec3[]
     p_seed = _project_to_level!(hot_sdf,
                  Vec3(r_est, 0f0, z_min), _channel_depth, _sdf_eps)
@@ -295,21 +294,50 @@ function solve(prob::HeatExchangerProblem; verbose::Bool=true)
         l2  = lat[1]^2 + lat[2]^2
         lat = l2 > 1f-12 ? lat / sqrt(l2) : Vec3(1f0, 0f0, 0f0)
 
+        # Multiplicateur angulaire : ramp doux en début et fin de spirale
+        ang_mult = if i <= n_ramp
+            s = Float32(i-1) / Float32(n_ramp)
+            s * s * (3f0 - 2f0 * s)                # smoothstep 0→1
+        elseif i >= n_total - n_ramp + 1
+            s = Float32(n_total - i) / Float32(n_ramp)
+            s * s * (3f0 - 2f0 * s)                # smoothstep 1→0
+        else
+            1f0
+        end
+
         r_cur  = sqrt(p_cur[1]^2 + p_cur[2]^2)
-        p_lat  = p_cur + prob.spiral_dir * lat * (angular_step * r_cur)
+        p_lat  = p_cur + prob.spiral_dir * lat * (angular_step * r_cur * ang_mult)
         p_raw  = Vec3(p_lat[1], p_lat[2], z_profile(t_glob))
         p_proj = _project_to_level!(hot_sdf, p_raw, d_profile(t_glob), _sdf_eps)
         push!(path, p_proj)
     end
 
-    # ── Endpoints de la spirale + tangentes locales ───────────────────────
-    _nv_ep(a, b) = let v=a-b, n=sqrt(v[1]^2+v[2]^2+v[3]^2); n>1f-6 ? v/n : Vec3(1f0,0f0,0f0) end
-    spiral_entry   = path[1]
-    spiral_entry_t = _nv_ep(path[1], path[2])      # direction backward = sortant de l'entrée
-    spiral_exit    = path[end]
-    spiral_exit_t  = _nv_ep(path[end], path[end-1]) # direction forward  = sortant de la sortie
+    # ── Ports verticaux : face → z_min (intro) et z_end → face (outro) ───
+    # La dernière couche (l = n_layers-1) va vers z_max si son index est pair
+    entry_face_z = Float32(prob.bbox_min[3])
+    exit_face_z  = iseven(prob.n_layers - 1) ? Float32(prob.bbox_max[3]) : Float32(prob.bbox_min[3])
 
-    paths = [path]
+    p_spir0 = path[1]
+    p_spir1 = path[end]
+
+    n_intro = max(2, ceil(Int, abs(p_spir0[3] - entry_face_z) / Float32(prob.resolution)))
+    intro_pts = [Vec3(p_spir0[1], p_spir0[2],
+                      entry_face_z + (p_spir0[3] - entry_face_z) * Float32(k) / Float32(n_intro))
+                 for k in 0:n_intro-1]
+
+    n_outro = max(2, ceil(Int, abs(exit_face_z - p_spir1[3]) / Float32(prob.resolution)))
+    outro_pts = [Vec3(p_spir1[1], p_spir1[2],
+                      p_spir1[3] + (exit_face_z - p_spir1[3]) * Float32(k) / Float32(n_outro))
+                 for k in 1:n_outro]
+
+    full_path = vcat(intro_pts, path, outro_pts)
+    paths = [full_path]
+
+    # ── Endpoints (port d'entrée et port de sortie sur les faces) ─────────
+    spiral_entry   = full_path[1]
+    spiral_entry_t = Vec3(0f0, 0f0, sign(p_spir0[3] - entry_face_z))
+    spiral_exit    = full_path[end]
+    spiral_exit_t  = Vec3(0f0, 0f0, sign(exit_face_z - p_spir1[3]))
 
     # ── Path length ────────────────────────────────────────────
     L_mm = sum(_path_length_mm(p) for p in paths)
@@ -327,7 +355,7 @@ function solve(prob::HeatExchangerProblem; verbose::Bool=true)
     pad  = Float32(D_outer_mm) + Float32(prob.wall_t) + 2f0
     bmin = prob.bbox_min
     bmax = prob.bbox_max
-    for q in path
+    for q in full_path
         bmin = Vec3(min(bmin[1], q[1]-pad), min(bmin[2], q[2]-pad), min(bmin[3], q[3]-pad))
         bmax = Vec3(max(bmax[1], q[1]+pad), max(bmax[2], q[2]+pad), max(bmax[3], q[3]+pad))
     end
@@ -459,8 +487,22 @@ function _cps_apply!(grid, dist2, xs, ys, zs, paths, profile, r_bound;
 
     for path in paths
         tangs = _cps_tangents(path)
+        # Propagate right vectors: vertical segments (txy≈0) borrow from nearest
+        # non-vertical neighbor.  Backward pass first so intro gets spiral-start
+        # orientation, forward pass so outro gets spiral-end orientation.
+        rights  = [_cps_right(t) for t in tangs]
+        is_vert = [sqrt(tangs[i][1]^2 + tangs[i][2]^2) <= 1f-6 for i in eachindex(tangs)]
+        # Propagate right vectors: vertical segments borrow from nearest non-vertical
+        # neighbor.  Backward pass first so intro gets spiral-start orientation.
+        for i in length(rights)-1:-1:1
+            is_vert[i] && (rights[i] = rights[i+1])
+        end
+        for i in 2:length(rights)
+            is_vert[i] && (rights[i] = rights[i-1])
+        end
         for (pj, p) in enumerate(path)
-            rx, ry = _cps_right(tangs[pj])
+            rx, ry = rights[pj]
+            vert   = is_vert[pj]
             ix0 = clamp(searchsortedfirst(xs, p[1]), 1, nx)
             iy0 = clamp(searchsortedfirst(ys, p[2]), 1, ny)
             iz0 = clamp(searchsortedfirst(zs, p[3]), 1, nz)
@@ -473,10 +515,21 @@ function _cps_apply!(grid, dist2, xs, ys, zs, paths, profile, r_bound;
                         d2 = dy2+dx*dx
                         # Appliquer seulement si ce point est le plus proche (±tol)
                         d2 > dist2[ix,iy,iz] + tol && continue
-                        u  = fixed_up ? dx*rx + dy*ry : dx
-                        v  = fixed_up ? dz : dy
+                        u = dx*rx + dy*ry
+                        # Vertical segment: v = XY-perp to right (gives round face opening)
+                        # Horizontal segment: v = dz (fixed-up, correct for spiral)
+                        v = if !fixed_up
+                            dy
+                        elseif vert
+                            -dx*ry + dy*rx   # perpendicular to right in XY
+                        else
+                            dz
+                        end
                         sv = profile(u, v)
-                        if mode === :min
+                        if mode === :carve
+                            # sdf_subtract(solid, channel) = max(solid, -channel)
+                            grid[ix,iy,iz] = max(grid[ix,iy,iz], -sv)
+                        elseif mode === :min
                             grid[ix,iy,iz] = min(grid[ix,iy,iz], sv)
                         else  # :set
                             if sv < grid[ix,iy,iz]
@@ -500,7 +553,7 @@ function carve_path_cps!(grid, xs, ys, zs, paths, profile, r_bound; fixed_up::Bo
     dist2 = fill(Inf32, length(xs), length(ys), length(zs))
     _cps_build_dist2!(dist2, xs, ys, zs, paths, Float32(r_bound))
     _cps_apply!(grid, dist2, xs, ys, zs, paths, profile, Float32(r_bound);
-                fixed_up, mode=:min)
+                fixed_up, mode=:carve)
 end
 
 """

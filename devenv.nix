@@ -1,4 +1,10 @@
-{ pkgs, lib, config, inputs, ... }:
+{
+  pkgs,
+  lib,
+  config,
+  inputs,
+  ...
+}:
 
 {
   # https://devenv.sh/basics/
@@ -9,7 +15,12 @@
 
   # https://devenv.sh/languages/
   languages.julia.enable = true;
-  # languages.rust.enable = true;
+  languages.python = {
+    enable = true;
+    uv = {
+      enable = true;
+    };
+  };
 
   # https://devenv.sh/processes/
   # processes.dev.exec = "${lib.getExe pkgs.watchexec} -n -- ls -la";

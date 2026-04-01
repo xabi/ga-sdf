@@ -5,11 +5,6 @@
 #  collisions with obstacle paths.
 # ============================================================
 
-using Printf
-using Meshing: isosurface, MarchingCubes
-using GeometryBasics: Point3f, TriangleFace, Mesh, faces
-using FileIO: save
-import GaSdf
 
 _wiring_path_length(path::Vector{Vec3}) = sum(
     let d = path[i+1] - path[i]; sqrt(d[1]^2 + d[2]^2 + d[3]^2) end
@@ -148,10 +143,10 @@ struct WiringSolution <: CEMSolution
     resolution :: Float32
 end
 
-GaSdf.geometry_sdf(s::WiringSolution)    = s.sdf_carved
-GaSdf.remaining_solid(s::WiringSolution) = s.sdf_carved
-GaSdf.bbox(s::WiringSolution)            = (s.bbox_min, s.bbox_max)
-GaSdf.physics(s::WiringSolution)         = (L_mm = _wiring_path_length(s.path),)
+geometry_sdf(s::WiringSolution)    = s.sdf_carved
+remaining_solid(s::WiringSolution) = s.sdf_carved
+bbox(s::WiringSolution)            = (s.bbox_min, s.bbox_max)
+physics(s::WiringSolution)         = (L_mm = _wiring_path_length(s.path),)
 
 # ─────────────────────────────────────────────────────────────
 # SOLVE  —  Hermite cubic spline
@@ -182,12 +177,12 @@ function solve(prob::WiringProblem; verbose::Bool=true)
     else
         prob.face_center, Inf32
     end
-    t_end = prob.face_normal   # wire arrives along face normal
+    t_end = prob.face_normal   # outward normal of exit face
 
     d  = _wv3norm(p1 - p0)
     scale = prob.tangent_scale * d
-    m0    =  prob.t_start * scale
-    m1    = -t_end        * scale   # negate: t_end is outward, we arrive INTO it
+    m0    = prob.t_start * scale
+    m1    = t_end        * scale   # wire exits in face_normal direction
 
     # Arc-length estimation
     n_est   = max(10, ceil(Int, d * 3f0 / prob.resolution))

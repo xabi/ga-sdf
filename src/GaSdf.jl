@@ -40,10 +40,11 @@ include("surface_paths.jl")
 include("manifold_routing.jl")
 include(joinpath("physics", "physics.jl"))
 include(joinpath("topopt", "topopt.jl"))
-include(joinpath("..", "cem", "cem_framework.jl"))
-include(joinpath("..", "cem", "cem_hx.jl"))
-include(joinpath("..", "cem", "cem_aerospike.jl"))
-include(joinpath("..", "cem", "cem_topopt.jl"))
+include(joinpath("cem", "cem_framework.jl"))
+include(joinpath("cem", "cem_hx.jl"))
+include(joinpath("cem", "cem_aerospike.jl"))
+include(joinpath("cem", "cem_topopt.jl"))
+include(joinpath("cem", "cem_wiring.jl"))
 
 # ── Exports ───────────────────────────────────────────────────
 
@@ -145,6 +146,10 @@ export INCONEL718, STEEL316L, AL6061
 
 # CEM Heat Exchanger
 export render_hx, render_hx_channels
+export carve_path_cps!, paint_path_cps!
+
+# CEM Wiring
+export WiringProblem, WiringSolution
 
 # CEM Aerospike
 export size_aerospike, aerospike_spike_body_sdf, spike_setup
