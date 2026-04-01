@@ -103,6 +103,7 @@ export place, compose
 # Voxelizer
 export voxelize, offset, carve_sdf!, port_connectors, carve_channels!
 export carve_path!, paint_path!
+export carve_path_cps!, paint_path_cps!, carve_channels_cps!
 
 # Harmonic paths
 export harmonic_map, coverage_paths, recursive_coverage_paths
@@ -146,7 +147,7 @@ export INCONEL718, STEEL316L, AL6061
 
 # CEM Heat Exchanger
 export render_hx, render_hx_channels
-export carve_path_cps!, paint_path_cps!
+
 
 # CEM Wiring
 export WiringProblem, WiringSolution
