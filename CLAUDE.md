@@ -88,6 +88,8 @@ struct Frames                       # Polyline with Frenet frames for sweeps
 
 Before implementing any new feature or function, **always read `docs/codebase_index.md`** to check for existing functionality or nearby building blocks. This avoids duplication and ensures new code builds on what already exists.
 
+After each commit/push that adds significant new functions, types, or modules, **update `docs/codebase_index.md`** to reflect the additions. A function is worth indexing if it could realistically be reused in another context.
+
 ## Key Conventions
 
 - Float32 throughout for GPU compatibility (mm-scale SDF precision)
