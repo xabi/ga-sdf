@@ -80,6 +80,63 @@ if HAS_CUDA
             end
             return
         end
+
+        # ── CPS kernels ────────────────────────────────────────────────────────
+        # pts[1..3, pi] = (px, py, pz)
+        # pts[4..5, pi] = (rx, ry)  right vector
+        # pts[6,    pi] = is_vert   (1f0 = vertical segment, 0f0 = normal)
+        # work[1..4, tid] = (pt_idx, ix, iy, iz)
+
+        # Passe 1 : distance² minimale au chemin le plus proche
+        function cps_dist2_kernel!(dist2, pts, work, xs, ys, zs, n_work::Int32)
+            tid = (blockIdx().x - 1i32) * blockDim().x + threadIdx().x
+            tid > n_work && return
+            pi = @inbounds work[1, tid]
+            ix = @inbounds work[2, tid]
+            iy = @inbounds work[3, tid]
+            iz = @inbounds work[4, tid]
+            dx = xs[ix] - pts[1, pi]
+            dy = ys[iy] - pts[2, pi]
+            dz = zs[iz] - pts[3, pi]
+            d2 = dx*dx + dy*dy + dz*dz
+            CUDA.@atomic dist2[ix, iy, iz] = min(dist2[ix, iy, iz], d2)
+            return
+        end
+
+        # Passe 2 : applique le profil au point le plus proche uniquement
+        function cps_apply_kernel!(grid, dist2, pts, work, xs, ys, zs,
+                                    profile, tol::Float32,
+                                    fixed_up::Bool, is_carve::Bool, n_work::Int32)
+            tid = (blockIdx().x - 1i32) * blockDim().x + threadIdx().x
+            tid > n_work && return
+            pi = @inbounds work[1, tid]
+            ix = @inbounds work[2, tid]
+            iy = @inbounds work[3, tid]
+            iz = @inbounds work[4, tid]
+            dx = xs[ix] - pts[1, pi]
+            dy = ys[iy] - pts[2, pi]
+            dz = zs[iz] - pts[3, pi]
+            d2 = dx*dx + dy*dy + dz*dz
+            d2 > @inbounds(dist2[ix, iy, iz]) + tol && return
+            rx = @inbounds pts[4, pi]
+            ry = @inbounds pts[5, pi]
+            is_vert = @inbounds(pts[6, pi]) > 0.5f0
+            u = dx*rx + dy*ry
+            v = if !fixed_up
+                dy
+            elseif is_vert
+                -dx*ry + dy*rx
+            else
+                dz
+            end
+            sv = profile(u, v)
+            if is_carve
+                CUDA.@atomic grid[ix, iy, iz] = max(grid[ix, iy, iz], -sv)
+            else
+                CUDA.@atomic grid[ix, iy, iz] = min(grid[ix, iy, iz],  sv)
+            end
+            return
+        end
     end
 end
 
@@ -442,7 +499,13 @@ Creuse le profil dans `grid` (solid SDF, négatif à l'intérieur) via partition
 Voronoi : chaque voxel n'est évalué qu'au point du chemin le plus proche.
 → septum et parois extérieures toujours solides, canaux séparés même quand serrés.
 """
-function carve_path_cps!(grid, xs, ys, zs, paths, profile, r_bound; fixed_up::Bool=true)
+function carve_path_cps!(grid, xs, ys, zs, paths, profile, r_bound;
+                          fixed_up::Bool=true, use_gpu::Bool=true)
+    if use_gpu && HAS_CUDA
+        _cps_cuda!(grid, nothing, xs, ys, zs, paths, profile, Float32(r_bound);
+                   fixed_up, mode_solid=:carve)
+        return
+    end
     dist2 = fill(Inf32, length(xs), length(ys), length(zs))
     _cps_build_dist2!(dist2, xs, ys, zs, paths, Float32(r_bound))
     _cps_apply!(grid, dist2, xs, ys, zs, paths, profile, Float32(r_bound);
@@ -455,7 +518,13 @@ end
 Peint les canaux dans `grid` initialisé à grande valeur positive (grille canaux seuls).
 Septum et parois restent positifs → invisibles à l'isosurface iso=0.
 """
-function paint_path_cps!(grid, xs, ys, zs, paths, profile, r_bound; fixed_up::Bool=true)
+function paint_path_cps!(grid, xs, ys, zs, paths, profile, r_bound;
+                          fixed_up::Bool=true, use_gpu::Bool=true)
+    if use_gpu && HAS_CUDA
+        _cps_cuda!(grid, nothing, xs, ys, zs, paths, profile, Float32(r_bound);
+                   fixed_up, mode_solid=:paint)
+        return
+    end
     dist2 = fill(Inf32, length(xs), length(ys), length(zs))
     _cps_build_dist2!(dist2, xs, ys, zs, paths, Float32(r_bound))
     _cps_apply!(grid, dist2, xs, ys, zs, paths, profile, Float32(r_bound);
@@ -472,10 +541,16 @@ Met à jour les deux grilles :
 - `ch_grid`    : canaux peints (initialisé à grande valeur positive)
 """
 function carve_channels_cps!(solid_grid, ch_grid, xs, ys, zs,
-                              paths::Vector{Vector{Vec3}}, r_mm::Real)
+                              paths::Vector{Vector{Vec3}}, r_mm::Real;
+                              use_gpu::Bool=true)
     r  = Float32(r_mm)
-    rb = r * 1.05f0   # r_bound légèrement supérieur pour couvrir la surface
+    rb = r * 1.05f0
     prof = profile_circle(r)
+    if use_gpu && HAS_CUDA
+        _cps_cuda!(solid_grid, ch_grid, xs, ys, zs, paths, prof, rb;
+                   fixed_up=false, mode_solid=:carve)
+        return
+    end
     dist2 = fill(Inf32, length(xs), length(ys), length(zs))
     _cps_build_dist2!(dist2, xs, ys, zs, paths, rb)
     _cps_apply!(solid_grid, dist2, xs, ys, zs, paths, prof, rb; fixed_up=false, mode=:carve)
@@ -770,6 +845,99 @@ if HAS_CUDA
                 Int32(nx), Int32(ny), Int32(nz), n_work)
             CUDA.synchronize()
             copyto!(solid_grid, grid_d)
+        end
+
+        # ── CPS CUDA dispatch ──────────────────────────────────────────────────
+        # Construit la work list sur CPU puis lance les deux kernels GPU.
+        # grids      : solid_grid obligatoire, ch_grid optionnel (pour carve_channels_cps!)
+        # mode_solid : :carve ou :paint pour solid_grid
+        # mode_ch    : :paint si ch_grid fourni, ignoré sinon
+        function _cps_cuda!(solid_grid::Array{Float32,3}, ch_grid,
+                             xs, ys, zs, paths, profile, r_bound::Float32;
+                             fixed_up::Bool = true,
+                             mode_solid::Symbol = :carve)
+            nx, ny, nz = size(solid_grid)
+            dxg = Float32(xs[2]-xs[1]); dyg = Float32(ys[2]-ys[1]); dzg = Float32(zs[2]-zs[1])
+            tol  = (max(dxg, dyg, dzg))^2
+            r2   = r_bound^2
+            n_ix = Int32(ceil(Int, r_bound/dxg) + 1)
+            n_iy = Int32(ceil(Int, r_bound/dyg) + 1)
+            n_iz = Int32(ceil(Int, r_bound/dzg) + 1)
+
+            # ── Build pts + work list on CPU ───────────────────────────────────
+            pts_list   = NTuple{6, Float32}[]
+            work_items = NTuple{4, Int32}[]
+
+            for path in paths
+                tangs   = _cps_tangents(path)
+                rights  = [_cps_right(t) for t in tangs]
+                is_vert = [sqrt(tangs[i][1]^2 + tangs[i][2]^2) <= 1f-6
+                            for i in eachindex(tangs)]
+                for i in length(rights)-1:-1:1; is_vert[i] && (rights[i] = rights[i+1]); end
+                for i in 2:length(rights);      is_vert[i] && (rights[i] = rights[i-1]); end
+
+                for (pj, p) in enumerate(path)
+                    rx, ry = rights[pj]
+                    iv = is_vert[pj] ? 1f0 : 0f0
+                    push!(pts_list, (p[1], p[2], p[3], rx, ry, iv))
+                    pi  = Int32(length(pts_list))
+                    ix0 = clamp(searchsortedfirst(xs, p[1]), 1, nx)
+                    iy0 = clamp(searchsortedfirst(ys, p[2]), 1, ny)
+                    iz0 = clamp(searchsortedfirst(zs, p[3]), 1, nz)
+                    for iz in max(1,iz0-n_iz):min(nz,iz0+n_iz)
+                        dz2 = (zs[iz]-p[3])^2; dz2 > r2 && continue
+                        for iy in max(1,iy0-n_iy):min(ny,iy0+n_iy)
+                            dy2 = dz2+(ys[iy]-p[2])^2; dy2 > r2 && continue
+                            for ix in max(1,ix0-n_ix):min(nx,ix0+n_ix)
+                                push!(work_items, (pi, Int32(ix), Int32(iy), Int32(iz)))
+                            end
+                        end
+                    end
+                end
+            end
+
+            isempty(work_items) && return
+
+            Np = length(pts_list); N = length(work_items)
+            pts_mat  = Matrix{Float32}(undef, 6, Np)
+            for (n, pt) in enumerate(pts_list)
+                pts_mat[1,n]=pt[1]; pts_mat[2,n]=pt[2]; pts_mat[3,n]=pt[3]
+                pts_mat[4,n]=pt[4]; pts_mat[5,n]=pt[5]; pts_mat[6,n]=pt[6]
+            end
+            work_mat = Matrix{Int32}(undef, 4, N)
+            for (n, (pi,ii,jj,kk)) in enumerate(work_items)
+                work_mat[1,n]=pi; work_mat[2,n]=ii; work_mat[3,n]=jj; work_mat[4,n]=kk
+            end
+
+            pts_d   = CUDA.CuArray(pts_mat)
+            work_d  = CUDA.CuArray(work_mat)
+            dist2_d = CUDA.fill(Inf32, nx, ny, nz)
+            xs_d = CUDA.CuArray(xs); ys_d = CUDA.CuArray(ys); zs_d = CUDA.CuArray(zs)
+            n_work = Int32(N)
+
+            # Pass 1 : dist2
+            @cuda threads=256 blocks=cld(n_work, 256) cps_dist2_kernel!(
+                dist2_d, pts_d, work_d, xs_d, ys_d, zs_d, n_work)
+            CUDA.synchronize()
+
+            # Pass 2 : apply sur solid_grid
+            grid_d = CUDA.CuArray(solid_grid)
+            is_carve = (mode_solid === :carve)
+            @cuda threads=256 blocks=cld(n_work, 256) cps_apply_kernel!(
+                grid_d, dist2_d, pts_d, work_d, xs_d, ys_d, zs_d,
+                profile, Float32(tol), fixed_up, is_carve, n_work)
+            CUDA.synchronize()
+            copyto!(solid_grid, grid_d)
+
+            # Pass 3 (optionnel) : paint sur ch_grid
+            if ch_grid !== nothing
+                ch_d = CUDA.CuArray(ch_grid)
+                @cuda threads=256 blocks=cld(n_work, 256) cps_apply_kernel!(
+                    ch_d, dist2_d, pts_d, work_d, xs_d, ys_d, zs_d,
+                    profile, Float32(tol), fixed_up, false, n_work)
+                CUDA.synchronize()
+                copyto!(ch_grid, ch_d)
+            end
         end
     end
 end
