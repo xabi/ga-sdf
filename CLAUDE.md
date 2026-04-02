@@ -84,6 +84,10 @@ struct Frames                       # Polyline with Frenet frames for sweeps
 
 `src/gpu_backend.jl` auto-detects CUDA > Metal > CPU. Voxelization dispatches accordingly.
 
+## Codebase Index
+
+Before implementing any new feature or function, **always read `docs/codebase_index.md`** to check for existing functionality or nearby building blocks. This avoids duplication and ensures new code builds on what already exists.
+
 ## Key Conventions
 
 - Float32 throughout for GPU compatibility (mm-scale SDF precision)
