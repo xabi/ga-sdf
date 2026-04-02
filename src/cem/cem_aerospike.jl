@@ -310,3 +310,194 @@ function spike_setup(params;
      profile_fn=spike_profile_fn, bbox_min=bbox_min, bbox_max=bbox_max,
      R_throat=R_throat, L_spike=L_spike, R_mount=R_mount, h_base=h_base)
 end
+
+# ─────────────────────────────────────────────────────────────
+# 4. COMBUSTION CHAMBER
+# ─────────────────────────────────────────────────────────────
+
+"""
+    chamber_setup(params; kwargs...) → NamedTuple
+
+Annular combustion chamber surrounding the aerospike.
+
+Geometry (z shared with spike):
+  z = 0             : throat plane  (inner r = R_cowl_t)
+  z = L_conv        : end of convergent section (inner r = R_c)
+  z = L_c + L_conv  : injector face (cylindrical section end)
+
+Wall thickness is the maximum of the Lamé pressure sizing and the channel
+packaging requirement: `min_wall + 2·r_ch + min_wall`.  Channel depth is
+auto-computed as `min_wall + r_ch` so channels are centred in the wall.
+
+# Keyword arguments
+- `n_channels`   : number of cooling channels (default 24)
+- `channel_r_mm` : channel radius [mm] (default 0.8)
+- `min_wall_mm`  : minimum solid wall on each side of a channel [mm] (default 0.6)
+- `spiral_turns` : total angular twist from injector to throat (default 0.5)
+- `n_pts`        : path resolution (default 80)
+- `σ_y_Pa`       : yield stress [Pa] (default 550e6 — Inconel 718)
+- `safety_factor`: structural safety factor (default 1.5)
+"""
+function chamber_setup(params;
+                       n_channels::Int        = 48,
+                       channel_r_mm::Float64  = 1.5,
+                       min_wall_mm::Float64   = 0.6,
+                       cps_wall_t_mm::Float64 = 1.0,
+                       R_max_ratio::Float64   = 1.5,
+                       spiral_turns::Float64  = 0.5,
+                       n_pts::Int             = 80,
+                       σ_y_Pa::Float64        = 550e6,
+                       safety_factor::Float64 = 1.5)
+
+    L_conv   = Float32(params.L_conv)
+    R_cowl_t = Float32(params.R_cowl_t)
+    R_c      = Float32(params.R_c)
+    p_c      = params.p_c
+    A_t      = Float64(params.A_t)           # m²
+    L_star   = 1.2                           # m (caractéristique LOX/RP-1)
+
+    z_throat = 0f0
+
+    # ── Wall thickness ─────────────────────────────────────────────────────────
+    σ_adm  = σ_y_Pa / safety_factor
+    t_lame = Float64(R_c) * 1e-3 * p_c / (σ_adm - p_c / 2) * 1e3   # mm
+    t_ch   = 2 * min_wall_mm + 2 * channel_r_mm + cps_wall_t_mm
+    wall_t = Float32(max(t_lame, t_ch))
+
+    cr = Float32(channel_r_mm)
+    cd = wall_t - cr
+
+    # ── Profil intérieur paramétrique ─────────────────────────────────────────
+    # Profil en cosinus de R_cowl_t (z=0) → R_max (z=z_injector).
+    # Volume cible V_c = L_star × A_t.  z_injector est résolu pour atteindre V_c.
+    #
+    # r_inner(z) =
+    #   z ∈ [0, L_conv]      : linéaire R_cowl_t → R_c   (section convergente)
+    # Profil intérieur (vide gaz) :
+    #   t ∈ [0, 0.5] : montée R_c → R_max  (demi-cosinus)
+    #   t ∈ [0.5, 1] : descente R_max → 0  (demi-cosinus)
+    # Profil extérieur (paroi) = intérieur + wall_t, avec calotte fermée
+    # sur wall_t supplémentaire (z_top → z_top + wall_t, r = wall_t → 0)
+    R_max    = Float64(R_c) * R_max_ratio
+
+    # Forme normalisée r_shape(t), t ∈ [0,1]
+    r_shape = function(t::Float64)
+        t <= 0.5 ? Float64(R_c) + (R_max - Float64(R_c)) * (1 - cos(π * t * 2)) / 2 :
+                   R_max * cos(π * (t - 0.5))
+    end
+
+    # Volume du dôme par intégration numérique
+    N_int    = 1000
+    integral = sum(r_shape(i / N_int)^2 for i in 0:N_int) / (N_int + 1)
+    V_conv   = π/3 * (Float64(R_cowl_t)^2 + Float64(R_cowl_t)*Float64(R_c) + Float64(R_c)^2) * Float64(L_conv)
+    V_target = L_star * A_t * 1e9   # mm³
+    H_dome   = max(1.0, (V_target - V_conv) / (π * integral))
+
+    z_top      = Float32(Float64(L_conv) + H_dome)   # sommet du vide intérieur
+    z_injector = z_top + wall_t                       # sommet de la paroi extérieure
+
+    # ── Profil intérieur : throat → convergent → dôme → fermeture à r=0 ──────
+    N_prof  = 200
+    z_inner_f = Float32[]
+    r_inner_f = Float32[]
+    for i in 0:20           # convergent
+        t = i / 20f0
+        push!(z_inner_f, t * L_conv)
+        push!(r_inner_f, R_cowl_t + (R_c - R_cowl_t) * t)
+    end
+    for i in 1:N_prof       # dôme (R_c → R_max → 0)
+        t  = i / N_prof
+        push!(z_inner_f, L_conv + Float32(t * H_dome))
+        push!(r_inner_f, max(0f0, Float32(r_shape(t))))
+    end
+
+    # ── Profil extérieur : inner + wall_t, puis calotte fermée ────────────────
+    z_outer_f = [z_inner_f; z_injector]
+    r_outer_f = [r_inner_f .+ wall_t; 0f0]
+
+    @printf("ChamberSetup — R_cowl_t=%.1fmm  R_c=%.1fmm  R_max=%.1fmm  L_conv=%.1fmm\n",
+            R_cowl_t, R_c, R_max, L_conv)
+    @printf("               H_dome=%.1fmm  z_top=%.1fmm  z_injector=%.1fmm  (vs L_c=%.1fmm)\n",
+            H_dome, z_top, z_injector, params.L_c)
+    @printf("               wall_t=%.2fmm  n_ch=%d  r_ch=%.2fmm  depth=%.2fmm\n",
+            wall_t, n_channels, cr, cd)
+
+    z_pts   = z_inner_f
+    r_inner = r_inner_f
+    r_outer = r_outer_f
+    z_outer = z_outer_f
+
+    # ── Chamber SDF ───────────────────────────────────────────────────────────
+    # Solide annulaire : dans profil extérieur ET hors profil intérieur ET z ≥ 0
+    # Le profil extérieur se ferme à z=z_injector (calotte), pas besoin de d_top.
+    chamber_sdf = let zi=z_pts, ri=r_inner, zo=z_outer, ro=r_outer
+        p::Vec3 -> begin
+            r_c = sqrt(p[1]^2 + p[2]^2)
+            z   = p[3]
+            d_outer = _profile_sdf_2d(r_c, z, zo, ro)
+            d_inner = _profile_sdf_2d(r_c, z, zi, ri)
+            d_bot   = -z
+            max(d_outer, d_bot, -d_inner)
+        end
+    end
+
+    # Hot surface: inner wall (combustion gas side)
+    chamber_hot = let zi=z_pts, ri=r_inner, zt=z_top
+        p::Vec3 -> begin
+            r_c = sqrt(p[1]^2 + p[2]^2)
+            z   = p[3]
+            d_inner = _profile_sdf_2d(r_c, z, zi, ri)
+            d_bot   = -z
+            d_top   = z - zt
+            -max(d_inner, d_bot, d_top)
+        end
+    end
+
+    # ── Cooling paths ─────────────────────────────────────────────────────────
+    # Longitudinal channels sur la paroi intérieure (de z_top vers throat).
+    z_entry   = z_top - 0.5f0
+    z_exit    = z_throat   + 0.5f0
+    path_len  = Float64(z_entry - z_exit)
+    # Espacement ≤ 0.7 × r pour garantir la continuité du tube CPS
+    step_size = Float64(cr) * 0.7
+    n_pts_auto = max(n_pts, ceil(Int, path_len / step_size) + 1)
+    st        = Float32(spiral_turns)
+
+    @printf("               path_len=%.1fmm  n_pts=%d (step=%.2fmm)\n",
+            path_len, n_pts_auto, path_len / (n_pts_auto - 1))
+
+    cooling_paths = Vector{Vec3}[
+        let θ_base = Float32(2π * (i-1) / n_channels)
+            Vec3[
+                let s  = Float32(j-1) / Float32(n_pts_auto-1),
+                    z  = z_entry + s * (z_exit - z_entry),
+                    r  = _interp_linear(clamp(z, z_throat, z_top), z_pts, r_inner) + cd,
+                    θ  = θ_base + 2f0 * Float32(π) * st * s
+                    Vec3(r * cos(θ), r * sin(θ), z)
+                end
+                for j in 1:n_pts_auto
+            ]
+        end
+        for i in 1:n_channels
+    ]
+
+    pad      = Float32(R_max) + wall_t + 5f0
+    bbox_min = Vec3(-pad, -pad, -2f0)
+    bbox_max = Vec3( pad,  pad, z_injector + 3f0)
+
+    (chamber_sdf    = chamber_sdf,
+     chamber_hot    = chamber_hot,
+     cooling_paths  = cooling_paths,
+     bbox_min       = bbox_min,
+     bbox_max       = bbox_max,
+     wall_t_mm      = wall_t,
+     z_throat       = z_throat,
+     z_injector     = z_injector,
+     R_cowl_t       = R_cowl_t,
+     R_c            = R_c,
+     channel_r_mm   = cr,
+     cps_wall_t_mm  = Float32(cps_wall_t_mm),
+     z_pts          = z_pts,
+     r_inner        = r_inner,
+     r_outer        = r_outer)
+end

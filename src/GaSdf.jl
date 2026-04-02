@@ -153,7 +153,7 @@ export render_hx, render_hx_channels
 export WiringProblem, WiringSolution
 
 # CEM Aerospike
-export size_aerospike, aerospike_spike_body_sdf, spike_setup
+export size_aerospike, aerospike_spike_body_sdf, spike_setup, chamber_setup
 
 # TopOpt
 export SIMPParams, TopOptMesh, TopOptResult, FilterCache
