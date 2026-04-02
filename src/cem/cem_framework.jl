@@ -854,22 +854,15 @@ function apply_infill!(grid::Array{Float32,3}, xs, ys, zs, infill::InfillSolutio
     nx, ny, nz = size(grid)
     res  = length(xs) > 1 ? xs[2] - xs[1] : 1f0
 
-    # SDF analytique du solide restant (paroi − canaux − manifolds).
-    # remaining_solid(upstream) compose toutes les soustractions en amont.
-    # Valeur < 0 = intérieur solide ; valeur = distance à la surface la plus proche.
-    solid_sdf = remaining_solid(prob.upstream)
-
     # ── 1. Eligible voxels ────────────────────────────────────────────────────
-    # Pré-filtre rapide : grid[i,j,k] < 0 identifie correctement les voxels
-    # solides (le signe est fiable même si les distances proches des canaux
-    # ne le sont pas). On n'évalue la SDF analytique (coûteuse) que pour les
-    # candidats solides, pas pour les 100% de voxels de la grille.
+    # Utilise directement les valeurs de distance de la grille (après recompute_sdf!
+    # appelé par render_all). grid[i,j,k] = distance signée à la surface la plus
+    # proche (toutes carvings incluses : canaux, connecteurs, manifolds).
+    # grid < -m → voxel à plus de wall_margin de toute surface → éligible.
     eligible = falses(nx, ny, nz)
     Threads.@threads for k in 1:nz
         for j in 1:ny, i in 1:nx
-            @inbounds grid[i,j,k] >= 0f0 && continue   # void — skip
-            p = Vec3(xs[i], ys[j], zs[k])
-            solid_sdf(p) + m < 0f0 && (@inbounds eligible[i,j,k] = true)
+            @inbounds grid[i,j,k] < -m && (@inbounds eligible[i,j,k] = true)
         end
     end
 
@@ -1062,6 +1055,7 @@ function render_all(sol::CoolingSolution;
     end
 
     if infill !== nothing
+        recompute_sdf!(grid, resolution)
         apply_infill!(grid, xs, ys, zs, infill)
     end
 

@@ -2,10 +2,11 @@
 #  voxelizer.jl — SDF grid evaluation (CPU + CUDA + Metal)
 # ============================================================
 
+using LinearAlgebra
+
 # ─────────────────────────────────────────────────────────────
 # KERNELS  (defined only when the corresponding backend is loaded)
 # ─────────────────────────────────────────────────────────────
-
 if HAS_CUDA
     @eval begin
         # ── Voxelization kernels ───────────────────────────────────────────────
@@ -414,7 +415,7 @@ end
 
 function _cps_build_dist2!(dist2, xs, ys, zs, paths, r_bound)
     nx, ny, nz = length(xs), length(ys), length(zs)
-    dxg = xs[2]-xs[1]; dyg = ys[2]-ys[1]; dzg = zs[2]-zs[1]
+    dxg = xs[2]-xs[1]; dyg = ys[2]-ys[1]
     r2  = r_bound^2
     n_ix = ceil(Int, r_bound/dxg) + 1
     n_iy = ceil(Int, r_bound/dyg) + 1
@@ -450,8 +451,8 @@ function _cps_apply!(grid, dist2, xs, ys, zs, paths, profile, r_bound;
         tangs   = _cps_tangents(path)
         rights  = [_cps_right(t) for t in tangs]
         is_vert = [sqrt(tangs[i][1]^2 + tangs[i][2]^2) <= 1f-6 for i in eachindex(tangs)]
-        for i in length(rights)-1:-1:1; is_vert[i] && (rights[i] = rights[i+1]); end
-        for i in 2:length(rights);      is_vert[i] && (rights[i] = rights[i-1]); end
+        for i in lastindex(rights)-1:-1:firstindex(rights); is_vert[i] && (rights[i] = rights[i+1]); end
+        for i in firstindex(rights)+1:lastindex(rights);    is_vert[i] && (rights[i] = rights[i-1]); end
         (path, rights, is_vert)
     end
 
@@ -873,8 +874,8 @@ if HAS_CUDA
                 rights  = [_cps_right(t) for t in tangs]
                 is_vert = [sqrt(tangs[i][1]^2 + tangs[i][2]^2) <= 1f-6
                             for i in eachindex(tangs)]
-                for i in length(rights)-1:-1:1; is_vert[i] && (rights[i] = rights[i+1]); end
-                for i in 2:length(rights);      is_vert[i] && (rights[i] = rights[i-1]); end
+                for i in lastindex(rights)-1:-1:firstindex(rights); is_vert[i] && (rights[i] = rights[i+1]); end
+                for i in firstindex(rights)+1:lastindex(rights);    is_vert[i] && (rights[i] = rights[i-1]); end
 
                 for (pj, p) in enumerate(path)
                     rx, ry = rights[pj]
