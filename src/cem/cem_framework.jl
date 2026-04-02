@@ -1013,7 +1013,8 @@ function render_all(sol::CoolingSolution;
                     output_dir       :: String               = "output",
                     carved_manifolds :: Vector{ManifoldSolution} = ManifoldSolution[],
                     infill           :: Union{InfillSolution,Nothing} = nothing,
-                    cps              :: Bool                 = false)
+                    cps              :: Bool                 = false,
+                    cps_wall_t       :: Real                 = 0.0)
     resolution = Float32(resolution)
     mkpath(output_dir)
     (bmin, bmax) = bbox(sol)
@@ -1042,7 +1043,8 @@ function render_all(sol::CoolingSolution;
 
     connectors = port_connectors(free_ports, sol._solid_sdf, sol.channel_radius_mm)
     if cps
-        carve_channels_cps!(grid, ch_grid, xs, ys, zs, sol.paths, sol.channel_radius_mm)
+        carve_channels_cps!(grid, ch_grid, xs, ys, zs, sol.paths, sol.channel_radius_mm;
+                            wall_t=cps_wall_t)
     else
         carve_channels!(grid, ch_grid, xs, ys, zs, sol.paths, sol.channel_radius_mm)
     end

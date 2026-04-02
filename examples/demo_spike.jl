@@ -195,7 +195,8 @@ function demo_spike_full(;
         n_ch        = 12,
         resolution  = 0.3,
         spiral_dir  = 1.0,
-        cps         = false)
+        cps         = false,
+        cps_wall_t  = 0.0)
 
     params      = size_aerospike(Float64(F_N), Float64(p_c))
     cap_h_entry = Float32(cap_h_entry)
@@ -244,7 +245,7 @@ function demo_spike_full(;
                output_dir=OUTPUT_DIR,
                carved_manifolds=ManifoldSolution[mani_in, mani_out],
                infill=infill_sol,
-               cps=cps)
+               cps=cps, cps_wall_t=cps_wall_t)
 
     return cool_sol, mani_in, mani_out, infill_sol
 end

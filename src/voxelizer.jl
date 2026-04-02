@@ -438,13 +438,15 @@ function _cps_build_dist2!(dist2, xs, ys, zs, paths, r_bound)
 end
 
 function _cps_apply!(grid, dist2, xs, ys, zs, paths, profile, r_bound;
-                     fixed_up::Bool=true, mode::Symbol=:carve)
+                     fixed_up::Bool=true, mode::Symbol=:carve,
+                     wall_t::Float32=0f0, r_inner::Float32=0f0)
     nx, ny, nz = length(xs), length(ys), length(zs)
     dxg = xs[2]-xs[1]; dyg = ys[2]-ys[1]; dzg = zs[2]-zs[1]
     r2  = r_bound^2
     tol = (max(dxg, dyg, dzg))^2
     n_ix = ceil(Int, r_bound/dxg) + 1
     n_iy = ceil(Int, r_bound/dyg) + 1
+    r_outer2 = wall_t > 0f0 ? (r_inner + wall_t)^2 : 0f0
 
     # Précalcul des tangentes / rights (hors de la boucle parallèle)
     path_data = map(paths) do path
@@ -483,6 +485,11 @@ function _cps_apply!(grid, dist2, xs, ys, zs, paths, profile, r_bound;
                         sv = profile(u, v)
                         if mode === :carve
                             grid[ix,iy,iz] = max(grid[ix,iy,iz], -sv)
+                            # Zone paroi : forcer solide entre r_inner et r_outer
+                            if wall_t > 0f0 && d2 > r_inner^2 && d2 < r_outer2
+                                d = sqrt(d2)
+                                grid[ix,iy,iz] = min(grid[ix,iy,iz], d - (r_inner + wall_t))
+                            end
                         elseif mode === :paint
                             grid[ix,iy,iz] = min(grid[ix,iy,iz], sv)
                         end
@@ -543,10 +550,11 @@ Met à jour les deux grilles :
 """
 function carve_channels_cps!(solid_grid, ch_grid, xs, ys, zs,
                               paths::Vector{Vector{Vec3}}, r_mm::Real;
-                              use_gpu::Bool=true)
-    r  = Float32(r_mm)
-    rb = r * 1.05f0
-    prof = profile_circle(r)
+                              wall_t::Real=0f0, use_gpu::Bool=true)
+    r      = Float32(r_mm)
+    wt     = Float32(wall_t)
+    rb     = (r + wt) * 1.05f0
+    prof   = profile_circle(r)
     if use_gpu && HAS_CUDA
         _cps_cuda!(solid_grid, ch_grid, xs, ys, zs, paths, prof, rb;
                    fixed_up=false, mode_solid=:carve)
@@ -554,8 +562,10 @@ function carve_channels_cps!(solid_grid, ch_grid, xs, ys, zs,
     end
     dist2 = fill(Inf32, length(xs), length(ys), length(zs))
     _cps_build_dist2!(dist2, xs, ys, zs, paths, rb)
-    _cps_apply!(solid_grid, dist2, xs, ys, zs, paths, prof, rb; fixed_up=false, mode=:carve)
-    _cps_apply!(ch_grid,    dist2, xs, ys, zs, paths, prof, rb; fixed_up=false, mode=:paint)
+    _cps_apply!(solid_grid, dist2, xs, ys, zs, paths, prof, rb;
+                fixed_up=false, mode=:carve, wall_t=wt, r_inner=r)
+    _cps_apply!(ch_grid,    dist2, xs, ys, zs, paths, prof, rb;
+                fixed_up=false, mode=:paint)
 end
 
 """
