@@ -497,6 +497,88 @@ physics(s::StructuralSolution)        = (wall_thickness_mm = s.wall_thickness_mm
                                          safety_factor     = s.problem.material.safety_factor)
 
 # ─────────────────────────────────────────────────────────────
+
+"""
+    ChamberProblem(F_N, p_c_Pa; kwargs...)
+
+Size and build an annular combustion chamber with integrated cooling channels.
+
+# Keyword arguments
+- `n_channels`    : number of longitudinal cooling channels (default 48)
+- `channel_r_mm`  : channel radius [mm] (default 1.5)
+- `min_wall_mm`   : minimum solid wall on each side of a channel [mm] (default 0.6)
+- `cps_wall_t_mm` : CPS forced-solid wall around each channel [mm] (default 1.0)
+- `R_max_ratio`   : dome max radius / throat radius (default 1.5)
+- `spiral_turns`  : total angular twist from injector to throat (default 0.5)
+- `n_pts`         : path resolution hint (auto-increased for CPS continuity)
+- `σ_y_Pa`        : yield strength [Pa] (default 550e6 — Inconel 718)
+- `safety_factor` : structural safety factor (default 1.5)
+- `fluid`         : coolant preset (default `LOX`)
+"""
+struct ChamberProblem <: CEMProblem
+    F_N           :: Float64
+    p_c_Pa        :: Float64
+    n_channels    :: Int
+    channel_r_mm  :: Float64
+    min_wall_mm   :: Float64
+    cps_wall_t_mm :: Float64
+    R_max_ratio   :: Float64
+    spiral_turns  :: Float64
+    n_pts         :: Int
+    σ_y_Pa           :: Float64
+    safety_factor    :: Float64
+    fluid            :: Any
+    z_exit_offset_mm :: Float64   # channel end offset above throat (bec side)
+    z_entry_offset_mm:: Float64   # channel start offset below fond de chambre
+end
+
+function ChamberProblem(F_N, p_c_Pa;
+                        n_channels        = 48,
+                        channel_r_mm      = 1.5,
+                        min_wall_mm       = 0.6,
+                        cps_wall_t_mm     = 1.0,
+                        R_max_ratio       = 1.5,
+                        spiral_turns      = 0.5,
+                        n_pts             = 80,
+                        σ_y_Pa            = 550e6,
+                        safety_factor     = 1.5,
+                        fluid             = LOX,
+                        z_exit_offset_mm  = 1.0,
+                        z_entry_offset_mm = 1.0)
+    ChamberProblem(Float64(F_N), Float64(p_c_Pa),
+                   Int(n_channels), Float64(channel_r_mm),
+                   Float64(min_wall_mm), Float64(cps_wall_t_mm),
+                   Float64(R_max_ratio), Float64(spiral_turns),
+                   Int(n_pts), Float64(σ_y_Pa), Float64(safety_factor),
+                   fluid, Float64(z_exit_offset_mm), Float64(z_entry_offset_mm))
+end
+
+struct ChamberSolution <: CEMSolution
+    problem           :: ChamberProblem
+    channel_radius_mm :: Float32
+    n_channels        :: Int
+    cooling_paths     :: Vector{Vector{Vec3}}
+    _geometry_sdf     :: Function   # chamber solid (walls minus inner void)
+    _channel_sdf      :: Function   # analytical union of all channels
+    _bbox_min         :: Vec3
+    _bbox_max         :: Vec3
+    _ports_entry      :: Vector{Vec3}   # entrées fluide (côté bec, z_exit)
+    _ports_exit       :: Vector{Vec3}   # sorties fluide (côté fond de chambre)
+    params            :: NamedTuple
+end
+
+geometry_sdf(s::ChamberSolution)    = s._geometry_sdf
+bbox(s::ChamberSolution)            = (s._bbox_min, s._bbox_max)
+port_positions(s::ChamberSolution)  = s._ports_entry
+port_exits(s::ChamberSolution)      = s._ports_exit
+channel_radius(s::ChamberSolution)  = s.channel_radius_mm
+base_solid(s::ChamberSolution)      = s._geometry_sdf
+remaining_solid(s::ChamberSolution) = let solid=s._geometry_sdf, ch=s._channel_sdf
+    p -> sdf_subtract(solid(p), ch(p))
+end
+physics(s::ChamberSolution) = s.params
+
+# ─────────────────────────────────────────────────────────────
 # PRIVATE HELPERS
 # ─────────────────────────────────────────────────────────────
 
@@ -536,7 +618,8 @@ end
 # Works with both NamedTuple presets (LOX, WATER_60C…) and FluidProps structs.
 _fluid_ρμ(f) = (f.ρ, f.μ)
 _fluid_from_sinks(sinks) =
-    sinks isa CoolingSolution ? sinks.problem.fluid :
+    sinks isa CoolingSolution ? sinks.problem.fluid  :
+    sinks isa ChamberSolution ? sinks.problem.fluid  :
     sinks isa CEMSolution     ? nothing              : nothing
 
 # ─── Manifold pipe sizing ─────────────────────────────────────────────────────
@@ -951,6 +1034,53 @@ function solve(prob::StructuralProblem; verbose=true)
 end
 
 # ─────────────────────────────────────────────────────────────
+
+"""
+    solve(::ChamberProblem; verbose=true) → ChamberSolution
+
+Build the annular combustion chamber geometry and cooling channel paths.
+"""
+function solve(prob::ChamberProblem; verbose=true)
+    params = size_aerospike(prob.F_N, prob.p_c_Pa)
+    ch = chamber_setup(params;
+        n_channels        = prob.n_channels,
+        channel_r_mm      = prob.channel_r_mm,
+        min_wall_mm       = prob.min_wall_mm,
+        cps_wall_t_mm     = prob.cps_wall_t_mm,
+        R_max_ratio       = prob.R_max_ratio,
+        spiral_turns      = prob.spiral_turns,
+        n_pts             = prob.n_pts,
+        σ_y_Pa            = prob.σ_y_Pa,
+        safety_factor     = prob.safety_factor,
+        z_exit_offset_mm  = prob.z_exit_offset_mm,
+        z_entry_offset_mm = prob.z_entry_offset_mm)
+
+    cr     = Float32(ch.channel_r_mm)
+    ch_sdf = channels_sdf(ch.cooling_paths, cr)
+
+    # path[1] = z_entry (near injector), path[end] = z_exit (near bec/throat).
+    # Physical flow: fluid enters at bec → path[end]; exits at injector → path[1].
+    # _ports_entry = physical inlet (bec side) → used by :distribute
+    # _ports_exit  = physical outlet (injector side) → used by :collect
+    ports_in  = [path[end] for path in ch.cooling_paths]   # inlet = bec side
+    ports_out = [path[1]   for path in ch.cooling_paths]   # outlet = injector side
+
+    phys = (channel_radius_mm = cr,
+            n_channels        = length(ch.cooling_paths),
+            wall_t_mm         = ch.wall_t_mm,
+            cps_wall_t_mm     = ch.cps_wall_t_mm,
+            R_c_mm            = ch.R_c,
+            R_cowl_t_mm       = ch.R_cowl_t,
+            z_exit_mm         = ch.z_exit,
+            z_fond_mm     = ch.z_fond)
+
+    ChamberSolution(prob, cr, length(ch.cooling_paths), ch.cooling_paths,
+                    ch.chamber_sdf, ch_sdf,
+                    ch.bbox_min, ch.bbox_max,
+                    ports_in, ports_out, phys)
+end
+
+# ─────────────────────────────────────────────────────────────
 # RENDERING
 # ─────────────────────────────────────────────────────────────
 
@@ -1053,7 +1183,74 @@ function render_all(sol::CoolingSolution;
     for mani in carved_manifolds
         mani.carved || continue
         (mbmin, mbmax) = bbox(mani)
-        carve_sdf!(grid, xs, ys, zs, mani._geometry_sdf, mbmin, mbmax)
+        carve_sdf!(grid,    xs, ys, zs, mani._geometry_sdf, mbmin, mbmax)
+        paint_sdf!(ch_grid, xs, ys, zs, mani._geometry_sdf, mbmin, mbmax)
+    end
+
+    if infill !== nothing
+        recompute_sdf!(grid, resolution)
+        apply_infill!(grid, xs, ys, zs, infill)
+    end
+
+    t1 = time()
+    export_stl(grid, xs, ys, zs, solid_path)
+    println("Marching Cubes : $(round(time()-t1, digits=2))s")
+    println("Total          : $(round(time()-t0, digits=2))s")
+
+    export_stl(ch_grid, xs, ys, zs, ch_path)
+end
+
+"""
+    render_all(sol::ChamberSolution; prefix, resolution, output_dir, carved_manifolds, infill, cps_wall_t)
+
+Voxelize a `ChamberSolution` and export two STL files:
+- `<output_dir>/<prefix>_solid.stl`    — solid body with CPS channels carved
+- `<output_dir>/<prefix>_channels.stl` — channels alone
+"""
+function render_all(sol::ChamberSolution;
+                    prefix           :: String               = "chamber",
+                    resolution       :: Float32              = 0.5f0,
+                    output_dir       :: String               = "output",
+                    carved_manifolds :: Vector{ManifoldSolution} = ManifoldSolution[],
+                    infill           :: Union{InfillSolution,Nothing} = nothing,
+                    cps_wall_t       :: Real                 = -1.0)
+    resolution = Float32(resolution)
+    wt = cps_wall_t < 0 ? Float64(sol.params.cps_wall_t_mm) : Float64(cps_wall_t)
+    mkpath(output_dir)
+    (bmin, bmax) = bbox(sol)
+
+    solid_path = joinpath(output_dir, "$(prefix)_solid.stl")
+    ch_path    = joinpath(output_dir, "$(prefix)_channels.stl")
+    println("\n=== render ChamberSolution → $solid_path ===")
+    println("Volume     : $bmin → $bmax mm")
+    println("Resolution : $resolution mm")
+    t0 = time()
+
+    grid, xs, ys, zs = voxelize(sol._geometry_sdf, bmin, bmax, resolution; use_gpu=false)
+    println("Voxelization   : $(round(time()-t0, digits=2))s")
+
+    ch_grid = fill(1f0, size(grid)...)
+
+    plenum_covered = Set{Vec3}()
+    for m in carved_manifolds
+        m.carved || continue
+        for p in covered_ports(m)
+            push!(plenum_covered, p)
+        end
+    end
+    free_ports = filter(p -> !any(q -> sqrt(sum((p-q).^2)) < 0.5f0, plenum_covered),
+                        vcat(sol._ports_entry, sol._ports_exit))
+
+    connectors = port_connectors(free_ports, sol._geometry_sdf, sol.channel_radius_mm)
+    carve_channels_cps!(grid, ch_grid, xs, ys, zs, sol.cooling_paths, sol.channel_radius_mm;
+                        wall_t=wt)
+    carve_channels!(grid, ch_grid, xs, ys, zs, connectors, sol.channel_radius_mm)
+
+    for mani in carved_manifolds
+        mani.carved || continue
+        (mbmin, mbmax) = bbox(mani)
+        carve_sdf!(grid,    xs, ys, zs, mani._geometry_sdf, mbmin, mbmax)
+        paint_sdf!(ch_grid, xs, ys, zs, mani._geometry_sdf, mbmin, mbmax)
     end
 
     if infill !== nothing
@@ -1089,4 +1286,9 @@ end
 function Base.show(io::IO, s::StructuralSolution)
     @printf(io, "StructuralSolution  wall_t=%.3fmm  SF=%.1f",
             s.wall_thickness_mm, s.problem.material.safety_factor)
+end
+function Base.show(io::IO, s::ChamberSolution)
+    p = s.params
+    @printf(io, "ChamberSolution  r=%.2fmm  n=%d  wall_t=%.2fmm  z_fond=%.1fmm",
+            s.channel_radius_mm, s.n_channels, p.wall_t_mm, p.z_fond_mm)
 end

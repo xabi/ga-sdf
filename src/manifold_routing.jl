@@ -198,10 +198,15 @@ function manifold_annular(trunk::Vec3, sinks::Vector{Vec3}, r_tube::Float32;
 
     # If solid_sdf provided: find largest R that keeps the torus inside the solid.
     # Sample torus surface at N angles × top/bottom/inner/outer points.
+    # NOTE: the "fits" condition is NOT monotone in R (both small R inside void and
+    # large R outside wall fail). Initialize R_lo near R_geom to stay in the valid
+    # window near the sinks' mean radius, avoiding the inner void at small R.
     R_ring = if solid_sdf !== nothing
         n_ang = 16
         angles = [Float32(2π * i / n_ang) for i in 0:n_ang-1]
-        R_lo, R_hi = r_tube * 2f0, R_geom
+        r_mean_sinks = Float32(sum(sqrt(s[1]^2 + s[2]^2) for s in sinks) / length(sinks))
+        R_lo = max(r_tube * 2f0, r_mean_sinks - 2f0 * r_tube)
+        R_hi = R_geom
         for _ in 1:12
             R_mid = (R_lo + R_hi) / 2f0
             # Sample 4 meridional points on torus surface per angle

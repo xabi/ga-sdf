@@ -277,6 +277,33 @@ function carve_sdf!(solid_grid::Array{Float32,3}, xs, ys, zs,
 end
 
 """
+    paint_sdf!(grid, xs, ys, zs, sdf_fn, bbox_min, bbox_max)
+
+Peint `sdf_fn` dans `grid` : pour chaque voxel dans la bbox où `sdf_fn(p) < 0`,
+applique `min(grid, sdf_fn(p))` — rend le voxel solide (valeur négative).
+Utilisé pour rendre les manifolds visibles dans le ch_grid canaux.
+"""
+function paint_sdf!(grid::Array{Float32,3}, xs, ys, zs,
+                    sdf_fn, bbox_min::Vec3, bbox_max::Vec3)
+    nx, ny, nz = size(grid)
+    i0 = max(1, searchsortedfirst(xs, bbox_min[1]))
+    i1 = min(nx, searchsortedlast(xs,  bbox_max[1]))
+    j0 = max(1, searchsortedfirst(ys, bbox_min[2]))
+    j1 = min(ny, searchsortedlast(ys,  bbox_max[2]))
+    k0 = max(1, searchsortedfirst(zs, bbox_min[3]))
+    k1 = min(nz, searchsortedlast(zs,  bbox_max[3]))
+    Threads.@threads for k in k0:k1
+        for j in j0:j1, i in i0:i1
+            p   = Vec3(xs[i], ys[j], zs[k])
+            val = Float32(sdf_fn(p))
+            if val < 0f0
+                @inbounds grid[i, j, k] = min(grid[i, j, k], val)
+            end
+        end
+    end
+end
+
+"""
     carve_path!(grid, xs, ys, zs, paths, profile, r_bound; up, fixed_up, use_gpu)
 
 Efficient path-first carving for **arbitrary cross-section profiles** (figure-8,

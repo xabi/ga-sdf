@@ -59,7 +59,7 @@ function size_aerospike(F_N::Float64, p_c::Float64;
     Isp    = C_F * c_star / g0
 
     # Annular throat geometry (cowl factor: R_cowl = 1.5 × R_t_eq)
-    R_cowl_t  = R_t_eq * 1.5
+    R_cowl_t  = R_t_eq * 1.0
     R_spike_t = sqrt(R_cowl_t^2 - R_t_eq^2)
 
     # Chamber
@@ -339,15 +339,17 @@ auto-computed as `min_wall + r_ch` so channels are centred in the wall.
 - `safety_factor`: structural safety factor (default 1.5)
 """
 function chamber_setup(params;
-                       n_channels::Int        = 48,
-                       channel_r_mm::Float64  = 1.5,
-                       min_wall_mm::Float64   = 0.6,
-                       cps_wall_t_mm::Float64 = 1.0,
-                       R_max_ratio::Float64   = 1.5,
-                       spiral_turns::Float64  = 0.5,
-                       n_pts::Int             = 80,
-                       σ_y_Pa::Float64        = 550e6,
-                       safety_factor::Float64 = 1.5)
+                       n_channels::Int           = 48,
+                       channel_r_mm::Float64     = 1.5,
+                       min_wall_mm::Float64      = 0.6,
+                       cps_wall_t_mm::Float64    = 1.0,
+                       R_max_ratio::Float64      = 1.5,
+                       spiral_turns::Float64     = 0.5,
+                       n_pts::Int                = 80,
+                       σ_y_Pa::Float64           = 550e6,
+                       safety_factor::Float64    = 1.5,
+                       z_exit_offset_mm::Float64 = 1.0,
+                       z_entry_offset_mm::Float64= 1.0)
 
     L_conv   = Float32(params.L_conv)
     R_cowl_t = Float32(params.R_cowl_t)
@@ -368,8 +370,8 @@ function chamber_setup(params;
     cd = wall_t - cr
 
     # ── Profil intérieur paramétrique ─────────────────────────────────────────
-    # Profil en cosinus de R_cowl_t (z=0) → R_max (z=z_injector).
-    # Volume cible V_c = L_star × A_t.  z_injector est résolu pour atteindre V_c.
+    # Profil en cosinus de R_cowl_t (z=0) → R_max (z=z_fond).
+    # Volume cible V_c = L_star × A_t.  z_fond est résolu pour atteindre V_c.
     #
     # r_inner(z) =
     #   z ∈ [0, L_conv]      : linéaire R_cowl_t → R_c   (section convergente)
@@ -394,7 +396,7 @@ function chamber_setup(params;
     H_dome   = max(1.0, (V_target - V_conv) / (π * integral))
 
     z_top      = Float32(Float64(L_conv) + H_dome)   # sommet du vide intérieur
-    z_injector = z_top + wall_t                       # sommet de la paroi extérieure
+    z_fond = z_top + wall_t                       # sommet de la paroi extérieure
 
     # ── Profil intérieur : throat → convergent → dôme → fermeture à r=0 ──────
     N_prof  = 200
@@ -412,13 +414,13 @@ function chamber_setup(params;
     end
 
     # ── Profil extérieur : inner + wall_t, puis calotte fermée ────────────────
-    z_outer_f = [z_inner_f; z_injector]
+    z_outer_f = [z_inner_f; z_fond]
     r_outer_f = [r_inner_f .+ wall_t; 0f0]
 
     @printf("ChamberSetup — R_cowl_t=%.1fmm  R_c=%.1fmm  R_max=%.1fmm  L_conv=%.1fmm\n",
             R_cowl_t, R_c, R_max, L_conv)
-    @printf("               H_dome=%.1fmm  z_top=%.1fmm  z_injector=%.1fmm  (vs L_c=%.1fmm)\n",
-            H_dome, z_top, z_injector, params.L_c)
+    @printf("               H_dome=%.1fmm  z_top=%.1fmm  z_fond=%.1fmm  (vs L_c=%.1fmm)\n",
+            H_dome, z_top, z_fond, params.L_c)
     @printf("               wall_t=%.2fmm  n_ch=%d  r_ch=%.2fmm  depth=%.2fmm\n",
             wall_t, n_channels, cr, cd)
 
@@ -429,7 +431,7 @@ function chamber_setup(params;
 
     # ── Chamber SDF ───────────────────────────────────────────────────────────
     # Solide annulaire : dans profil extérieur ET hors profil intérieur ET z ≥ 0
-    # Le profil extérieur se ferme à z=z_injector (calotte), pas besoin de d_top.
+    # Le profil extérieur se ferme à z=z_fond (calotte), pas besoin de d_top.
     chamber_sdf = let zi=z_pts, ri=r_inner, zo=z_outer, ro=r_outer
         p::Vec3 -> begin
             r_c = sqrt(p[1]^2 + p[2]^2)
@@ -455,8 +457,11 @@ function chamber_setup(params;
 
     # ── Cooling paths ─────────────────────────────────────────────────────────
     # Longitudinal channels sur la paroi intérieure (de z_top vers throat).
-    z_entry   = z_top - 0.5f0
-    z_exit    = z_throat   + 0.5f0
+    # z_exit_offset_mm: recul depuis le throat pour laisser de la matière autour
+    # du manifold annulaire côté bec (défaut 15mm).
+    # z_entry_offset_mm: recul depuis z_top côté injecteur.
+    z_entry   = z_top    - cr - Float32(z_entry_offset_mm)
+    z_exit    = z_throat + cr + Float32(z_exit_offset_mm)
     path_len  = Float64(z_entry - z_exit)
     # Espacement ≤ 0.7 × r pour garantir la continuité du tube CPS
     step_size = Float64(cr) * 0.7
@@ -483,7 +488,7 @@ function chamber_setup(params;
 
     pad      = Float32(R_max) + wall_t + 5f0
     bbox_min = Vec3(-pad, -pad, -2f0)
-    bbox_max = Vec3( pad,  pad, z_injector + 3f0)
+    bbox_max = Vec3( pad,  pad, z_fond + 3f0)
 
     (chamber_sdf    = chamber_sdf,
      chamber_hot    = chamber_hot,
@@ -492,7 +497,8 @@ function chamber_setup(params;
      bbox_max       = bbox_max,
      wall_t_mm      = wall_t,
      z_throat       = z_throat,
-     z_injector     = z_injector,
+     z_exit         = z_exit,
+     z_fond     = z_fond,
      R_cowl_t       = R_cowl_t,
      R_c            = R_c,
      channel_r_mm   = cr,

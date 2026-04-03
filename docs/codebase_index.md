@@ -82,6 +82,7 @@
 - `carve_path!(solid_grid, xs, ys, zs, paths, profile, r_bound; fixed_up, use_gpu)` — creuse profil 2D le long d'un chemin
 - `paint_path!(grid, xs, ys, zs, paths, profile, r_bound; fixed_up)` — peint l'intérieur (opération min)
 - `carve_channels!(solid_grid, ch_grid, xs, ys, zs, paths, r_mm)` — canaux circulaires (efficace)
+- `carve_channels_cps!(solid_grid, ch_grid, xs, ys, zs, paths, r_mm; wall_t)` — canaux Voronoi CPS; `wall_t>0` force du solide sur anneau `[r, r+wall_t]` (parois intégrées)
 - `recompute_sdf!(grid, res)` — reconstruit SDF après découpages (BFS multi-source)
 
 ### Connecteurs
@@ -212,6 +213,10 @@ Toute solution implémente : `geometry_sdf`, `remaining_solid`, `base_solid`, `b
 - `size_aerospike(F_N, p_c; γ, T_c, M_mol, expansion_ratio, truncation, ...)` → NamedTuple complet (R_t, R_cowl, R_spike, L_spike, C_F, Isp, ...)
 - `aerospike_spike_body_sdf(params, h_base, R_mount, power)` → `(sdf, R_throat, L_spike)`
 - `spike_setup(params; h_base, R_mount)` → `(spike_sdf, spike_hot, profile_fn, bbox_min, bbox_max, ...)`
+- `chamber_setup(params; n_channels, channel_r_mm, min_wall_mm, cps_wall_t_mm, R_max_ratio, spiral_turns, n_pts, σ_y_Pa, safety_factor)` → NamedTuple avec `chamber_sdf`, `chamber_hot`, `cooling_paths`, `bbox_min/max`, dimensions (wall_t_mm, R_c, R_max, z_injector, ...)
+  - Profil dôme-cosinus : R_cowl_t → R_c → R_max → 0, volume calé sur V_c = L* × A_t
+  - Paroi Lamé : `t_lame = p_c × R_c / σ_y / safety_factor`
+  - Canaux en sillon extérieur : `cd = wall_t - r_ch`, CPS avec `wall_t=cps_wall_t_mm`
 
 ---
 
