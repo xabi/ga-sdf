@@ -72,6 +72,15 @@ Objectif : réduire les paramètres manuels de chaque Problem en les dérivant d
 
 - [ ] **`TopOptProblem` dans `solve()`** — actuellement `cem_topopt.jl` existe mais n'est pas appelé depuis `cem_framework.jl`. Connecter : `TopOptProblem(infill_sol; objective=:min_compliance, constraint=:max_T_wall, volfrac=0.4f0)` → `TopOptSolution` avec SDF résultant.
 
+### Piste : level-set topopt via GridapTopOpt.jl
+
+- [ ] **Évaluer `GridapTopOpt.jl`** (zjwegert/GridapTopOpt.jl, v0.4.1, Springer 2024) comme remplacement de notre SIMP Ferrite.
+  - **Avantage clé** : le level-set sort nativement un champ φ : ℝ³ → ℝ = exactement notre convention SDF. Pas de seuillage, frontières nettes, prêt pour `remaining_solid()` et `carve_channels_cps!` sans post-traitement.
+  - **Vs SIMP actuel** : SIMP produit des régions grises ρ ∈ [0,1] → seuillage → artefacts. Level-set = isosurface directement exploitable.
+  - **Autres avantages** : AD automatique pour les sensibilités adjoint, forme faible couplée thermo-mécanique plus concise (DSL Gridap), GridapDistributed pour MPI si on monte en résolution.
+  - **Coût** : migration FEM non triviale (réécriture depuis Ferrite). À traiter comme un remplacement à moyen terme, pas urgent.
+  - **Court terme** : garder Ferrite SIMP. Explorer GridapTopOpt en parallèle sur un cas simple (cantilever 3D) pour valider l'intégration SDF avant de migrer.
+
 ### Robustesse du protocole Solution
 
 - [ ] **`lazy_solid_sdf()` pour `InfillSolution`** — actuellement `InfillSolution` ne peut pas retourner de `geometry_sdf()` analytique (tout est différé au voxel). Ajouter `lazy_solid_sdf()` = SDF parent moins boîte conservatrice autour de la région infill, pour permettre la composition downstream (ManifoldProblem en aval d'InfillProblem).
