@@ -44,3 +44,43 @@ Gains accessibles par ordre de facilité :
 
 - [x] Collecteur annulaire (`:annular`) — tore + branches radiales vers chaque port
 - [x] Topologie `:dome` — superellipsoïde aplati (grand rayon XY, petit Z, e1/e2/aspect configurables)
+
+## Améliorations CEM framework (2026-04)
+
+### Problèmes manquants dans la chaîne
+
+- [ ] **`JunctionProblem`** *(priorité haute)* — assemblage géométrique spike ↔ chambre : union lisse des deux SDFs, vérification non-pénétration, port de raccordement annulaire. Bloquant pour un rendu assemblé complet.
+- [ ] **`ThermalProblem`** *(priorité haute)* — validation post-solve : calcule T_wall avec les canaux placés (Dittus-Boelter + conduction paroi), retourne `converged=false` si T_wall > T_max. Rapide à implémenter avec les fonctions physics existantes.
+- [ ] **`FatigueProblem`** *(priorité moyenne)* — épaisseur de paroi sous chargement cyclique (pression pulsée). Actuellement `StructuralProblem` ne fait que Lamé statique.
+- [ ] **`ElectricalProblem`** — intégrer `cem_wiring.jl` dans la chaîne `solve()` (fichier existe mais non raccordé au framework).
+
+### Boucle fermée thermique dans `CoolingProblem`
+
+- [ ] **Feedback loop thermique** — `CoolingProblem` accepte `T_wall_max` ; si T_wall > T_max après solve, augmente `n_channels` ou réduit `r`, reboucle jusqu'à convergence. Le pipeline actuel est entièrement feed-forward.
+
+### Déduction automatique des paramètres physiques
+
+Objectif : réduire les paramètres manuels de chaque Problem en les dérivant des données physiques.
+
+- [ ] **`channel_r_mm`** — déduire de `dp_max`, `Q_flow`, `L_channel` via Dittus-Boelter inversé (déjà faisable avec `turbulent_flow.jl`)
+- [ ] **`n_channels`** — déduire de `surface_area / (2πr × pitch_factor)` plutôt que valeur fixe
+- [ ] **`spiral_turns`** dans `chamber_setup` — optimiser via résistance hydraulique minimale plutôt que valeur arbitraire
+- [ ] **`manifold_radius`** — dimensionner automatiquement pour que dp_manifold ≤ x% dp_total (actuellement fixé à la main)
+- [ ] Étude systématique : passer en revue chaque `Problem` du framework et identifier tous les paramètres dérivables physiquement
+
+### Intégration TopOpt dans la chaîne solve()
+
+- [ ] **`TopOptProblem` dans `solve()`** — actuellement `cem_topopt.jl` existe mais n'est pas appelé depuis `cem_framework.jl`. Connecter : `TopOptProblem(infill_sol; objective=:min_compliance, constraint=:max_T_wall, volfrac=0.4f0)` → `TopOptSolution` avec SDF résultant.
+
+### Piste : level-set topopt via GridapTopOpt.jl
+
+- [ ] **Évaluer `GridapTopOpt.jl`** (zjwegert/GridapTopOpt.jl, v0.4.1, Springer 2024) comme remplacement de notre SIMP Ferrite.
+  - **Avantage clé** : le level-set sort nativement un champ φ : ℝ³ → ℝ = exactement notre convention SDF. Pas de seuillage, frontières nettes, prêt pour `remaining_solid()` et `carve_channels_cps!` sans post-traitement.
+  - **Vs SIMP actuel** : SIMP produit des régions grises ρ ∈ [0,1] → seuillage → artefacts. Level-set = isosurface directement exploitable.
+  - **Autres avantages** : AD automatique pour les sensibilités adjoint, forme faible couplée thermo-mécanique plus concise (DSL Gridap), GridapDistributed pour MPI si on monte en résolution.
+  - **Coût** : migration FEM non triviale (réécriture depuis Ferrite). À traiter comme un remplacement à moyen terme, pas urgent.
+  - **Court terme** : garder Ferrite SIMP. Explorer GridapTopOpt en parallèle sur un cas simple (cantilever 3D) pour valider l'intégration SDF avant de migrer.
+
+### Robustesse du protocole Solution
+
+- [ ] **`lazy_solid_sdf()` pour `InfillSolution`** — actuellement `InfillSolution` ne peut pas retourner de `geometry_sdf()` analytique (tout est différé au voxel). Ajouter `lazy_solid_sdf()` = SDF parent moins boîte conservatrice autour de la région infill, pour permettre la composition downstream (ManifoldProblem en aval d'InfillProblem).
