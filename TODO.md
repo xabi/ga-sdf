@@ -49,7 +49,7 @@ Gains accessibles par ordre de facilité :
 
 ### Problèmes manquants dans la chaîne
 
-- [ ] **`JunctionProblem`** *(priorité haute)* — assemblage géométrique spike ↔ chambre : union lisse des deux SDFs, vérification non-pénétration, port de raccordement annulaire. Bloquant pour un rendu assemblé complet.
+- [x] **`JunctionProblem`** *(priorité haute)* — assemblage géométrique spike ↔ chambre : union lisse des deux SDFs, vérification non-pénétration, port de raccordement annulaire. Implémenté dans `examples/demo_junction.jl`.
 - [ ] **`ThermalProblem`** *(priorité haute)* — validation post-solve : calcule T_wall avec les canaux placés (Dittus-Boelter + conduction paroi), retourne `converged=false` si T_wall > T_max. Rapide à implémenter avec les fonctions physics existantes.
 - [ ] **`FatigueProblem`** *(priorité moyenne)* — épaisseur de paroi sous chargement cyclique (pression pulsée). Actuellement `StructuralProblem` ne fait que Lamé statique.
 - [ ] **`ElectricalProblem`** — intégrer `cem_wiring.jl` dans la chaîne `solve()` (fichier existe mais non raccordé au framework).
