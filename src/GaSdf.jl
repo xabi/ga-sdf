@@ -61,6 +61,7 @@ export InfillProblem, InfillSolution
 export HeatExchangerProblem, HeatExchangerSolution
 export TopOptProblem, TopOptSolution, RectDomain
 export ChamberProblem, ChamberSolution
+export JunctionProblem, JunctionSolution
 
 # GPU
 export HAS_CUDA, HAS_METAL, GPU_BACKEND, gpu_info
@@ -102,7 +103,7 @@ export sdf_helix, sdf_thread, sdf_knurl
 export place, compose
 
 # Voxelizer
-export voxelize, offset, carve_sdf!, paint_sdf!, port_connectors, carve_channels!
+export voxelize, offset, carve_sdf!, paint_sdf!, port_connectors, carve_channels!, recompute_sdf!
 export carve_path!, paint_path!
 export carve_path_cps!, paint_path_cps!, carve_channels_cps!
 

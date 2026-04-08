@@ -1,6 +1,7 @@
 # ============================================================
 #  cem_framework.jl — Composable CEM problem/solution framework
 # ============================================================
+using LinearAlgebra: svd, dot
 
 # ─────────────────────────────────────────────────────────────
 # ABSTRACT ROOTS
@@ -295,11 +296,12 @@ struct ManifoldProblem <: CEMProblem
     topology      :: Symbol                      # :star | :mst | :plenum | :annular | :auto
     upstream      :: Union{CEMSolution, Nothing} # previous solution constraining available space
     wall_margin   :: Float32                     # min wall thickness to preserve [mm] (plenum only)
+    z_ring_offset :: Float32                     # décalage z du ring annulaire vs z_mean des ports [mm]
 end
 
 function ManifoldProblem(direction, flow_rate_m3s, trunk_pos, sinks;
                          pipe_wall_t=0.5, dp_max_Pa=50_000.0, topology=:mst,
-                         upstream=nothing, wall_margin=1.0)
+                         upstream=nothing, wall_margin=1.0, z_ring_offset_mm=0.0)
     direction ∈ (:distribute, :collect) ||
         error("ManifoldProblem direction must be :distribute or :collect")
     topology ∈ (:star, :mst, :steiner, :annular, :plenum, :dome, :auto) ||
@@ -308,7 +310,95 @@ function ManifoldProblem(direction, flow_rate_m3s, trunk_pos, sinks;
     up = upstream !== nothing ? upstream :
          sinks isa CEMSolution ? sinks : nothing
     ManifoldProblem(direction, Float64(flow_rate_m3s), Vec3(trunk_pos),
-                    sinks, Float64(pipe_wall_t), Float64(dp_max_Pa), topology, up, Float32(wall_margin))
+                    sinks, Float64(pipe_wall_t), Float64(dp_max_Pa), topology, up, Float32(wall_margin),
+                    Float32(z_ring_offset_mm))
+end
+
+"""
+    _manifold_auto_trunk(pts, direction, offset) → (trunk_pos, planarity, suggested_topology)
+
+Calcule automatiquement la position du trunk d'un manifold depuis les positions
+des ports via SVD du nuage de points.
+
+- Normale du plan moyen = vecteur singulier associé à la plus petite valeur singulière
+- Trunk = centroïde ± offset × normale (+ pour :collect, − pour :distribute)
+- `planarity` ≈ 0 → ports coplanaires ; > 0.1 → non-coplanaires
+- `suggested_topology` : :annular (anneau régulier), :dome (cluster), :mst (non-coplanaire)
+"""
+function _manifold_auto_trunk(pts::Vector{Vec3}, direction::Symbol, offset::Float64)
+    n = length(pts)
+    cx = Float64(sum(p[1] for p in pts)) / n
+    cy = Float64(sum(p[2] for p in pts)) / n
+    cz = Float64(sum(p[3] for p in pts)) / n
+    centroid = Vec3(Float32(cx), Float32(cy), Float32(cz))
+
+    # Matrice centrée 3×n
+    A = Matrix{Float64}(undef, 3, n)
+    for (i, p) in enumerate(pts)
+        A[1,i] = p[1] - cx;  A[2,i] = p[2] - cy;  A[3,i] = p[3] - cz
+    end
+    U, S, _ = svd(A)
+
+    # Normale = 3e vecteur singulier (variance minimale)
+    nv = Vec3(Float32(U[1,3]), Float32(U[2,3]), Float32(U[3,3]))
+    nv = nv[3] < 0 ? -nv : nv   # orienter vers +z par convention
+
+    # Trunk : centroïde décalé le long de la normale
+    sign = direction == :collect ? 1f0 : -1f0
+    trunk_pos = centroid + nv * (Float32(offset) * sign)
+
+    # Planéité (0 = plan parfait)
+    planarity = S[end] / (S[1] + 1e-8)
+
+    # Topologie suggérée
+    suggested = if planarity < 0.05
+        # Ports coplanaires — anneau ou cluster ?
+        e1 = Vec3(Float32(U[1,1]), Float32(U[2,1]), Float32(U[3,1]))
+        e2 = Vec3(Float32(U[1,2]), Float32(U[2,2]), Float32(U[3,2]))
+        radii  = [sqrt(dot(p - centroid, e1)^2 + dot(p - centroid, e2)^2) for p in pts]
+        r_mean = sum(radii) / n
+        r_cv   = sqrt(sum((r - r_mean)^2 for r in radii) / n) / (r_mean + 1e-6)
+        r_cv < 0.15 ? :annular : :dome
+    else
+        :mst   # ports non-coplanaires → topologie 3D
+    end
+
+    return trunk_pos, planarity, suggested
+end
+
+"""
+    ManifoldProblem(direction, flow_rate_m3s, sinks; trunk_z_offset=4.0, kwargs...)
+
+Constructeur sans `trunk_pos` explicite.
+
+Le trunk est calculé via SVD du nuage de ports :
+- normale du plan moyen → direction du décalage `trunk_z_offset`
+- si `topology=:auto` (défaut), la topologie est déduite automatiquement
+  (:annular si anneau coplanaire, :dome si cluster coplanaire, :mst sinon)
+"""
+function ManifoldProblem(direction, flow_rate_m3s, sinks;
+                         trunk_z_offset    = 4.0,
+                         pipe_wall_t       = 0.5,
+                         dp_max_Pa         = 50_000.0,
+                         topology          = :auto,
+                         upstream          = nothing,
+                         wall_margin       = 1.0,
+                         z_ring_offset_mm  = 0.0)
+    pts = sinks isa CEMSolution ?
+          (direction == :collect ? port_exits(sinks) : port_positions(sinks)) :
+          (sinks isa Vector{Vec3} ? sinks : Vec3[])
+    isempty(pts) && error("ManifoldProblem auto-trunk : sinks est vide")
+
+    trunk_pos, planarity, suggested = _manifold_auto_trunk(pts, direction, Float64(trunk_z_offset))
+    topo = topology == :auto ? suggested : topology
+
+    @printf("  auto-trunk : planarity=%.3f  topology=%s  trunk=(%.1f,%.1f,%.1f)\n",
+            planarity, topo, trunk_pos[1], trunk_pos[2], trunk_pos[3])
+
+    ManifoldProblem(direction, flow_rate_m3s, trunk_pos, sinks;
+                    pipe_wall_t=pipe_wall_t, dp_max_Pa=dp_max_Pa,
+                    topology=topo, upstream=upstream, wall_margin=wall_margin,
+                    z_ring_offset_mm=z_ring_offset_mm)
 end
 
 # ─────────────────────────────────────────────────────────────
@@ -530,6 +620,7 @@ struct ChamberProblem <: CEMProblem
     fluid            :: Any
     z_exit_offset_mm :: Float64   # channel end offset above throat (bec side)
     z_entry_offset_mm:: Float64   # channel start offset below fond de chambre
+    cowl_factor      :: Float64   # R_cowl_t = cowl_factor × R_t_eq (must be > 1)
 end
 
 function ChamberProblem(F_N, p_c_Pa;
@@ -544,13 +635,15 @@ function ChamberProblem(F_N, p_c_Pa;
                         safety_factor     = 1.5,
                         fluid             = LOX,
                         z_exit_offset_mm  = 1.0,
-                        z_entry_offset_mm = 1.0)
+                        z_entry_offset_mm = 1.0,
+                        cowl_factor       = 1.5)
     ChamberProblem(Float64(F_N), Float64(p_c_Pa),
                    Int(n_channels), Float64(channel_r_mm),
                    Float64(min_wall_mm), Float64(cps_wall_t_mm),
                    Float64(R_max_ratio), Float64(spiral_turns),
                    Int(n_pts), Float64(σ_y_Pa), Float64(safety_factor),
-                   fluid, Float64(z_exit_offset_mm), Float64(z_entry_offset_mm))
+                   fluid, Float64(z_exit_offset_mm), Float64(z_entry_offset_mm),
+                   Float64(cowl_factor))
 end
 
 struct ChamberSolution <: CEMSolution
@@ -577,6 +670,117 @@ remaining_solid(s::ChamberSolution) = let solid=s._geometry_sdf, ch=s._channel_s
     p -> sdf_subtract(solid(p), ch(p))
 end
 physics(s::ChamberSolution) = s.params
+
+# ─────────────────────────────────────────────────────────────
+# JunctionProblem / JunctionSolution
+# ─────────────────────────────────────────────────────────────
+
+"""
+    JunctionProblem(spike, chamber; smooth_k=2.0)
+
+Assemblage géométrique spike ↔ chambre de combustion.
+Les deux solutions doivent partager le même repère (z=0 au col/bec).
+
+`smooth_k` (mm) : rayon de lissage pour la smooth union des SDFs.
+0 = union dure (min).
+"""
+struct JunctionProblem <: CEMProblem
+    spike    :: CEMSolution
+    chamber  :: CEMSolution
+    smooth_k :: Float32
+end
+
+JunctionProblem(spike::CEMSolution, chamber::CEMSolution; smooth_k=2.0) =
+    JunctionProblem(spike, chamber, Float32(smooth_k))
+
+struct JunctionSolution <: CEMSolution
+    problem        :: JunctionProblem
+    _geometry_sdf  :: Function   # smooth union des solides complets
+    _remaining_sdf :: Function   # smooth union des remaining_solids (canaux creusés)
+    _bbox_min      :: Vec3
+    _bbox_max      :: Vec3
+    params         :: NamedTuple
+end
+
+geometry_sdf(s::JunctionSolution)    = s._geometry_sdf
+remaining_solid(s::JunctionSolution) = s._remaining_sdf
+bbox(s::JunctionSolution)            = (s._bbox_min, s._bbox_max)
+physics(s::JunctionSolution)         = s.params
+
+function solve(prob::JunctionProblem; verbose=true)
+    sp = prob.spike
+    ch = prob.chamber
+    k  = prob.smooth_k
+
+    sp_geo = geometry_sdf(sp)
+    ch_geo = geometry_sdf(ch)
+    sp_rem = remaining_solid(sp)
+    ch_rem = remaining_solid(ch)
+
+    geo_sdf = k > 0f0 ? let a=sp_geo, b=ch_geo, k=k; p -> sdf_smooth_union(a(p), b(p), k); end :
+                        let a=sp_geo, b=ch_geo;        p -> min(a(p), b(p));                 end
+    rem_sdf = k > 0f0 ? let a=sp_rem, b=ch_rem, k=k; p -> sdf_smooth_union(a(p), b(p), k); end :
+                        let a=sp_rem, b=ch_rem;        p -> min(a(p), b(p));                 end
+
+    sp_bmin, sp_bmax = bbox(sp)
+    ch_bmin, ch_bmax = bbox(ch)
+    bmin = Vec3(min(sp_bmin[1], ch_bmin[1]), min(sp_bmin[2], ch_bmin[2]), min(sp_bmin[3], ch_bmin[3]))
+    bmax = Vec3(max(sp_bmax[1], ch_bmax[1]), max(sp_bmax[2], ch_bmax[2]), max(sp_bmax[3], ch_bmax[3]))
+
+    if verbose
+        ch_p = physics(ch)
+        sp_p = physics(sp)
+        @printf("JunctionSolution — z=[%.1f, %.1f]mm  smooth_k=%.1fmm\n", bmin[3], bmax[3], k)
+        if haskey(ch_p, :R_cowl_t_mm) && haskey(sp_p, :R_spike_t)
+            gap = Float32(ch_p.R_cowl_t_mm) - Float32(sp_p.R_spike_t)
+            @printf("  R_spike_t=%.2fmm  R_cowl_t=%.2fmm  throat_gap=%.2fmm%s\n",
+                    sp_p.R_spike_t, ch_p.R_cowl_t_mm, gap,
+                    gap < 0 ? "  ⚠ PÉNÉTRATION" : "  ✓")
+        end
+    end
+
+    params = (smooth_k_mm = k,)
+    JunctionSolution(prob, geo_sdf, rem_sdf, bmin, bmax, params)
+end
+
+function render_all(sol::JunctionSolution;
+                    prefix           = "junction",
+                    resolution       = 0.5f0,
+                    output_dir       = "output",
+                    carved_manifolds = ManifoldSolution[])
+
+    solid_path = joinpath(output_dir, "$(prefix)_solid.stl")
+    ch_path    = joinpath(output_dir, "$(prefix)_channels.stl")
+    bmin, bmax = bbox(sol)
+
+    println("\n=== render JunctionSolution → $solid_path ===")
+    grid, xs, ys, zs = voxelize(sol._remaining_sdf, bmin, bmax, Float32(resolution))
+    export_stl(grid, xs, ys, zs, solid_path)
+
+    # Canaux : paint depuis les deux sous-solutions + manifolds
+    ch_grid = fill(1.0f0, size(grid))
+    sp = sol.problem.spike
+    ch = sol.problem.chamber
+    if sp isa CoolingSolution
+        paint_sdf!(ch_grid, xs, ys, zs, sp._channel_sdf, bmin, bmax)
+    end
+    if ch isa ChamberSolution
+        paint_sdf!(ch_grid, xs, ys, zs, ch._channel_sdf, bmin, bmax)
+    end
+    for m in carved_manifolds
+        paint_sdf!(ch_grid, xs, ys, zs, geometry_sdf(m), bmin, bmax)
+    end
+    export_stl(ch_grid, xs, ys, zs, ch_path)
+    println("STL : $ch_path")
+
+    return sol
+end
+
+function Base.show(io::IO, s::JunctionSolution)
+    bmin, bmax = bbox(s)
+    @printf(io, "JunctionSolution  z=[%.1f, %.1f]mm  smooth_k=%.1fmm",
+            bmin[3], bmax[3], s.params.smooth_k_mm)
+end
 
 # ─────────────────────────────────────────────────────────────
 # PRIVATE HELPERS
@@ -843,7 +1047,8 @@ function solve(prob::ManifoldProblem; verbose=true)
         elseif topo === :annular
             cavity_sdf, branches, ring_center, R_ring = manifold_annular(prob.trunk_pos, raw_sinks, Float32(r_in);
                                                                           solid_sdf=up_base,
-                                                                          wall_margin=prob.wall_margin)
+                                                                          wall_margin=prob.wall_margin,
+                                                                          z_ring_offset=prob.z_ring_offset)
             all_pts = vcat([prob.trunk_pos, ring_center], raw_sinks)
             pad     = R_ring + r_in + 2f0
         else  # :dome
@@ -1041,7 +1246,7 @@ end
 Build the annular combustion chamber geometry and cooling channel paths.
 """
 function solve(prob::ChamberProblem; verbose=true)
-    params = size_aerospike(prob.F_N, prob.p_c_Pa)
+    params = size_aerospike(prob.F_N, prob.p_c_Pa; cowl_factor=prob.cowl_factor)
     ch = chamber_setup(params;
         n_channels        = prob.n_channels,
         channel_r_mm      = prob.channel_r_mm,

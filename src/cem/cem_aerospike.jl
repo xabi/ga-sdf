@@ -35,7 +35,8 @@ function size_aerospike(F_N::Float64, p_c::Float64;
                         truncation       = 0.40,
                         wall_t           = 2.0,
                         L_star           = 1.2,
-                        contraction_ratio = 5.0)
+                        contraction_ratio = 5.0,
+                        cowl_factor      = 1.5)
 
     γ   = Float64(gamma)
     Γ   = vandenkerckhove(γ)
@@ -59,7 +60,7 @@ function size_aerospike(F_N::Float64, p_c::Float64;
     Isp    = C_F * c_star / g0
 
     # Annular throat geometry (cowl factor: R_cowl = 1.5 × R_t_eq)
-    R_cowl_t  = R_t_eq * 1.0
+    R_cowl_t  = R_t_eq * Float64(cowl_factor)
     R_spike_t = sqrt(R_cowl_t^2 - R_t_eq^2)
 
     # Chamber
@@ -286,8 +287,10 @@ function spike_setup(params;
                      h_base::Float32     = params.L_spike * 2.0f0,
                      R_mount::Float32    = params.R_spike_t * 0.3f0,
                      base_power::Float32 = 2f0)
+    # n_body : 1 point/mm pour un profil lisse quelle que soit la hauteur
+    n_body = max(30, ceil(Int, Float64(h_base)))
     spike_sdf, R_throat, L_spike =
-        aerospike_spike_body_sdf(params, h_base, R_mount, base_power)
+        aerospike_spike_body_sdf(params, h_base, R_mount, base_power; n_body=n_body)
     spike_hot = p -> -spike_sdf(p)
 
     xp, rp = _spike_contour(params)
@@ -341,8 +344,8 @@ auto-computed as `min_wall + r_ch` so channels are centred in the wall.
 function chamber_setup(params;
                        n_channels::Int           = 48,
                        channel_r_mm::Float64     = 1.5,
-                       min_wall_mm::Float64      = 0.6,
-                       cps_wall_t_mm::Float64    = 1.0,
+                       min_wall_mm::Float64      = 0.3,
+                       cps_wall_t_mm::Float64    = 0.3,
                        R_max_ratio::Float64      = 1.5,
                        spiral_turns::Float64     = 0.5,
                        n_pts::Int                = 80,

@@ -475,24 +475,31 @@ function _cps_apply!(grid, dist2, xs, ys, zs, paths, profile, r_bound;
     n_iy = ceil(Int, r_bound/dyg) + 1
     r_outer2 = wall_t > 0f0 ? (r_inner + wall_t)^2 : 0f0
 
-    # Précalcul des tangentes / rights (hors de la boucle parallèle)
+    # Précalcul des tangentes / rights / ups (hors de la boucle parallèle)
     path_data = map(paths) do path
         tangs   = _cps_tangents(path)
         rights  = [_cps_right(t) for t in tangs]
         is_vert = [sqrt(tangs[i][1]^2 + tangs[i][2]^2) <= 1f-6 for i in eachindex(tangs)]
         for i in lastindex(rights)-1:-1:firstindex(rights); is_vert[i] && (rights[i] = rights[i+1]); end
         for i in firstindex(rights)+1:lastindex(rights);    is_vert[i] && (rights[i] = rights[i-1]); end
-        (path, rights, is_vert)
+        # up_local = right × tang  (section circulaire correcte pour tangentes non-verticales)
+        ups = map(eachindex(tangs)) do i
+            t = tangs[i]; rx, ry = rights[i]
+            txy = sqrt(t[1]^2 + t[2]^2)
+            txy > 1f-6 ? (t[1]*t[3]/txy, t[2]*t[3]/txy, -txy) : (-ry, rx, 0f0)
+        end
+        (path, rights, is_vert, ups)
     end
 
     # Parallélise sur les tranches z — chaque thread écrit dans son propre iz
     Threads.@threads for iz in 1:nz
         z = zs[iz]
-        for (path, rights, is_vert) in path_data
+        for (path, rights, is_vert, ups) in path_data
             for (pj, p) in enumerate(path)
                 dz = z - p[3]; dz2 = dz*dz; dz2 > r2 && continue
                 rx, ry = rights[pj]
                 vert   = is_vert[pj]
+                upx, upy, upz = ups[pj]
                 iy0 = clamp(searchsortedfirst(ys, p[2]), 1, ny)
                 for iy in max(1,iy0-n_iy):min(ny,iy0+n_iy)
                     dy = ys[iy]-p[2]; dy2 = dz2+dy*dy; dy2 > r2 && continue
@@ -503,7 +510,7 @@ function _cps_apply!(grid, dist2, xs, ys, zs, paths, profile, r_bound;
                         d2 > dist2[ix,iy,iz] + tol && continue
                         u = dx*rx + dy*ry
                         v = if !fixed_up
-                            dy
+                            dx*upx + dy*upy + dz*upz   # vraie direction up locale (right × tang)
                         elseif vert
                             -dx*ry + dy*rx
                         else

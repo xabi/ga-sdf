@@ -186,11 +186,12 @@ Returns:
 - `R_ring`      : major radius of the torus
 """
 function manifold_annular(trunk::Vec3, sinks::Vector{Vec3}, r_tube::Float32;
-                          solid_sdf=nothing, wall_margin::Float32=1.0f0)
+                          solid_sdf=nothing, wall_margin::Float32=1.0f0,
+                          z_ring_offset::Float32=0.0f0)
     isempty(sinks) && error("manifold_annular: no sinks")
 
-    # Ring center: on axis at mean z of ports
-    z_mean      = Float32(sum(s[3] for s in sinks) / length(sinks))
+    # Ring center: on axis at mean z of ports + optional offset
+    z_mean      = Float32(sum(s[3] for s in sinks) / length(sinks)) + z_ring_offset
     ring_center = Vec3(0f0, 0f0, z_mean)
 
     # Major radius: mean radial distance of sinks + tube margin
