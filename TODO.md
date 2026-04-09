@@ -81,6 +81,15 @@ Objectif : réduire les paramètres manuels de chaque Problem en les dérivant d
   - **Coût** : migration FEM non triviale (réécriture depuis Ferrite). À traiter comme un remplacement à moyen terme, pas urgent.
   - **Court terme** : garder Ferrite SIMP. Explorer GridapTopOpt en parallèle sur un cas simple (cantilever 3D) pour valider l'intégration SDF avant de migrer.
 
+### Usages de `profile_superformula`
+
+`profile_superformula(m, n1, n2, n3)` génère des sections 2D arbitraires (étoiles, fleurs, superellipses). Quelques pistes d'utilisation dans le pipeline CEM — **pas pour les canaux internes** (section non-circulaire → D_h réduit → ΔP × 4, zones mortes, concentrations de contraintes) :
+
+- [ ] **Collecteur manifold en étoile** — profil superformula centré sur l'axe avec m = n_channels branches, pour diriger naturellement le fluide vers chaque canal sans tore séparé + branches radiales. Collecteur et distribution ne font qu'un.
+- [ ] **Infill à section variable** — combiner avec `sdf_adaptive_lattice` : section des barreaux du treillis pilotée par la densité topopt locale. Zones haute contrainte → croix (m=4), zones légères → cercle (m=2). Synergie directe topopt ↔ SDF.
+- [ ] **Injecteurs de chambre de combustion** — orifices d'injection non-circulaires (m=3 ou m=5) pour contrôler le pattern de mélange propergols. Court sweep axial d'un profil superformula.
+- [ ] **Section de tuyère non-circulaire** — section de sortie des canaux en superellipse (m=4, n1 variable) pour mieux remplir un espace rectangulaire entre parois sans coins à 90° (concentrateurs de contraintes Lamé).
+
 ### Robustesse du protocole Solution
 
 - [ ] **`lazy_solid_sdf()` pour `InfillSolution`** — actuellement `InfillSolution` ne peut pas retourner de `geometry_sdf()` analytique (tout est différé au voxel). Ajouter `lazy_solid_sdf()` = SDF parent moins boîte conservatrice autour de la région infill, pour permettre la composition downstream (ManifoldProblem en aval d'InfillProblem).
