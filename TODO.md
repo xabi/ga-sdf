@@ -90,6 +90,33 @@ Objectif : réduire les paramètres manuels de chaque Problem en les dérivant d
 - [ ] **Injecteurs de chambre de combustion** — orifices d'injection non-circulaires (m=3 ou m=5) pour contrôler le pattern de mélange propergols. Court sweep axial d'un profil superformula.
 - [ ] **Section de tuyère non-circulaire** — section de sortie des canaux en superellipse (m=4, n1 variable) pour mieux remplir un espace rectangulaire entre parois sans coins à 90° (concentrateurs de contraintes Lamé).
 
+### Fonctions SDF/GA sous-exploitées dans le pipeline CEM
+
+#### `sdf_revolve`
+- [ ] **Chambre à profil arbitraire** — utiliser `sdf_revolve(p, profile_fn)` pour tester des formes de chambre alternatives (parabolique, sinusoïdal) sans modifier `cem_aerospike.jl`. Le profil Angelino MOC est déjà une fonction 2D, il suffit de la passer à `sdf_revolve`.
+
+#### `sdf_pipe_segment` (coude de tuyau)
+- [ ] **Retours U entre couches HX** — remplacer les connecteurs Hermite + relaxation par des coudes `sdf_pipe_segment(p, R_bend, r_channel, π)` qui garantissent continuité de rayon et géométrie analytique propre. Moins de ΔP aux transitions.
+- [ ] **Raccordements manifold → canal** — jonction analytique entre collecteur torique et canal de refroidissement.
+
+#### `sdf_radial_gyroid`
+- [ ] **Infill cylindrique** — `sdf_gyroid` cartésien découpe mal les géométries cylindriques (chambre, spike). `sdf_radial_gyroid` suit la courbure naturelle → meilleur remplissage aux bords, moins de voxels orphelins.
+
+#### `sdf_capsule_mod` (rayon variable)
+- [ ] **Évasement des ports** — canal qui passe progressivement de `r_canal` à `r_port` vers les entrées/sorties, plus propre hydrauliquement que les sphères percées actuelles.
+
+#### `geodesic_centers`
+- [ ] **Positions d'injecteurs sur dôme hémisphérique** — distribution uniforme sur sphère (plus régulière que `rotational_symmetry_centers` qui ne fait qu'un cercle). Pertinent pour la chambre annulaire.
+
+#### `repeat_radial`
+- [ ] **Canaux de chambre via répétition** — définir un seul canal hélicoïdal de référence et répliquer avec `repeat_radial(p, n_channels, Bivec3(0,0,1))` plutôt qu'une boucle dans `chamber_setup`. Le nombre de canaux devient un paramètre immédiat.
+
+#### `bspline_pts` + `frame_at`
+- [ ] **Connecteurs boustrophedon C²** — remplacer Hermite + relaxation élastique par des B-splines (`bspline_pts`) pour des chemins sans coins et dérivée seconde continue → moins de ΔP. `frame_at` permet de placer les ports avec précision à n'importe quelle position arc-length.
+
+#### `sdf_schwartz_d` pour le HX deux-fluides
+- [ ] **HX à surface minimale Schwartz D** — Schwartz D est un TPMS à deux canaux topologiquement séparés (contrairement au gyroïde, un seul canal tordu). Topologie idéale pour un échangeur deux-fluides sans septum explicite : les deux fluides sont séparés par la surface minimale elle-même.
+
 ### Robustesse du protocole Solution
 
 - [ ] **`lazy_solid_sdf()` pour `InfillSolution`** — actuellement `InfillSolution` ne peut pas retourner de `geometry_sdf()` analytique (tout est différé au voxel). Ajouter `lazy_solid_sdf()` = SDF parent moins boîte conservatrice autour de la région infill, pour permettre la composition downstream (ManifoldProblem en aval d'InfillProblem).
