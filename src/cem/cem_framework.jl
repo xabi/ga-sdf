@@ -2,6 +2,8 @@
 #  cem_framework.jl — Composable CEM problem/solution framework
 # ============================================================
 using LinearAlgebra: svd, dot
+using JuMP
+import Ipopt
 
 # ─────────────────────────────────────────────────────────────
 # ABSTRACT ROOTS
@@ -648,6 +650,7 @@ struct ChamberProblem <: CEMProblem
     cp_g_gas      :: Float64   # gas specific heat [J/(kg·K)]
     Pr_g          :: Float64   # gas Prandtl number
     c_star        :: Float64   # characteristic velocity [m/s]
+    λ_wall_W_mK  :: Float64   # wall thermal conductivity [W/(m·K)] (Inconel 718 ≈ 11)
 end
 
 function ChamberProblem(F_N, p_c_Pa;
@@ -673,7 +676,8 @@ function ChamberProblem(F_N, p_c_Pa;
                         mu_g              = 8.0e-5,
                         cp_g_gas          = 2500.0,
                         Pr_g              = 0.75,
-                        c_star            = 1750.0)
+                        c_star            = 1750.0,
+                        λ_wall_W_mK      = 11.0)
     n_ch = n_channels !== nothing ? Int(n_channels) : 0
     ChamberProblem(Float64(F_N), Float64(p_c_Pa),
                    n_ch,
@@ -687,7 +691,8 @@ function ChamberProblem(F_N, p_c_Pa;
                    Float64(T_wall_max_K), Float64(T_cool_in_K),
                    Float64(T_c_K), Float64(gamma_c),
                    Float64(mu_g), Float64(cp_g_gas),
-                   Float64(Pr_g), Float64(c_star))
+                   Float64(Pr_g), Float64(c_star),
+                   Float64(λ_wall_W_mK))
 end
 
 struct ChamberSolution <: CEMSolution
@@ -1389,123 +1394,116 @@ function solve(prob::ChamberProblem; verbose=true)
     h_g, T_aw = bartz_htc(prob.p_c_Pa, D_t_m, prob.c_star,
                            prob.mu_g, prob.cp_g_gas, prob.Pr_g,
                            prob.T_c_K, prob.gamma_c)
-    # h_cool_min to keep T_wall ≤ T_wall_max (Newton cooling balance)
-    h_cool_min = h_g * (T_aw - prob.T_wall_max_K) / (prob.T_wall_max_K - prob.T_cool_in_K)
-
     fl    = prob.fluid
     L_m   = (Float64(params.L_c) + Float64(params.L_conv)) * 1e-3
     R_c_m = Float64(params.R_c) / 1000.0
 
-    # ── Channel cross-section geometry ────────────────────────────────────────
+    # ── Section transversale du canal ─────────────────────────────────────────
+    # Rectangulaire (AR>1) : b = profondeur radiale (wall_t/2), a = largeur = AR×b
+    # Circulaire (AR=1)    : r = wall_t/2, D_h = 2r
     AR = prob.channel_aspect_ratio
-    # Rectangular (AR>1): b = radial depth (wall_t/2), a = circumferential width = AR×b
-    # Circular (AR=1):    r = wall_t/2, a = 2r (diameter), D_h = 2r
-    b_ch   = wall_t_mm / 2.0                    # radial depth [mm]
-    a_ch   = AR > 1.0 ? AR * b_ch : 2.0 * b_ch # circumferential width [mm]
-    A_ch_m = AR > 1.0 ? (a_ch * b_ch * 1e-6) : (π * (b_ch * 1e-3)^2)          # [m²]
-    D_h_m  = AR > 1.0 ? (2.0 * a_ch * b_ch / (a_ch + b_ch) * 1e-3) : (2.0 * b_ch * 1e-3)  # [m]
+    b_ch   = wall_t_mm / 2.0
+    a_ch   = AR > 1.0 ? AR * b_ch : 2.0 * b_ch
+    A_ch_m = AR > 1.0 ? (a_ch * b_ch * 1e-6) : (π * (b_ch * 1e-3)^2)
+    D_h_m  = AR > 1.0 ? (2.0 * a_ch * b_ch / (a_ch + b_ch) * 1e-3) : (2.0 * b_ch * 1e-3)
 
-    # Helper: h_cool for n channels, with max Dean enhancement
-    function _h_cool_max(n::Int)
-        Q_ch = max(prob.Q_flow_m3s, 1e-8) / n
-        v    = Q_ch / A_ch_m
-        Re   = reynolds(v, D_h_m, fl.ρ, fl.μ)
-        h0   = gnielinski(Re, fl.Pr, fl.k, D_h_m)
-        κ    = curvature_ratio(D_h_m, 2.0 * R_c_m)
-        h0 * coil_nusselt_factor(κ), h0
-    end
+    # ── Bornes sur n : couverture et packing géométrique ──────────────────────
+    # n ≥ n_min_cov  : chaque canal couvre au plus pitch_factor × a_ch de circonférence
+    # n ≤ n_max_geom : les canaux tiennent côte-à-côte sur la circonférence
+    n_min_cov  = max(1, ceil(Int, 2π * Float64(params.R_c) / (prob.pitch_factor * a_ch)))
+    n_max_geom = max(n_min_cov, floor(Int, 2π * Float64(params.R_c) / a_ch))
 
-    # ── n sizing: coverage + dp (min) and thermal + geom (max) ───────────────
-    # Coverage: pitch ≤ pitch_factor × a_ch  →  n ≥ 2π×R_c / (pitch_factor × a_ch)
-    n_min_coverage = max(1, ceil(Int, 2π * Float64(params.R_c) / (prob.pitch_factor * a_ch)))
+    # ── NLP JuMP/Ipopt : co-optimisation (n, spiral_turns) ───────────────────
+    #
+    # Variables continues :
+    #   n  ∈ [n_min_cov, n_max_geom]   nombre de canaux  (arrondi post-solve)
+    #   st ∈ [1e-3, 1.0]               tours de spirale
+    #
+    # Physique 1D (Dittus-Boelter + Dean/Seban-McLaughlin) :
+    #   v(n)        = Q / (n × A_ch)                  vitesse dans un canal
+    #   Re(n)       = ρ v D_h / μ                     Reynolds
+    #   h0(n)       = 0.023 Re⁰·⁸ Pr⁰·⁴ k / D_h      HTC droit (Dittus-Boelter)
+    #   R_hx(st)    = (R_c² + (L/2πst)²) / R_c       rayon courbure hélice
+    #   κ(st)       = D_h / (2 R_hx)                  courbure adimensionnelle
+    #   h_cool(n,st)= h0 × (1 + 3.5 κ)               correction Dean
+    #   U(n,st)     = 1/(1/h_g + t_w/λ_w + 1/h_cool) conductance globale
+    #   T_wall(n,st)= T_aw − U×(T_aw−T_cool)/h_g     température paroi chaude
+    #   dp(n,st)    = f×(1+3.5√κ)×L_hx/D_h×ρv²/2    Darcy + correction coil
+    #
+    # Contraintes :
+    #   T_wall(n,st) ≤ T_wall_max_K
+    #   dp(n,st)     ≤ dp_max_Pa_ch
+    #
+    # Objectif : min T_wall(n,st)
 
-    # Geometric packing: channels must fit around circumference
-    n_max_geom = max(1, floor(Int, 2π * Float64(params.R_c) / a_ch))
+    Q     = max(prob.Q_flow_m3s, 1e-8)
+    t_w   = wall_t_mm * 1e-3          # épaisseur paroi [m]
+    λ_w   = prob.λ_wall_W_mK
+    T_cool_in = prob.T_cool_in_K
 
-    # dp budget: for rectangular channels, geometry is fixed → n absorbs dp constraint.
-    # Find n_min_dp: smallest n where dp(Q_total/n) ≤ dp_max.
-    # dp decreases with n, so iterate upward.
-    n_min_dp = 1
-    if prob.Q_flow_m3s > 0.0 && prob.dp_max_Pa_ch > 0.0
-        for n in 1:n_max_geom
-            Q_ch = prob.Q_flow_m3s / n
-            v    = Q_ch / A_ch_m
-            Re   = max(fl.ρ * v * D_h_m / fl.μ, 1.0)
-            f    = Re > 2300.0 ? 0.316 * Re^(-0.25) : 64.0 / Re
-            dp   = f * (L_m / D_h_m) * fl.ρ * v^2 / 2.0
-            if dp <= prob.dp_max_Pa_ch
-                n_min_dp = n
-                break
-            end
-            n_min_dp = n   # dp still too high, need more channels
-        end
-    end
+    # Kernels ForwardDiff-compatibles (pas de branches sur les variables)
+    _v      = n      -> Q / (n * A_ch_m)
+    _Re     = n      -> fl.ρ * _v(n) * D_h_m / fl.μ
+    _h0     = n      -> 0.023 * _Re(n)^0.8 * fl.Pr^0.4 * fl.k / D_h_m
+    _R_hx   = st     -> (R_c_m^2 + (L_m / (2π * st))^2) / R_c_m
+    _κ      = st     -> D_h_m / (2.0 * _R_hx(st))
+    _h_cool = (n,st) -> _h0(n) * (1.0 + 3.5 * _κ(st))
+    _U      = (n,st) -> 1.0 / (1.0/h_g + t_w/λ_w + 1.0/_h_cool(n,st))
+    _T_wall = (n,st) -> T_aw - _U(n,st) * (T_aw - T_cool_in) / h_g
+    _f_bl   = n      -> 0.316 * _Re(n)^(-0.25)
+    _L_hx   = st     -> sqrt(L_m^2 + (st * 2π * R_c_m)^2)
+    _dp     = (n,st) -> _f_bl(n) * (_L_hx(st) / D_h_m) * fl.ρ * _v(n)^2 / 2.0
 
-    # Thermal: max n where h_cool(n) ≥ h_cool_min (h_cool decreases with n)
-    n_max_thermal = if h_cool_min <= 0.0
-        n_max_geom
+    model = Model(Ipopt.Optimizer)
+    verbose || set_silent(model)
+
+    n_start  = Float64(clamp(div(n_min_cov + n_max_geom, 2), n_min_cov, n_max_geom))
+    st_start = 0.1
+
+    @variable(model, Float64(n_min_cov) <= n  <= Float64(n_max_geom), start = n_start)
+    @variable(model, 1e-3              <= st <= 1.0,                   start = st_start)
+
+    @operator(model, op_T_wall, 2, _T_wall)
+    @operator(model, op_dp,     2, _dp)
+
+    @constraint(model, op_T_wall(n, st) <= prob.T_wall_max_K)
+    @constraint(model, op_dp(n, st)     <= prob.dp_max_Pa_ch)
+
+    @objective(model, Min, op_T_wall(n, st))
+
+    optimize!(model)
+
+    stat_nlp = termination_status(model)
+    conv_nlp = stat_nlp ∈ (JuMP.MOI.LOCALLY_SOLVED, JuMP.MOI.OPTIMAL,
+                            JuMP.MOI.ALMOST_LOCALLY_SOLVED) && has_values(model)
+
+    if conv_nlp
+        n_opt = clamp(round(Int, value(n)), n_min_cov, n_max_geom)
+        st    = clamp(value(st), 1e-3, 1.0)
     else
-        n_found = 1
-        for n in n_max_geom:-1:1
-            h_max_n, _ = _h_cool_max(n)
-            if h_max_n >= h_cool_min
-                n_found = n
-                break
-            end
-        end
-        if n_found == 1
-            h_max_1, _ = _h_cool_max(1)
-            if h_max_1 < h_cool_min
-                @warn "Thermal wall constraint unsatisfiable even with 1 channel: " *
-                      "h_max=$(round(Int,h_max_1)) < h_min=$(round(Int,h_cool_min)) W/(m²K). " *
-                      "Increase Q_flow_m3s or reduce channel_aspect_ratio."
-            end
-        end
-        n_found
+        @warn "ChamberProblem NLP: $(stat_nlp) — fallback n=$(n_min_cov), st=0.1"
+        n_opt = n_min_cov
+        st    = 0.1
     end
 
-    n_min = max(n_min_coverage, n_min_dp)
-    n_ch = if prob.n_channels > 0
-        prob.n_channels
-    else
-        n_auto = clamp(n_min, 1, n_max_geom)
-        if n_auto > n_max_thermal
-            @warn "Coverage/dp requires n≥$n_auto channels but thermal only supports n≤$n_max_thermal. " *
-                  "Prioritising coverage — increase Q_flow_m3s or reduce channel_aspect_ratio."
-        end
-        n_auto
-    end
+    # Priorité à l'override utilisateur (n_channels > 0 = manuel)
+    n_ch = prob.n_channels > 0 ? prob.n_channels : n_opt
 
-    # r_mm passed to chamber_setup (equivalent circular radius = D_h/2)
+    # r_mm passé à chamber_setup (rayon équivalent circulaire = D_h/2)
     r_mm = D_h_m * 1e3 / 2.0
 
-    # ── Auto spiral_turns: minimum twist to satisfy h_cool ≥ h_cool_min ───────
-    h_max, h_cool_0 = _h_cool_max(n_ch)
-    st = if h_cool_min <= 0.0 || h_cool_0 >= h_cool_min
-        0.0
-    elseif h_max < h_cool_min
-        @warn "Thermal wall constraint unsatisfiable: h_max=$(round(Int,h_max)) < h_min=$(round(Int,h_cool_min)) W/(m²K)"
-        1.0
-    else
-        st_lo, st_hi = 1e-3, 1.0
-        for _ in 1:40
-            st_mid = (st_lo + st_hi) / 2.0
-            b_hx   = L_m / (2π * st_mid)
-            R_hx   = (R_c_m^2 + b_hx^2) / R_c_m
-            κ_mid  = curvature_ratio(D_h_m, 2.0 * R_hx)
-            h_cool_0 * coil_nusselt_factor(κ_mid) >= h_cool_min ? (st_hi = st_mid) : (st_lo = st_mid)
-        end
-        st_hi
-    end
     if verbose
         shape_str = AR > 1.0 ? @sprintf("rect %.0f:1 (a=%.2fmm b=%.2fmm D_h=%.2fmm)",
                                          AR, a_ch, b_ch, D_h_m*1e3) :
                                @sprintf("circ r=%.2fmm", b_ch)
-        @printf("  n_ch=%d (cov≥%d, dp≥%d, geom≤%d, thermal≤%d)  %s  wall_t=%.2fmm  spiral=%.2f\n",
-                n_ch, n_min_coverage, n_min_dp, n_max_geom, n_max_thermal,
-                shape_str, wall_t_mm, st)
-        @printf("  Bartz: h_g=%.0f  T_aw=%.0fK  h_cool_0=%.0f  h_cool_min=%.0f  h_max=%.0f W/m²K\n",
-                h_g, T_aw, h_cool_0, max(h_cool_min,0.0), h_max)
+        Tw = _T_wall(Float64(n_ch), st)
+        dp = _dp(Float64(n_ch), st)
+        @printf("  ChamberProblem NLP %s\n", string(stat_nlp))
+        @printf("  n=%d [%d…%d]  spiral=%.3f  %s  wall_t=%.2fmm\n",
+                n_ch, n_min_cov, n_max_geom, st, shape_str, wall_t_mm)
+        @printf("  T_wall=%.0fK (max=%.0fK)  dp=%.0fPa (max=%.0fPa)\n",
+                Tw, prob.T_wall_max_K, dp, prob.dp_max_Pa_ch)
+        @printf("  Bartz: h_g=%.0f W/m²K  T_aw=%.0fK\n", h_g, T_aw)
     end
 
     ch = chamber_setup(params;
