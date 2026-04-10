@@ -637,6 +637,7 @@ struct ChamberProblem <: CEMProblem
     cowl_factor      :: Float64
     Q_flow_m3s       :: Float64
     dp_max_Pa_ch     :: Float64
+    pitch_factor     :: Float64   # max pitch / (2×r_ch) for surface coverage (default 1.5)
     # Thermal wall constraint → drives spiral_turns auto-sizing via Bartz + Dean
     T_wall_max_K  :: Float64   # max hot-face temperature [K]
     T_cool_in_K   :: Float64   # coolant inlet temperature [K]
@@ -661,8 +662,9 @@ function ChamberProblem(F_N, p_c_Pa;
                         z_entry_offset_mm = 1.0,
                         cowl_factor       = 1.5,
                         Q_flow_m3s        = nothing,
-                        dp_max_Pa_ch      = 50_000.0,
-                        T_wall_max_K      = 850.0,
+                        dp_max_Pa_ch      = 10_000.0,
+                        pitch_factor      = 1.5,
+                        T_wall_max_K      = 950.0,
                         T_cool_in_K       = 293.0,
                         T_c_K             = 3500.0,
                         gamma_c           = 1.22,
@@ -679,7 +681,7 @@ function ChamberProblem(F_N, p_c_Pa;
                    fluid, Float64(z_exit_offset_mm), Float64(z_entry_offset_mm),
                    Float64(cowl_factor),
                    Q_flow_m3s !== nothing ? Float64(Q_flow_m3s) : 0.0,
-                   Float64(dp_max_Pa_ch),
+                   Float64(dp_max_Pa_ch), Float64(pitch_factor),
                    Float64(T_wall_max_K), Float64(T_cool_in_K),
                    Float64(T_c_K), Float64(gamma_c),
                    Float64(mu_g), Float64(cp_g_gas),
@@ -1401,28 +1403,20 @@ function solve(prob::ChamberProblem; verbose=true)
         h0 * coil_nusselt_factor(κ), h0
     end
 
-    # ── n_ch and r_ch: co-sized from geometry + thermal + dp ──────────────────
-    # Step 1: estimate n_max_geom using wall_t as channel diameter proxy
-    n_max_geom_approx = max(1, floor(Int, π * Float64(params.R_c) / wall_t_mm))
+    # ── n_ch and r_ch: co-sized from geometry + coverage + thermal + dp ────────
+    # r_coverage = wall_t/2 (structural ceiling, used for coverage sizing only)
+    # This avoids a feedback loop: smaller r → more channels needed → less Q/ch → smaller r…
+    r_coverage = wall_t_mm / 2.0
 
-    # Step 2: r_ch from dp budget at n_max_geom (smallest possible r → best h_cool)
-    r_mm = if prob.Q_flow_m3s > 0.0 && prob.dp_max_Pa_ch > 0.0
-        Q_ch_pre = prob.Q_flow_m3s / n_max_geom_approx
-        D_dp = channel_diameter_from_dp(Q_ch_pre, prob.dp_max_Pa_ch, L_m, fl.ρ, fl.μ)
-        D_dp * 1e3 / 2
-    else
-        wall_t_mm / 2.0
-    end
+    # Step 1: n_min_coverage — minimum channels to cover hot surface at maximum r
+    # pitch ≤ pitch_factor × 2×r_ch  →  n ≥ 2π×R_c / (pitch_factor × 2×r_ch)
+    n_min_coverage = max(1, ceil(Int, 2π * Float64(params.R_c) / (prob.pitch_factor * 2.0 * r_coverage)))
 
-    # Step 3: check channel fits in structural wall
-    if r_mm > wall_t_mm / 2.0
-        error("Chamber: channel r=$(round(r_mm,digits=2)) mm > wall_t/2=$(round(wall_t_mm/2,digits=2)) mm " *
-              "(wall_t=$(round(wall_t_mm,digits=2)) mm from Lamé). " *
-              "Increase dp_max_Pa_ch or reduce Q_flow_m3s.")
-    end
+    # Step 2: n_max_geom — tight geometric packing ceiling at r_coverage
+    n_max_geom = max(1, floor(Int, 2π * Float64(params.R_c) / (2 * r_coverage)))
 
-    # Step 4: n_max_geom with actual r_ch (geometric packing)
-    n_max_geom = max(1, floor(Int, 2π * Float64(params.R_c) / (2 * r_mm)))
+    # r_mm will be refined from dp after n_ch is fixed
+    r_mm = r_coverage
 
     # Step 5: n_max_thermal — max n where h_cool(n, r_ch) ≥ h_cool_min (with Dean)
     # h_cool decreases with n (less flow/channel), so thermal sets an upper bound on n
@@ -1451,10 +1445,16 @@ function solve(prob::ChamberProblem; verbose=true)
     n_ch = if prob.n_channels > 0
         prob.n_channels
     else
-        min(n_max_geom, n_max_thermal)
+        # Coverage is a hard minimum; thermal/geom are upper bounds
+        n_auto = clamp(n_min_coverage, 1, n_max_geom)
+        if n_auto > n_max_thermal
+            @warn "Coverage requires n≥$n_auto channels but thermal only supports n≤$n_max_thermal. " *
+                  "Prioritising coverage — increase Q_flow_m3s or dp_max_Pa_ch for adequate cooling."
+        end
+        n_auto
     end
 
-    # ── Recompute r_ch with final n_ch (may be slightly larger) ───────────────
+    # ── Recompute r_ch with final n_ch ────────────────────────────────────────
     if prob.Q_flow_m3s > 0.0 && prob.dp_max_Pa_ch > 0.0
         Q_ch_final = prob.Q_flow_m3s / n_ch
         D_dp_final = channel_diameter_from_dp(Q_ch_final, prob.dp_max_Pa_ch, L_m, fl.ρ, fl.μ)
@@ -1480,8 +1480,8 @@ function solve(prob::ChamberProblem; verbose=true)
         end
         st_hi
     end
-    verbose && @printf("  n_ch=%d (geom≤%d, thermal≤%d)  r=%.3fmm  wall_t=%.2fmm  spiral=%.2f\n",
-                       n_ch, n_max_geom, n_max_thermal, r_mm, wall_t_mm, st)
+    verbose && @printf("  n_ch=%d (cov≥%d, geom≤%d, thermal≤%d)  r=%.3fmm  wall_t=%.2fmm  spiral=%.2f\n",
+                       n_ch, n_min_coverage, n_max_geom, n_max_thermal, r_mm, wall_t_mm, st)
     verbose && @printf("  Bartz: h_g=%.0f  T_aw=%.0fK  h_cool_0=%.0f  h_cool_min=%.0f  h_max=%.0f W/m²K\n",
                        h_g, T_aw, h_cool_0, max(h_cool_min,0.0), h_max)
 
