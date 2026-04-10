@@ -1708,9 +1708,17 @@ function render_all(sol::ChamberSolution;
                         vcat(sol._ports_entry, sol._ports_exit))
 
     connectors = port_connectors(free_ports, sol._geometry_sdf, sol.channel_radius_mm)
-    carve_channels_cps!(grid, ch_grid, xs, ys, zs, sol.cooling_paths, sol.channel_radius_mm;
-                        wall_t=wt)
-    carve_channels!(grid, ch_grid, xs, ys, zs, connectors, sol.channel_radius_mm)
+    p = sol.params
+    if p.channel_aspect_ratio > 1f0
+        hw = Float32(p.channel_width_mm)  / 2f0
+        hh = Float32(p.channel_height_mm) / 2f0
+        carve_channels_cps!(grid, ch_grid, xs, ys, zs, sol.cooling_paths, hw, hh; wall_t=wt)
+        carve_channels!(grid, ch_grid, xs, ys, zs, connectors, sol.channel_radius_mm)
+    else
+        carve_channels_cps!(grid, ch_grid, xs, ys, zs, sol.cooling_paths, sol.channel_radius_mm;
+                            wall_t=wt)
+        carve_channels!(grid, ch_grid, xs, ys, zs, connectors, sol.channel_radius_mm)
+    end
 
     for mani in carved_manifolds
         mani.carved || continue

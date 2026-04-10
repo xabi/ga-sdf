@@ -603,6 +603,38 @@ function carve_channels_cps!(solid_grid, ch_grid, xs, ys, zs,
 end
 
 """
+    carve_channels_cps!(solid_grid, ch_grid, xs, ys, zs, paths, half_width_mm, half_height_mm;
+                        corner_r_mm=nothing, wall_t=0, use_gpu=true)
+
+Version rectangulaire à coins arrondis de `carve_channels_cps!`.
+- `half_width_mm`  : demi-largeur circonférentielle [mm]
+- `half_height_mm` : demi-hauteur radiale [mm]
+- `corner_r_mm`    : rayon de coin (défaut = min(hw, hh) / 4)
+"""
+function carve_channels_cps!(solid_grid, ch_grid, xs, ys, zs,
+                              paths::Vector{Vector{Vec3}},
+                              half_width_mm::Real, half_height_mm::Real;
+                              corner_r_mm=nothing, wall_t::Real=0f0, use_gpu::Bool=true)
+    hw  = Float32(half_width_mm)
+    hh  = Float32(half_height_mm)
+    rc  = corner_r_mm !== nothing ? Float32(corner_r_mm) : min(hw, hh) * 0.25f0
+    wt  = Float32(wall_t)
+    rb  = sqrt(hw^2 + hh^2) * 1.05f0   # bounding radius for Voronoi dist2
+    prof = profile_rounded_rect(hw, hh, rc)
+    if use_gpu && HAS_CUDA
+        _cps_cuda!(solid_grid, ch_grid, xs, ys, zs, paths, prof, rb;
+                   fixed_up=false, mode_solid=:carve)
+        return
+    end
+    dist2 = fill(Inf32, length(xs), length(ys), length(zs))
+    _cps_build_dist2!(dist2, xs, ys, zs, paths, rb)
+    _cps_apply!(solid_grid, dist2, xs, ys, zs, paths, prof, rb;
+                fixed_up=false, mode=:carve, wall_t=wt, r_inner=max(hw, hh))
+    _cps_apply!(ch_grid,    dist2, xs, ys, zs, paths, prof, rb;
+                fixed_up=false, mode=:paint)
+end
+
+"""
     port_connectors(ports, solid_sdf, r_mm; step=nothing, max_steps=60)
 
 For each port (a point inside the solid), march along ∇solid_sdf until outside,

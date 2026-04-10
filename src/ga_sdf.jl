@@ -975,13 +975,28 @@ profile_circle(r::Float32) = (x::Float32, y::Float32) -> sqrt(x^2 + y^2) - r
 profile_ellipse(a::Float32, b::Float32) =
     (x::Float32, y::Float32) -> sqrt((x/a)^2 + (y/b)^2) - 1f0
 
-"""Rounded rectangle with half-extents w, h."""
+"""Sharp-cornered rectangle with half-extents w, h."""
 function profile_rect(w::Float32, h::Float32)
     (x::Float32, y::Float32) -> begin
         qx = abs(x) - w; qy = abs(y) - h
         sqrt(max(qx, 0f0)^2 + max(qy, 0f0)^2) + min(max(qx, qy), 0f0)
     end
 end
+
+"""
+    profile_rounded_rect(w, h, rc)
+
+Rounded rectangle with half-extents `w` (x) and `h` (y), corner radius `rc`.
+Exact SDF: inner box is (w-rc)×(h-rc), corners are quarter-circles of radius rc.
+"""
+function profile_rounded_rect(w::Float32, h::Float32, rc::Float32)
+    wx = w - rc; hx = h - rc
+    (x::Float32, y::Float32) -> begin
+        qx = abs(x) - wx; qy = abs(y) - hx
+        sqrt(max(qx, 0f0)^2 + max(qy, 0f0)^2) + min(max(qx, qy), 0f0) - rc
+    end
+end
+profile_rounded_rect(w::Real, h::Real, rc::Real) = profile_rounded_rect(Float32(w), Float32(h), Float32(rc))
 
 """
     profile_polygon(n, r=1)

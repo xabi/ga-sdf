@@ -140,8 +140,8 @@ function demo_junction_chamber(;
         p_c               = 5e6,
         cowl_factor       = 1.5,
         n_channels        = nothing,
-        Q_flow_m3s        = 6e-5,
-        dp_max_Pa_ch      = 50_000.0,
+        Q_flow_m3s        = 8e-5,
+        dp_max_Pa_ch      = 10_000.0,
         wall_t_min_mm     = 2.0,
         z_entry_offset_mm = 15.0,  # mm depuis z_top — réserver place aux injecteurs
         z_exit_offset_mm  = 1.0,
@@ -162,9 +162,9 @@ function demo_junction_chamber(;
 
     R_trunk_distrib = Float32(p.R_cowl_t_mm + p.wall_t_mm + 5f0)
     trunk_distrib   = Vec3(R_trunk_distrib, 0f0, Float32(p.z_exit_mm))
-    mani_distrib    = solve(ManifoldProblem(:distribute, 6e-5, trunk_distrib, ch_sol;
+    mani_distrib    = solve(ManifoldProblem(:distribute, Q_flow_m3s, trunk_distrib, ch_sol;
                             topology=:annular, dp_max_Pa=dp_max_Pa, wall_margin=0.0))
-    mani_collect    = solve(ManifoldProblem(:collect, 6e-5, ch_sol;
+    mani_collect    = solve(ManifoldProblem(:collect, Q_flow_m3s, ch_sol;
                             topology=:annular, dp_max_Pa=dp_max_Pa, upstream=mani_distrib))
 
     bmin, bmax = bbox(ch_sol)
@@ -175,11 +175,18 @@ function demo_junction_chamber(;
     # Étape 1 : solide de base (rapide — SDF analytique simple)
     grid, xs, ys, zs = voxelize(geometry_sdf(ch_sol), bmin, bmax, res)
 
-    # Étape 2 : creuser les canaux avec CPS (nécessaire — 48 canaux denses, espacement < 2r)
+    # Étape 2 : creuser les canaux avec CPS
     ch_grid = fill(1.0f0, size(grid))
-    carve_channels_cps!(grid, ch_grid, xs, ys, zs, ch_sol.cooling_paths, cr; wall_t=Float32(wt))
+    ph = physics(ch_sol)
+    if ph.channel_aspect_ratio > 1f0
+        hw = Float32(ph.channel_width_mm)  / 2f0
+        hh = Float32(ph.channel_height_mm) / 2f0
+        carve_channels_cps!(grid, ch_grid, xs, ys, zs, ch_sol.cooling_paths, hw, hh; wall_t=Float32(wt))
+    else
+        carve_channels_cps!(grid, ch_grid, xs, ys, zs, ch_sol.cooling_paths, cr; wall_t=Float32(wt))
+    end
 
-    # End-caps hémisphériques aux extrémités (2 pts) pour connexion propre au manifold
+    # End-caps aux extrémités pour connexion propre au manifold
     entry_caps = [path[1:min(2,end)] for path in ch_sol.cooling_paths]
     exit_caps  = [path[max(1,end-1):end] for path in ch_sol.cooling_paths]
     carve_channels!(grid, ch_grid, xs, ys, zs, entry_caps, cr)

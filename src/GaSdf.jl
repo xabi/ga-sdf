@@ -92,7 +92,7 @@ export sdf_translate, sdf_rotate, sdf_transform
 export repeat_infinite, repeat_finite, repeat_radial
 
 # Frames + profiles + sweep
-export in_frame, profile_circle, profile_ellipse, profile_rect
+export in_frame, profile_circle, profile_ellipse, profile_rect, profile_rounded_rect
 export profile_polygon, profile_superformula, profile_figure8
 export sdf_sweep, bspline_pts, frame_at
 
