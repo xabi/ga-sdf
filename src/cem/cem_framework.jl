@@ -883,19 +883,37 @@ _fluid_from_sinks(sinks) =
 # ─── Manifold pipe sizing ─────────────────────────────────────────────────────
 # Returns inner radius [mm] satisfying dp ≤ dp_max_Pa.
 function _size_manifold_pipe(Q_m3s, dp_max_Pa, L_m, ρ, μ)
-    # Darcy-Weisbach: ΔP = f L/D · ρv²/2,  v = Q/(π R²)
-    # Iterate R for dp = dp_max_Pa
-    R = 1e-3  # start at 1 mm
-    for _ in 1:50
-        v  = Q_m3s / (π * R^2)
-        Re = 2 * ρ * v * R / μ
-        f  = Re < 2300 ? 64 / Re : 0.316 * Re^(-0.25)
-        D  = 2R
-        dp = f * (L_m / D) * (ρ * v^2 / 2)
-        dp <= dp_max_Pa && break
-        R *= 1.1
-    end
-    return Float32(R * 1e3)
+    # NLP 1D (JuMP/Ipopt) : rayon minimal r [m] tel que dp(r) ≤ dp_max_Pa
+    #
+    # Darcy-Weisbach (Blasius, turbulent) :
+    #   v(r)  = Q / (π r²)         vitesse dans le tuyau
+    #   Re(r) = 2ρvr/μ             Reynolds (D_h = 2r pour section circulaire)
+    #   f(r)  = 0.316 Re⁻⁰·²⁵     facteur de friction Blasius
+    #   dp(r) = f × (L/2r) × ρv²/2  perte de charge Darcy-Weisbach
+    #
+    # dp est monotone décroissant en r → le minimum de r actif sur la contrainte
+    # dp(r) = dp_max est bien posé pour Ipopt.
+
+    _v  = r -> Q_m3s / (π * r^2)
+    _Re = r -> 2.0 * ρ * _v(r) * r / μ
+    _f  = r -> 0.316 * _Re(r)^(-0.25)
+    _dp = r -> _f(r) * (L_m / (2.0 * r)) * ρ * _v(r)^2 / 2.0
+
+    model = Model(Ipopt.Optimizer)
+    set_silent(model)
+
+    @variable(model, 5e-4 <= r <= 0.1, start = 5e-3)   # 0.5 mm … 100 mm
+
+    @operator(model, op_dp_pipe, 1, _dp)
+    @constraint(model, op_dp_pipe(r) <= dp_max_Pa)
+    @objective(model, Min, r)
+
+    optimize!(model)
+
+    stat = termination_status(model)
+    conv = stat ∈ (JuMP.MOI.LOCALLY_SOLVED, JuMP.MOI.OPTIMAL, JuMP.MOI.ALMOST_LOCALLY_SOLVED) &&
+           has_values(model)
+    Float32(clamp(conv ? value(r) : 5e-3, 5e-4, 0.1) * 1e3)   # → mm
 end
 
 # ─────────────────────────────────────────────────────────────
