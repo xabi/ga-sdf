@@ -490,6 +490,7 @@ end
 struct ManifoldSolution <: CEMSolution
     problem          :: ManifoldProblem
     pipe_radius_mm   :: Float32
+    dp_Pa            :: Float32                    # perte de charge effective [Pa]
     branches         :: Vector{Tuple{Vec3,Vec3}}   # (from, to) per branch
     _geometry_sdf    :: Function
     _trunk_outer_sdf :: Function   # solid pipe wall (ring+trunk, clipped to exterior)
@@ -502,7 +503,8 @@ geometry_sdf(s::ManifoldSolution)     = s._geometry_sdf
 trunk_outer_sdf(s::ManifoldSolution)  = s._trunk_outer_sdf
 bbox(s::ManifoldSolution)         = (s._bbox_min, s._bbox_max)
 physics(s::ManifoldSolution)      = (n_branches     = length(s.branches),
-                                     pipe_radius_mm = s.pipe_radius_mm)
+                                     pipe_radius_mm = s.pipe_radius_mm,
+                                     dp_Pa          = s.dp_Pa)
 
 # Ports covered by this manifold (used to skip port_connectors in render_all)
 function covered_ports(s::ManifoldSolution)
@@ -1223,8 +1225,8 @@ function solve(prob::ManifoldProblem; verbose=true)
             manifold_mst(prob.trunk_pos, raw_sinks)
         end
 
-        L_mean = Float64(mean(norm(b - a) for (a, b) in branches)) * 1e-3
-        r_in   = _size_manifold_pipe(Q_ch, prob.dp_max_Pa, L_mean, ρ_f, μ_f)
+        L_eff  = Float64(mean(norm(b - a) for (a, b) in branches)) * 1e-3
+        r_in   = _size_manifold_pipe(Q_ch, prob.dp_max_Pa, L_eff, ρ_f, μ_f)
         r_out  = Float32(r_in + Float32(prob.pipe_wall_t))
 
         sdf_fn = let branches=branches, r_in=r_in, r_out=r_out
@@ -1252,11 +1254,19 @@ function solve(prob::ManifoldProblem; verbose=true)
                 maximum(p[2] for p in all_pts) + pad,
                 maximum(p[3] for p in all_pts) + pad)
 
-    verbose && @printf(
-        "ManifoldProblem (%s, :%s) — %d sinks  %d segments  pipe r=%.2f mm\n",
-        prob.direction, prob.topology, n, length(branches), r_in)
+    # Perte de charge effective (Darcy-Weisbach au point optimisé)
+    r_m = Float64(r_in) * 1e-3
+    Q_eff = carved ? prob.flow_rate_m3s : Q_ch   # annular/plenum = débit total ; branches = débit/canal
+    v_eff = Q_eff / (π * r_m^2)
+    Re_eff = 2.0 * ρ_f * v_eff * r_m / μ_f
+    f_eff  = Re_eff > 1.0 ? 0.316 * Re_eff^(-0.25) : 64.0 / Re_eff
+    dp_eff = Float32(f_eff * (L_eff / (2.0 * r_m)) * ρ_f * v_eff^2 / 2.0)
 
-    ManifoldSolution(prob, Float32(r_in), branches, sdf_fn, trunk_outer_fn, bmin, bmax, carved)
+    verbose && @printf(
+        "ManifoldProblem (%s, :%s) — %d sinks  pipe r=%.2f mm  dp=%.0f Pa\n",
+        prob.direction, prob.topology, n, r_in, dp_eff)
+
+    ManifoldSolution(prob, Float32(r_in), dp_eff, branches, sdf_fn, trunk_outer_fn, bmin, bmax, carved)
 end
 
 # ─────────────────────────────────────────────────────────────
@@ -1510,17 +1520,19 @@ function solve(prob::ChamberProblem; verbose=true)
     # r_mm passé à chamber_setup (rayon équivalent circulaire = D_h/2)
     r_mm = D_h_m * 1e3 / 2.0
 
+    # Évaluation des résultats au point retenu (après arrondi de n)
+    Tw_sol = _T_wall(Float64(n_ch), st)
+    dp_sol = _dp(Float64(n_ch), st)
+
     if verbose
         shape_str = AR > 1.0 ? @sprintf("rect %.0f:1 (a=%.2fmm b=%.2fmm D_h=%.2fmm)",
                                          AR, a_ch, b_ch, D_h_m*1e3) :
                                @sprintf("circ r=%.2fmm", b_ch)
-        Tw = _T_wall(Float64(n_ch), st)
-        dp = _dp(Float64(n_ch), st)
         @printf("  ChamberProblem NLP %s\n", string(stat_nlp))
         @printf("  n=%d [%d…%d]  spiral=%.3f  %s  wall_t=%.2fmm\n",
                 n_ch, n_min_cov, n_max_geom, st, shape_str, wall_t_mm)
         @printf("  T_wall=%.0fK (max=%.0fK)  dp=%.0fPa (max=%.0fPa)\n",
-                Tw, prob.T_wall_max_K, dp, prob.dp_max_Pa_ch)
+                Tw_sol, prob.T_wall_max_K, dp_sol, prob.dp_max_Pa_ch)
         @printf("  Bartz: h_g=%.0f W/m²K  T_aw=%.0fK\n", h_g, T_aw)
     end
 
@@ -1587,7 +1599,9 @@ function solve(prob::ChamberProblem; verbose=true)
             z_exit_mm            = ch.z_exit,
             z_fond_mm            = ch.z_fond,
             h_g_W_m2K            = Float32(h_g),
-            T_aw_K               = Float32(T_aw))
+            T_aw_K               = Float32(T_aw),
+            T_wall_K             = Float32(Tw_sol),
+            dp_Pa                = Float32(dp_sol))
 
     ChamberSolution(prob, cr, length(ch.cooling_paths), ch.cooling_paths,
                     ch.chamber_sdf, ch_sdf,

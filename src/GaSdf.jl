@@ -46,6 +46,7 @@ include(joinpath("cem", "cem_aerospike.jl"))
 include(joinpath("cem", "cem_topopt.jl"))
 include(joinpath("cem", "cem_wiring.jl"))
 include(joinpath("cem", "cem_thermal.jl"))
+include(joinpath("cem", "cem_chain.jl"))
 
 # ── Exports ───────────────────────────────────────────────────
 
@@ -64,6 +65,7 @@ export TopOptProblem, TopOptSolution, RectDomain
 export ChamberProblem, ChamberSolution
 export JunctionProblem, JunctionSolution
 export ThermalProblem, ThermalSolution
+export ChainSolution, solve_chain
 
 # GPU
 export HAS_CUDA, HAS_METAL, GPU_BACKEND, gpu_info
