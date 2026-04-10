@@ -50,9 +50,14 @@ Gains accessibles par ordre de facilité :
 ### Problèmes manquants dans la chaîne
 
 - [x] **`JunctionProblem`** *(priorité haute)* — assemblage géométrique spike ↔ chambre : union lisse des deux SDFs, vérification non-pénétration, port de raccordement annulaire. Implémenté dans `examples/demo_junction.jl`.
-- [ ] **`ThermalProblem`** *(priorité haute)* — validation post-solve : calcule T_wall avec les canaux placés (Dittus-Boelter + conduction paroi), retourne `converged=false` si T_wall > T_max. Rapide à implémenter avec les fonctions physics existantes.
+- [x] **`ThermalProblem`** *(priorité haute)* — NLP JuMP/Ipopt sur (n_channels, spiral_turns) : minimise T_wall sous dp ≤ dp_max, conduction paroi complète (1/h_g + t/λ + 1/h_cool), Dittus-Boelter + Seban-McLaughlin Dean. Implémenté dans `src/cem/cem_thermal.jl`.
 - [ ] **`FatigueProblem`** *(priorité moyenne)* — épaisseur de paroi sous chargement cyclique (pression pulsée). Actuellement `StructuralProblem` ne fait que Lamé statique.
 - [ ] **`ElectricalProblem`** — intégrer `cem_wiring.jl` dans la chaîne `solve()` (fichier existe mais non raccordé au framework).
+
+### Optimisation JuMP (suite de ThermalProblem)
+
+- [ ] **`solve(ChamberProblem)` NLP** — remplacer les loops manuelles (n_min_dp, n_max_thermal, bisection spiral_turns) par un seul NLP JuMP/Ipopt sur (n, st) : min T_wall ou min dp, contraintes coverage + géométrie + thermique + dp. Variables continues, n arrondi post-solve.
+- [ ] **`manifold_radius` auto** — NLP 1D : trouver R_ring tel que dp_manifold ≤ x% dp_total (Darcy-Weisbach sur demi-tore). Remplace le binary search actuel par un solve JuMP propre.
 
 ### Boucle fermée thermique dans `CoolingProblem`
 

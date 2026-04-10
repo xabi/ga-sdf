@@ -1563,12 +1563,15 @@ function solve(prob::ChamberProblem; verbose=true)
             channel_height_mm    = Float32(b_ch),
             channel_aspect_ratio = Float32(AR),
             n_channels           = length(ch.cooling_paths),
+            spiral_turns         = Float32(st),
             wall_t_mm            = ch.wall_t_mm,
             cps_wall_t_mm        = ch.cps_wall_t_mm,
             R_c_mm               = ch.R_c,
             R_cowl_t_mm          = ch.R_cowl_t,
             z_exit_mm            = ch.z_exit,
-            z_fond_mm            = ch.z_fond)
+            z_fond_mm            = ch.z_fond,
+            h_g_W_m2K            = Float32(h_g),
+            T_aw_K               = Float32(T_aw))
 
     ChamberSolution(prob, cr, length(ch.cooling_paths), ch.cooling_paths,
                     ch.chamber_sdf, ch_sdf,
