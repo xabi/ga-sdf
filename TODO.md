@@ -120,3 +120,20 @@ Objectif : réduire les paramètres manuels de chaque Problem en les dérivant d
 ### Robustesse du protocole Solution
 
 - [ ] **`lazy_solid_sdf()` pour `InfillSolution`** — actuellement `InfillSolution` ne peut pas retourner de `geometry_sdf()` analytique (tout est différé au voxel). Ajouter `lazy_solid_sdf()` = SDF parent moins boîte conservatrice autour de la région infill, pour permettre la composition downstream (ManifoldProblem en aval d'InfillProblem).
+
+## Déduplication de code
+
+Duplications identifiées à nettoyer :
+
+- [ ] **Interpolation trilinéaire** — `density_as_modulation` et `topopt_to_sdf_fn` dans `src/topopt/export.jl` contiennent toutes les deux la même logique d'interpolation trilinéaire sur grille 3D. Extraire en helper privé `_trilinear_ρ(ρ_grid, nx, ny, nz, p_local)`.
+- [ ] **`_hx_v_from_dp` vs `pipe_sizing`** — `cem_hx.jl` contient une fonction locale qui calcule la vitesse depuis la perte de charge. `turbulent_flow.jl` a déjà `pipe_sizing` qui fait la même chose. Remplacer l'appel local par `pipe_sizing`.
+- [ ] **`port_connectors` gradient FD** — le calcul de gradient par différences finies dans `port_connectors` (voxelizer.jl) est dupliqué à plusieurs endroits du codebase (harmonic_paths.jl, cem_framework.jl). Extraire en `_sdf_gradient(sdf, p, eps)` dans `ga_sdf.jl`.
+
+## Introspection du codebase
+
+Analyses à faire pour mieux comprendre l'état du projet :
+
+- [ ] **Paramètres dérivables par Problem** — passer en revue chaque `solve(prob::XxxProblem)` et lister les paramètres qui pourraient être déduits automatiquement des données physiques amont. Objectif : réduire la surface d'API exposée à l'utilisateur.
+- [ ] **Couverture des demos** — vérifier que chaque module majeur (CPS, boustrophedon, topopt, chambre annulaire, HX) a un exemple exécutable à jour dans `examples/`. Identifier les démos cassées ou obsolètes.
+- [ ] **Cohérence du protocole CEMSolution** — vérifier que tous les types `*Solution` implémentent bien l'ensemble du protocole (`geometry_sdf`, `bbox`, `entry_sdf`, `exit_sdf`, `port_positions`, `port_exits`, `channel_radius`, `remaining_solid`, `base_solid`, `physics`). Plusieurs délèguent silencieusement à `nothing` sans que ce soit documenté.
+- [ ] **`repeat_radial` pour canaux** — item à reconsidérer : `repeat_radial` plie l'espace SDF, il ne génère pas des `Vector{Vec3}` attendus par CPS. L'idée de répliquer les canaux est bonne mais nécessite une approche différente (générer les chemins par rotation explicite, pas par fold SDF).
