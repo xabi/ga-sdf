@@ -56,8 +56,10 @@ Gains accessibles par ordre de facilité :
 
 ### Optimisation JuMP (suite de ThermalProblem)
 
-- [ ] **`solve(ChamberProblem)` NLP** — remplacer les loops manuelles (n_min_dp, n_max_thermal, bisection spiral_turns) par un seul NLP JuMP/Ipopt sur (n, st) : min T_wall ou min dp, contraintes coverage + géométrie + thermique + dp. Variables continues, n arrondi post-solve.
-- [ ] **`manifold_radius` auto** — NLP 1D : trouver R_ring tel que dp_manifold ≤ x% dp_total (Darcy-Weisbach sur demi-tore). Remplace le binary search actuel par un solve JuMP propre.
+- [x] **`solve(ChamberProblem)` NLP** — NLP JuMP/Ipopt sur (n, st) : min T_wall, contraintes coverage + géométrie + thermique + dp. Variables continues, n arrondi post-solve. Implémenté dans `src/cem/cem_framework.jl`.
+- [x] **`_size_manifold_pipe` NLP** — NLP 1D : min r_pipe sujet à dp(r) ≤ dp_max (Darcy-Weisbach). Remplace la boucle ×1.1. Implémenté dans `src/cem/cem_framework.jl`.
+- [x] **`solve_chain`** — couplage séquentiel dp : budget pompe propagé de ChamberProblem → ManifoldProblem (×2), rapport consommé/alloué/marge à chaque étape. Implémenté dans `src/cem/cem_chain.jl`.
+- [ ] **Affichage contraintes actives dans `solve_chain`** — indiquer explicitement quelle contrainte est active dans chaque NLP (ex. `T_wall active, dp slack=212kPa` pour les canaux). Actuellement visible dans les chiffres mais non labellisé.
 
 ### Boucle fermée thermique dans `CoolingProblem`
 
