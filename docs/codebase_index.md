@@ -151,6 +151,7 @@
 - `thrust_coefficient(γ, expansion_ratio, p_e_ratio; p_a_ratio)`
 - `specific_impulse(C_F, γ, R_gas, T_c)`, `nozzle_throat_area(F_N, p_c, C_F)`
 - `nozzle_size(F_N, p_c; γ, T_c, M_mol, expansion_ratio, ...)` → NamedTuple complet
+- `bartz_htc(p_c_Pa, D_t_m, c_star, mu_g, cp_g, Pr_g, T_c_K, γ)` → `(h_g [W/m²K], T_aw [K])` — corrélation Bartz 1957 à la gorge
 
 ---
 
@@ -195,6 +196,7 @@ Toute solution implémente : `geometry_sdf`, `remaining_solid`, `base_solid`, `b
 | `InfillProblem(upstream, wall_margin; lattice_fn, ...)` | `InfillSolution` | Remplissage lattice de l'intérieur profond |
 | `TopOptProblem(upstream, params, setup_fn; resolution_mm, passive_void_sdf, ...)` | `TopOptSolution` | Optimisation topologique dans la chaîne CEM |
 | `HeatExchangerProblem(Q_W, fluid_hot, ..., fluid_cold, ...; solid, entry_sdf, exit_sdf, r_lobe, n_layers, ...)` | `HeatExchangerSolution` | Échangeur bifluide figure-8, ε-NTU |
+| `ChamberProblem(F_N, p_c; wall_t_min_mm, cps_wall_t_mm, Q_flow_m3s, dp_max_Pa_ch, T_wall_max_K, T_c_K, ...)` | `ChamberSolution` | Chambre de combustion annulaire : wall_t Lamé, r_ch dp, n_ch thermal+géom, spiral Dean |
 
 ### Rendu
 - `render(sol; output, resolution, use_gpu)` — voxélise + STL
@@ -213,10 +215,10 @@ Toute solution implémente : `geometry_sdf`, `remaining_solid`, `base_solid`, `b
 - `size_aerospike(F_N, p_c; γ, T_c, M_mol, expansion_ratio, truncation, ...)` → NamedTuple complet (R_t, R_cowl, R_spike, L_spike, C_F, Isp, ...)
 - `aerospike_spike_body_sdf(params, h_base, R_mount, power)` → `(sdf, R_throat, L_spike)`
 - `spike_setup(params; h_base, R_mount)` → `(spike_sdf, spike_hot, profile_fn, bbox_min, bbox_max, ...)`
-- `chamber_setup(params; n_channels, channel_r_mm, min_wall_mm, cps_wall_t_mm, R_max_ratio, spiral_turns, n_pts, σ_y_Pa, safety_factor)` → NamedTuple avec `chamber_sdf`, `chamber_hot`, `cooling_paths`, `bbox_min/max`, dimensions (wall_t_mm, R_c, R_max, z_injector, ...)
+- `chamber_setup(params; n_channels, wall_t_mm, channel_r_mm, cps_wall_t_mm, R_max_ratio, spiral_turns, n_pts)` → NamedTuple avec `chamber_sdf`, `chamber_hot`, `cooling_paths`, `bbox_min/max`, dimensions (wall_t_mm, R_c, R_max, ...)
   - Profil dôme-cosinus : R_cowl_t → R_c → R_max → 0, volume calé sur V_c = L* × A_t
-  - Paroi Lamé : `t_lame = p_c × R_c / σ_y / safety_factor`
-  - Canaux en sillon extérieur : `cd = wall_t - r_ch`, CPS avec `wall_t=cps_wall_t_mm`
+  - `wall_t` passé depuis `solve()` (Lamé structurale) → surface extérieure lisse et purement structurale
+  - Canaux centrés : `cd = wall_t/2`, `r_ch` déduit de la physique hydraulique (dp budget)
 
 ---
 

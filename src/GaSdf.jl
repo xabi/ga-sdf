@@ -126,7 +126,7 @@ export fluid, FLUIDS
 
 # Turbulent flow
 export pipe_velocity, nozzle_radius, reynolds, blasius_friction, colebrook_friction
-export dittus_boelter, gnielinski, pipe_sizing, darcy_pressure_drop
+export dittus_boelter, gnielinski, pipe_sizing, darcy_pressure_drop, channel_diameter_from_dp
 
 # Curved duct
 export curvature_ratio, dean_number, coil_nusselt_factor, coil_friction_factor
@@ -134,10 +134,10 @@ export coil_heat_transfer, coil_length_from_constraints
 
 # Compressible flow
 export prandtl_meyer, mach_from_pm, area_mach_ratio, mach_from_area_ratio
-export thrust_coefficient, specific_impulse, vandenkerckhove, nozzle_size
+export thrust_coefficient, specific_impulse, vandenkerckhove, nozzle_size, bartz_htc
 
 # CEM protocol
-export geometry_sdf, bbox, entry_sdf, exit_sdf
+export geometry_sdf, trunk_outer_sdf, bbox, entry_sdf, exit_sdf
 export port_positions, port_exits, channel_radius
 export remaining_solid, base_solid, physics
 export covered_ports, solve, render, render_all

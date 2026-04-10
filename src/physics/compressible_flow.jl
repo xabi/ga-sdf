@@ -152,6 +152,28 @@ end
 # ─────────────────────────────────────────────────────────────
 
 """
+    bartz_htc(p_c_Pa, D_t_m, c_star_m_s, mu_g_Pa_s, cp_g_J_kgK, Pr_g, T_c_K, gamma_c)
+        → (h_g [W/(m²·K)], T_aw [K])
+
+Simplified Bartz (1957) hot-gas convective HTC at the throat + adiabatic wall temperature.
+
+    G    = p_c / c*                                   (throat mass flux [kg/(m²·s)])
+    h_g  = 0.026 / D_t^0.2 × (μ^0.2 × cp / Pr^0.6) × G^0.8
+    T_aw = T_c × (2 + r·(γ−1)) / (γ+1)               (M=1, r = Pr^(1/3) turbulent)
+
+Correction factor σ = 1 (conservative / simplified).
+"""
+function bartz_htc(p_c_Pa::Float64, D_t_m::Float64, c_star_m_s::Float64,
+                   mu_g_Pa_s::Float64, cp_g_J_kgK::Float64, Pr_g::Float64,
+                   T_c_K::Float64, gamma_c::Float64)
+    G    = p_c_Pa / c_star_m_s
+    h_g  = (0.026 / D_t_m^0.2) * (mu_g_Pa_s^0.2 * cp_g_J_kgK / Pr_g^0.6) * G^0.8
+    r    = Pr_g^(1/3)
+    T_aw = T_c_K * (2.0 + r * (gamma_c - 1.0)) / (gamma_c + 1.0)
+    return h_g, T_aw
+end
+
+"""
     nozzle_throat_area(F_N, p_c, C_F) → A_t [m²]
 
 Throat area required to produce thrust `F_N` [N] at chamber pressure `p_c` [Pa].

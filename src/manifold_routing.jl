@@ -166,24 +166,30 @@ function manifold_plenum(trunk::Vec3, sinks::Vector{Vec3}, r_tube::Float32;
 end
 
 # ─────────────────────────────────────────────────────────────
-# ANNULAR — toroidal collector + radial trunk tube (carved into solid)
+# ANNULAR — toric ring at outer surface + tangential trunk tube
 # ─────────────────────────────────────────────────────────────
 
 """
-    manifold_annular(trunk, sinks, r_tube) → (sdf_fn, segments, ring_center, R_ring)
+    manifold_annular(trunk, sinks, r_tube) → (torus_inner_sdf, trunk_seg, ring_center, R_ring)
 
-Annular topology: a toroidal collector centered on-axis at the mean z of the
-sinks, with major radius = mean radial distance of the sinks.  Each sink
-connects to its nearest point on the ring.  The trunk connects to the ring
-entry point (on the ring at the angle of the trunk, or at 0° if trunk is axial).
+Annular topology: the ring is centred at the **outer surface** of the body.
 
-Avoids the central axis — compatible with a plenum tube running along the axis.
+The torus fluid channel (r = r_tube) extends:
+- inward into the body wall, connecting to port positions
+- outward beyond the body surface, forming the visible ring channel
+
+A matching solid pipe wall (r = r_tube + wall_t) is added OUTSIDE the body
+by the caller (clipped to the exterior so it never re-fills internal channels).
+
+If `solid_sdf` is provided, `R_ring` is determined by a binary search for the
+outermost radius still inside the solid, placing the ring centerline at the
+body outer surface.
 
 Returns:
-- `sdf_fn`      : SDF of the annular cavity (negative inside)
-- `segments`    : [(ring_point, sink), ..., (trunk, ring_entry)] bookkeeping
-- `ring_center` : center of the torus (on axis)
-- `R_ring`      : major radius of the torus
+- `torus_inner_sdf` : fluid channel SDF (negative inside)
+- `trunk_seg`       : (ring_entry, trunk_end) — tangential exit
+- `ring_center`     : on-axis centre of the ring
+- `R_ring`          : major radius of the torus
 """
 function manifold_annular(trunk::Vec3, sinks::Vector{Vec3}, r_tube::Float32;
                           solid_sdf=nothing, wall_margin::Float32=1.0f0,
@@ -194,73 +200,48 @@ function manifold_annular(trunk::Vec3, sinks::Vector{Vec3}, r_tube::Float32;
     z_mean      = Float32(sum(s[3] for s in sinks) / length(sinks)) + z_ring_offset
     ring_center = Vec3(0f0, 0f0, z_mean)
 
-    # Major radius: mean radial distance of sinks + tube margin
-    R_geom = Float32(sum(sqrt(s[1]^2 + s[2]^2) for s in sinks) / length(sinks)) + 1.5f0 * r_tube
+    # Major radius: push ring to outer surface if solid_sdf available
+    R_geom = Float32(sum(sqrt(s[1]^2 + s[2]^2) for s in sinks) / length(sinks))
 
-    # If solid_sdf provided: find largest R that keeps the torus inside the solid.
-    # Sample torus surface at N angles × top/bottom/inner/outer points.
-    # NOTE: the "fits" condition is NOT monotone in R (both small R inside void and
-    # large R outside wall fail). Initialize R_lo near R_geom to stay in the valid
-    # window near the sinks' mean radius, avoiding the inner void at small R.
     R_ring = if solid_sdf !== nothing
-        n_ang = 16
-        angles = [Float32(2π * i / n_ang) for i in 0:n_ang-1]
-        r_mean_sinks = Float32(sum(sqrt(s[1]^2 + s[2]^2) for s in sinks) / length(sinks))
-        R_lo = max(r_tube * 2f0, r_mean_sinks - 2f0 * r_tube)
-        R_hi = R_geom
+        trunk_xy   = Vec3(trunk[1], trunk[2], 0f0)
+        trunk_xy_n = norm(trunk_xy)
+        probe_dir  = trunk_xy_n > 1f-6 ? trunk_xy / trunk_xy_n : Vec3(1f0, 0f0, 0f0)
+        probe_pt   = r -> solid_sdf(ring_center + Vec3(r * probe_dir[1], r * probe_dir[2], 0f0))
+        R_lo, R_hi = R_geom, R_geom + r_tube * 4f0
+        probe_pt(R_lo) > 0f0 && (R_lo = R_geom * 0.5f0)
         for _ in 1:12
             R_mid = (R_lo + R_hi) / 2f0
-            # Sample 4 meridional points on torus surface per angle
-            fits = all(
-                solid_sdf(ring_center + Vec3(
-                    (R_mid + r_tube * cos(Float32(φ))) * cos(θ),
-                    (R_mid + r_tube * cos(Float32(φ))) * sin(θ),
-                    r_tube * sin(Float32(φ))
-                )) < -wall_margin
-                for θ in angles for φ in (0f0, Float32(π/2), Float32(π), Float32(3π/2))
-            )
-            fits ? (R_lo = R_mid) : (R_hi = R_mid)
+            probe_pt(R_mid) < 0f0 ? (R_lo = R_mid) : (R_hi = R_mid)
         end
         R_lo
     else
         R_geom
     end
 
-    # Trunk entry point on ring: project trunk direction onto XY plane
-    trunk_xy = Vec3(trunk[1], trunk[2], 0f0)
-    trunk_xy_n = norm(trunk_xy)
-    entry_dir = trunk_xy_n > 1f-6 ? trunk_xy / trunk_xy_n : Vec3(1f0, 0f0, 0f0)
-    ring_entry = ring_center + Vec3(R_ring * entry_dir[1], R_ring * entry_dir[2], 0f0)
+    # Trunk entry point and tangential exit
+    trunk_xy    = Vec3(trunk[1], trunk[2], 0f0)
+    trunk_xy_n  = norm(trunk_xy)
+    entry_dir   = trunk_xy_n > 1f-6 ? trunk_xy / trunk_xy_n : Vec3(1f0, 0f0, 0f0)
+    ring_entry  = ring_center + Vec3(R_ring * entry_dir[1], R_ring * entry_dir[2], 0f0)
+    tangent_dir = Vec3(-entry_dir[2], entry_dir[1], 0f0)
+    L_trunk     = R_ring * 0.5f0 + 4f0 * r_tube
+    trunk_end   = ring_entry + L_trunk * tangent_dir
 
-    # SDF: torus + capsule from trunk to ring entry
-    sdf_fn = let ring_center=ring_center, R_ring=R_ring, r_tube=r_tube,
-                 trunk=trunk, ring_entry=ring_entry
+    # Torus fluid-channel SDF (inner: r_tube)
+    torus_inner_sdf = let rc=ring_center, R=R_ring, r=r_tube,
+                          re=ring_entry, te=trunk_end
         function(p::Vec3)
-            # Torus SDF (centered at ring_center, in XY plane)
-            q = p - ring_center
-            d_torus = sqrt((sqrt(q[1]^2 + q[2]^2) - R_ring)^2 + q[3]^2) - r_tube
-            # Trunk tube: capsule from trunk to ring_entry
-            ab  = ring_entry - trunk
-            ab2 = dot(ab, ab)
-            t   = ab2 > 1f-12 ? clamp(dot(p - trunk, ab) / ab2, 0f0, 1f0) : 0f0
-            d_trunk = norm(p - trunk - t * ab) - r_tube
-            min(d_torus, d_trunk)
+            q      = p - rc
+            d_ring = sqrt((sqrt(q[1]^2 + q[2]^2) - R)^2 + q[3]^2) - r
+            ab     = te - re;  ab2 = dot(ab, ab)
+            t_c    = ab2 > 1f-12 ? clamp(dot(p - re, ab) / ab2, 0f0, 1f0) : 0f0
+            d_tr   = norm(p - re - t_c * ab) - r
+            min(d_ring, d_tr)
         end
     end
 
-    # Segments: sink → nearest point on ring, plus trunk → ring_entry
-    segments = Tuple{Vec3,Vec3}[]
-    for s in sinks
-        # Nearest point on ring: project s onto XY plane, normalize, scale by R_ring
-        sxy = Vec3(s[1], s[2], 0f0)
-        sxy_n = norm(sxy)
-        dir = sxy_n > 1f-6 ? sxy / sxy_n : Vec3(1f0, 0f0, 0f0)
-        ring_pt = ring_center + Vec3(R_ring * dir[1], R_ring * dir[2], 0f0)
-        push!(segments, (ring_pt, s))
-    end
-    push!(segments, (trunk, ring_entry))
-
-    return sdf_fn, segments, ring_center, R_ring
+    return torus_inner_sdf, (ring_entry, trunk_end), ring_center, R_ring
 end
 
 # ─────────────────────────────────────────────────────────────

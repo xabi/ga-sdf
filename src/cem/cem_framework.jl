@@ -209,7 +209,7 @@ struct CoolingProblem <: CEMProblem
     Q_flow_m3s       :: Float64       # total volumetric flow [m³/s]
     T_fluid_K        :: Float64       # inlet temperature [K]
     dp_max_Pa        :: Float64       # max pressure drop [Pa]
-    channel_d_mm     :: Float64       # channel inner diameter [mm]
+    channel_d_mm     :: Float64       # channel inner diameter [mm] (0.0 = auto from dp)
     channel_depth_mm :: Float64       # depth of channel CL below hot surface [mm]
     fluid            :: Any    # NamedTuple or FluidProps — must have .ρ .μ .k .Pr
     hot_surface_sdf  :: Any           # SDF or CEMSolution — hot surface convention above
@@ -229,14 +229,16 @@ struct CoolingProblem <: CEMProblem
     z_base           :: Union{Float64,Nothing}   # entry z for :surface_revolution
     z_tip            :: Union{Float64,Nothing}   # exit  z for :surface_revolution
     pitch_factor     :: Float64          # tube diameters per revolution (:field method)
+    Re_min           :: Float64          # min Reynolds for turbulent HT (0 = dp-only sizing)
+    auto_n_channels  :: Bool             # true = deduce n from geometry + pitch_factor
 end
 
 function CoolingProblem(Q_flow_m3s, T_fluid_K, dp_max_Pa, hot_surface_sdf;
-                        channel_d_mm     = 1.5,
+                        channel_d_mm     = nothing,   # nothing = auto-size from dp_max + Re_min
                         channel_depth_mm = nothing,
                         fluid            = WATER_60C,
                         solid            = nothing,
-                        n_channels       = 8,
+                        n_channels       = 8,        # nothing = auto from profile_fn + pitch_factor
                         entry_zone       = nothing,
                         exit_zone        = nothing,
                         bbox_min         = nothing,
@@ -250,11 +252,15 @@ function CoolingProblem(Q_flow_m3s, T_fluid_K, dp_max_Pa, hot_surface_sdf;
                         profile_fn       = nothing,
                         z_base           = nothing,
                         z_tip            = nothing,
-                        pitch_factor     = 1.5)
+                        pitch_factor     = 1.5,
+                        Re_min           = 5000.0)
+    auto_n = n_channels === nothing
+    n_ch   = auto_n ? 8 : Int(n_channels)   # 8 = placeholder when auto
+    d_mm  = channel_d_mm !== nothing ? Float64(channel_d_mm) : 0.0  # 0.0 = auto
     depth = channel_depth_mm !== nothing ? Float64(channel_depth_mm) :
-            Float64(channel_d_mm) / 2.0 + 0.5
+            d_mm > 0 ? d_mm / 2.0 + 0.5 : 1.5   # placeholder depth, corrected in solve()
     CoolingProblem(Float64(Q_flow_m3s), Float64(T_fluid_K), Float64(dp_max_Pa),
-                   Float64(channel_d_mm), depth, fluid,
+                   d_mm, depth, fluid,
                    hot_surface_sdf, solid, n_channels,
                    entry_zone, exit_zone,
                    bbox_min isa Vec3 ? bbox_min : nothing,
@@ -266,7 +272,9 @@ function CoolingProblem(Q_flow_m3s, T_fluid_K, dp_max_Pa, hot_surface_sdf;
                    profile_fn,
                    z_base !== nothing ? Float64(z_base) : nothing,
                    z_tip  !== nothing ? Float64(z_tip)  : nothing,
-                   Float64(pitch_factor))
+                   Float64(pitch_factor),
+                   Float64(Re_min),
+                   auto_n)
 end
 
 # ─────────────────────────────────────────────────────────────
@@ -478,16 +486,18 @@ end
 # ─────────────────────────────────────────────────────────────
 
 struct ManifoldSolution <: CEMSolution
-    problem         :: ManifoldProblem
-    pipe_radius_mm  :: Float32
-    branches        :: Vector{Tuple{Vec3,Vec3}}   # (from, to) per branch
-    _geometry_sdf   :: Function
-    _bbox_min       :: Vec3
-    _bbox_max       :: Vec3
-    carved          :: Bool     # true = subtract from solid; false = additive pipe
+    problem          :: ManifoldProblem
+    pipe_radius_mm   :: Float32
+    branches         :: Vector{Tuple{Vec3,Vec3}}   # (from, to) per branch
+    _geometry_sdf    :: Function
+    _trunk_outer_sdf :: Function   # solid pipe wall (ring+trunk, clipped to exterior)
+    _bbox_min        :: Vec3
+    _bbox_max        :: Vec3
+    carved           :: Bool     # true = subtract from solid; false = additive pipe
 end
 
-geometry_sdf(s::ManifoldSolution) = s._geometry_sdf
+geometry_sdf(s::ManifoldSolution)     = s._geometry_sdf
+trunk_outer_sdf(s::ManifoldSolution)  = s._trunk_outer_sdf
 bbox(s::ManifoldSolution)         = (s._bbox_min, s._bbox_max)
 physics(s::ManifoldSolution)      = (n_branches     = length(s.branches),
                                      pipe_radius_mm = s.pipe_radius_mm)
@@ -594,56 +604,86 @@ physics(s::StructuralSolution)        = (wall_thickness_mm = s.wall_thickness_mm
 Size and build an annular combustion chamber with integrated cooling channels.
 
 # Keyword arguments
-- `n_channels`    : number of longitudinal cooling channels (default 48)
-- `channel_r_mm`  : channel radius [mm] (default 1.5)
-- `min_wall_mm`   : minimum solid wall on each side of a channel [mm] (default 0.6)
-- `cps_wall_t_mm` : CPS forced-solid wall around each channel [mm] (default 1.0)
+- `n_channels`    : number of longitudinal cooling channels (nothing = auto from dp budget)
+- `wall_t_min_mm` : minimum wall thickness floor [mm] (default 2.0) — outer surface smooth/structural
+- `cps_wall_t_mm` : CPS forced-solid wall [mm] passed to carve_channels_cps! (default 0.3)
 - `R_max_ratio`   : dome max radius / throat radius (default 1.5)
-- `spiral_turns`  : total angular twist from injector to throat (default 0.5)
 - `n_pts`         : path resolution hint (auto-increased for CPS continuity)
 - `σ_y_Pa`        : yield strength [Pa] (default 550e6 — Inconel 718)
 - `safety_factor` : structural safety factor (default 1.5)
 - `fluid`         : coolant preset (default `LOX`)
+- `T_wall_max_K`  : max hot-face wall temperature [K] (default 850 — Inconel 718)
+- `T_cool_in_K`   : coolant inlet temperature [K] (default 293)
+- `T_c_K`         : flame temperature [K] (default 3500 — LOX/RP-1)
+- `gamma_c`       : ratio of specific heats of combustion gas (default 1.22)
+- `mu_g`          : combustion gas dynamic viscosity [Pa·s] (default 8e-5)
+- `cp_g_gas`      : combustion gas specific heat [J/(kg·K)] (default 2500)
+- `Pr_g`          : combustion gas Prandtl number (default 0.75)
+- `c_star`        : characteristic velocity [m/s] (default 1750 — LOX/RP-1)
 """
 struct ChamberProblem <: CEMProblem
     F_N           :: Float64
     p_c_Pa        :: Float64
     n_channels    :: Int
-    channel_r_mm  :: Float64
-    min_wall_mm   :: Float64
+    wall_t_min_mm :: Float64       # minimum wall thickness floor [mm]
     cps_wall_t_mm :: Float64
     R_max_ratio   :: Float64
-    spiral_turns  :: Float64
     n_pts         :: Int
     σ_y_Pa           :: Float64
     safety_factor    :: Float64
     fluid            :: Any
-    z_exit_offset_mm :: Float64   # channel end offset above throat (bec side)
-    z_entry_offset_mm:: Float64   # channel start offset below fond de chambre
-    cowl_factor      :: Float64   # R_cowl_t = cowl_factor × R_t_eq (must be > 1)
+    z_exit_offset_mm :: Float64
+    z_entry_offset_mm:: Float64
+    cowl_factor      :: Float64
+    Q_flow_m3s       :: Float64
+    dp_max_Pa_ch     :: Float64
+    # Thermal wall constraint → drives spiral_turns auto-sizing via Bartz + Dean
+    T_wall_max_K  :: Float64   # max hot-face temperature [K]
+    T_cool_in_K   :: Float64   # coolant inlet temperature [K]
+    T_c_K         :: Float64   # flame temperature [K]
+    gamma_c       :: Float64   # ratio of specific heats
+    mu_g          :: Float64   # gas dynamic viscosity [Pa·s]
+    cp_g_gas      :: Float64   # gas specific heat [J/(kg·K)]
+    Pr_g          :: Float64   # gas Prandtl number
+    c_star        :: Float64   # characteristic velocity [m/s]
 end
 
 function ChamberProblem(F_N, p_c_Pa;
-                        n_channels        = 48,
-                        channel_r_mm      = 1.5,
-                        min_wall_mm       = 0.6,
-                        cps_wall_t_mm     = 1.0,
+                        n_channels        = nothing,
+                        wall_t_min_mm     = 2.0,
+                        cps_wall_t_mm     = 0.3,
                         R_max_ratio       = 1.5,
-                        spiral_turns      = 0.5,
                         n_pts             = 80,
                         σ_y_Pa            = 550e6,
                         safety_factor     = 1.5,
                         fluid             = LOX,
                         z_exit_offset_mm  = 1.0,
                         z_entry_offset_mm = 1.0,
-                        cowl_factor       = 1.5)
+                        cowl_factor       = 1.5,
+                        Q_flow_m3s        = nothing,
+                        dp_max_Pa_ch      = 50_000.0,
+                        T_wall_max_K      = 850.0,
+                        T_cool_in_K       = 293.0,
+                        T_c_K             = 3500.0,
+                        gamma_c           = 1.22,
+                        mu_g              = 8.0e-5,
+                        cp_g_gas          = 2500.0,
+                        Pr_g              = 0.75,
+                        c_star            = 1750.0)
+    n_ch = n_channels !== nothing ? Int(n_channels) : 0
     ChamberProblem(Float64(F_N), Float64(p_c_Pa),
-                   Int(n_channels), Float64(channel_r_mm),
-                   Float64(min_wall_mm), Float64(cps_wall_t_mm),
-                   Float64(R_max_ratio), Float64(spiral_turns),
+                   n_ch,
+                   Float64(wall_t_min_mm), Float64(cps_wall_t_mm),
+                   Float64(R_max_ratio),
                    Int(n_pts), Float64(σ_y_Pa), Float64(safety_factor),
                    fluid, Float64(z_exit_offset_mm), Float64(z_entry_offset_mm),
-                   Float64(cowl_factor))
+                   Float64(cowl_factor),
+                   Q_flow_m3s !== nothing ? Float64(Q_flow_m3s) : 0.0,
+                   Float64(dp_max_Pa_ch),
+                   Float64(T_wall_max_K), Float64(T_cool_in_K),
+                   Float64(T_c_K), Float64(gamma_c),
+                   Float64(mu_g), Float64(cp_g_gas),
+                   Float64(Pr_g), Float64(c_star))
 end
 
 struct ChamberSolution <: CEMSolution
@@ -755,10 +795,18 @@ function render_all(sol::JunctionSolution;
 
     println("\n=== render JunctionSolution → $solid_path ===")
     grid, xs, ys, zs = voxelize(sol._remaining_sdf, bmin, bmax, Float32(resolution))
+    ch_grid = fill(1.0f0, size(grid))
+
+    for mani in carved_manifolds
+        mani.carved || continue
+        (mbmin, mbmax) = bbox(mani)
+        paint_sdf!(grid, xs, ys, zs, mani._trunk_outer_sdf, mbmin, mbmax)
+        carve_sdf!(grid, xs, ys, zs, mani._geometry_sdf,    mbmin, mbmax)
+        paint_sdf!(ch_grid, xs, ys, zs, mani._geometry_sdf, mbmin, mbmax)
+    end
     export_stl(grid, xs, ys, zs, solid_path)
 
-    # Canaux : paint depuis les deux sous-solutions + manifolds
-    ch_grid = fill(1.0f0, size(grid))
+    # Canaux : paint depuis les deux sous-solutions
     sp = sol.problem.spike
     ch = sol.problem.chamber
     if sp isa CoolingSolution
@@ -766,9 +814,6 @@ function render_all(sol::JunctionSolution;
     end
     if ch isa ChamberSolution
         paint_sdf!(ch_grid, xs, ys, zs, ch._channel_sdf, bmin, bmax)
-    end
-    for m in carved_manifolds
-        paint_sdf!(ch_grid, xs, ys, zs, geometry_sdf(m), bmin, bmax)
     end
     export_stl(ch_grid, xs, ys, zs, ch_path)
     println("STL : $ch_path")
@@ -920,11 +965,44 @@ function solve(prob::CoolingProblem; verbose::Bool = true)
     end
 
     # ── Channel sizing ────────────────────────────────────────────────────────
-    fl   = prob.fluid
-    D_m  = prob.channel_d_mm * 1e-3
-    L_m  = Float64(norm(bmax - bmin)) * 1e-3   # rough path length estimate
+    fl  = prob.fluid
+    L_m = Float64(norm(bmax - bmin)) * 1e-3   # rough path length estimate
+
+    # Auto n_channels: use profile_fn (mean circumference) when available
+    n_pre = if prob.auto_n_channels && prob.profile_fn !== nothing
+        zb = prob.z_base !== nothing ? prob.z_base : Float64(bmin[3])
+        zt = prob.z_tip  !== nothing ? prob.z_tip  : Float64(bmax[3])
+        R_mean = mean(prob.profile_fn(z) for z in range(zt, zb; length=50))
+        max(1, floor(Int, 2π * R_mean / (2 * (prob.channel_d_mm > 0 ? prob.channel_d_mm/2 : 1.0) * prob.pitch_factor)))
+    else
+        prob.n_channels
+    end
+
+    Q_ch_est = prob.Q_flow_m3s / max(n_pre, 1)
+    D_m  = if prob.channel_d_mm > 0
+        prob.channel_d_mm * 1e-3
+    else
+        D_dp = channel_diameter_from_dp(Q_ch_est, prob.dp_max_Pa, L_m, fl.ρ, fl.μ)
+        # D_re = max D for Re ≥ Re_min; optimal choice is D_dp (min D → max Re → max h)
+        # warn only if dp forces D > D_re (laminar flow unavoidable at this budget)
+        D_re = prob.Re_min > 0 ? 4 * fl.ρ * Q_ch_est / (π * prob.Re_min * fl.μ) : Inf
+        D_dp > D_re && @warn "Spike: dp budget forces laminar Re; increase dp_max_Pa or n_channels"
+        D_dp
+    end
+
+    # Refine n_channels with actual D_m when auto
+    n_target = if prob.auto_n_channels && prob.profile_fn !== nothing
+        zb = prob.z_base !== nothing ? prob.z_base : Float64(bmin[3])
+        zt = prob.z_tip  !== nothing ? prob.z_tip  : Float64(bmax[3])
+        R_mean = mean(prob.profile_fn(z) for z in range(zt, zb; length=50))
+        r_actual = D_m * 1e3 / 2
+        max(1, floor(Int, 2π * R_mean / (2 * r_actual * prob.pitch_factor)))
+    else
+        prob.n_channels
+    end
+
     d_mm, n_ch, dp, h = _size_cooling_channels(
-        prob.Q_flow_m3s, prob.dp_max_Pa, prob.n_channels,
+        prob.Q_flow_m3s, prob.dp_max_Pa, n_target,
         D_m, fl.ρ, fl.μ, fl.k, fl.Pr, L_m)
 
     verbose && @printf(
@@ -1028,37 +1106,83 @@ function solve(prob::ManifoldProblem; verbose=true)
     carved = topo === :plenum || topo === :annular || topo === :dome
 
     if carved
-        # Trunk tube radius (sized for full flow through the axial tube)
+        # Effective hydraulic length depends on topology:
+        # - :annular  → half circumference of the torus (π·R_ring) — fluid distributes around ring
+        # - :plenum   → trunk length (axial tube feeds a sphere)
+        # - :dome     → trunk length (axial tube feeds a dome)
         L_trunk = Float64(norm(prob.trunk_pos - Vec3(0f0, 0f0,
                       Float32(sum(s[3] for s in raw_sinks) / n)))) * 1e-3
-        r_in  = _size_manifold_pipe(prob.flow_rate_m3s, prob.dp_max_Pa, max(L_trunk, 1e-3), ρ_f, μ_f)
+        L_eff = if topo === :annular
+            R_ring_est = sum(sqrt(s[1]^2 + s[2]^2) for s in raw_sinks) / n * 1e-3   # m
+            π * max(R_ring_est, 1e-3)
+        else
+            max(L_trunk, 1e-3)
+        end
+        r_in  = _size_manifold_pipe(prob.flow_rate_m3s, prob.dp_max_Pa, L_eff, ρ_f, μ_f)
         r_out = Float32(r_in)   # carved topology: no separate wall
 
         # Use base_solid so the collector can overlap channels
         # but is still prevented from breaking through the outer wall.
         up_base = prob.upstream !== nothing ? base_solid(prob.upstream) : nothing
 
+        r_wall = Float32(prob.pipe_wall_t)
+
         if topo === :plenum
             cavity_sdf, branches, pcenter, r_coll = manifold_plenum(prob.trunk_pos, raw_sinks, Float32(r_in);
                                                                      solid_sdf=up_base,
                                                                      wall_margin=prob.wall_margin)
-            all_pts = vcat([prob.trunk_pos, pcenter], raw_sinks)
-            pad     = r_coll + 2f0
+            all_pts   = vcat([prob.trunk_pos, pcenter], raw_sinks)
+            pad       = r_coll + 2f0
+            trunk_seg = (pcenter, prob.trunk_pos)
         elseif topo === :annular
-            cavity_sdf, branches, ring_center, R_ring = manifold_annular(prob.trunk_pos, raw_sinks, Float32(r_in);
-                                                                          solid_sdf=up_base,
-                                                                          wall_margin=prob.wall_margin,
-                                                                          z_ring_offset=prob.z_ring_offset)
-            all_pts = vcat([prob.trunk_pos, ring_center], raw_sinks)
-            pad     = R_ring + r_in + 2f0
+            torus_inner_sdf, trunk_seg_ann, ring_center, R_ring =
+                manifold_annular(prob.trunk_pos, raw_sinks, Float32(r_in);
+                                 solid_sdf=up_base,
+                                 wall_margin=prob.wall_margin,
+                                 z_ring_offset=prob.z_ring_offset)
+            # cavity_sdf = fluid channel (torus inner + trunk inner, already unioned)
+            cavity_sdf = torus_inner_sdf
+            branches   = [trunk_seg_ann]
+            trunk_seg  = trunk_seg_ann
+            all_pts    = vcat([prob.trunk_pos, ring_center], raw_sinks)
+            pad        = R_ring + Float32(r_in) + r_wall + 4f0
         else  # :dome
             cavity_sdf, branches, dcenter, R_dome = manifold_dome(prob.trunk_pos, raw_sinks, Float32(r_in);
                                                                    solid_sdf=up_base,
                                                                    wall_margin=prob.wall_margin)
-            all_pts = vcat([prob.trunk_pos, dcenter], raw_sinks)
-            pad     = R_dome + 2f0
+            all_pts   = vcat([prob.trunk_pos, dcenter], raw_sinks)
+            pad       = R_dome + 2f0
+            trunk_seg = (dcenter, prob.trunk_pos)
         end
         sdf_fn = cavity_sdf
+
+        # Solid walled pipe painted before carving — clipped to exterior of body.
+        # For :annular: union of torus outer shell + trunk capsule, both exterior-clipped.
+        # For :plenum/:dome: just the trunk capsule, exterior-clipped.
+        r_outer_val = Float32(r_in) + r_wall
+        trunk_outer_fn = if topo === :annular
+            let rc=ring_center, R=R_ring, r_o=r_outer_val,
+                A=trunk_seg[1], B=trunk_seg[2], bs=up_base
+                function(p::Vec3)
+                    # Torus outer shell (r = r_in + wall_t)
+                    q = p - rc
+                    d_tor = sqrt((sqrt(q[1]^2 + q[2]^2) - R)^2 + q[3]^2) - r_o
+                    # Trunk outer capsule
+                    d_cap = sdf_capsule(p, A, B, r_o)
+                    # Union of both, clipped to exterior
+                    d_pipe = min(d_tor, d_cap)
+                    bs !== nothing ? max(d_pipe, -bs(p)) : d_pipe
+                end
+            end
+        elseif up_base !== nothing
+            let A=trunk_seg[1], B=trunk_seg[2], r=r_outer_val, bs=up_base
+                p -> max(sdf_capsule(p, A, B, r), -bs(p))
+            end
+        else
+            let A=trunk_seg[1], B=trunk_seg[2], r=r_outer_val
+                p -> sdf_capsule(p, A, B, r)
+            end
+        end
 
     else
         branches = if topo === :star
@@ -1085,6 +1209,7 @@ function solve(prob::ManifoldProblem; verbose=true)
                 d
             end
         end
+        trunk_outer_fn = sdf_fn   # non-carved: sdf_fn is already a hollow pipe wall
 
         all_pts = vcat([prob.trunk_pos], raw_sinks)
         pad     = r_out + 2f0
@@ -1102,7 +1227,7 @@ function solve(prob::ManifoldProblem; verbose=true)
         "ManifoldProblem (%s, :%s) — %d sinks  %d segments  pipe r=%.2f mm\n",
         prob.direction, prob.topology, n, length(branches), r_in)
 
-    ManifoldSolution(prob, Float32(r_in), branches, sdf_fn, bmin, bmax, carved)
+    ManifoldSolution(prob, Float32(r_in), branches, sdf_fn, trunk_outer_fn, bmin, bmax, carved)
 end
 
 # ─────────────────────────────────────────────────────────────
@@ -1247,16 +1372,127 @@ Build the annular combustion chamber geometry and cooling channel paths.
 """
 function solve(prob::ChamberProblem; verbose=true)
     params = size_aerospike(prob.F_N, prob.p_c_Pa; cowl_factor=prob.cowl_factor)
+
+    # ── Wall thickness: Lamé structural sizing — hard constraint ──────────────
+    σ_adm     = prob.σ_y_Pa / prob.safety_factor
+    t_lame    = Float64(params.R_c) * 1e-3 * prob.p_c_Pa / (σ_adm - prob.p_c_Pa / 2) * 1e3  # mm
+    wall_t_mm = max(t_lame, prob.wall_t_min_mm)
+
+    # ── Bartz: hot-gas HTC at throat ──────────────────────────────────────────
+    D_t_m = 2.0 * Float64(params.R_t_eq) / 1000.0
+    h_g, T_aw = bartz_htc(prob.p_c_Pa, D_t_m, prob.c_star,
+                           prob.mu_g, prob.cp_g_gas, prob.Pr_g,
+                           prob.T_c_K, prob.gamma_c)
+    # h_cool_min to keep T_wall ≤ T_wall_max (Newton cooling balance)
+    h_cool_min = h_g * (T_aw - prob.T_wall_max_K) / (prob.T_wall_max_K - prob.T_cool_in_K)
+
+    fl    = prob.fluid
+    L_m   = (Float64(params.L_c) + Float64(params.L_conv)) * 1e-3
+    R_c_m = Float64(params.R_c) / 1000.0
+
+    # Helper: h_cool for n channels of radius r [mm], with max Dean enhancement
+    function _h_cool_max(n::Int, r_ch_mm::Float64)
+        D_ch = 2.0 * r_ch_mm / 1000.0
+        Q_ch = max(prob.Q_flow_m3s, 1e-8) / n
+        v    = Q_ch / (π * (D_ch / 2)^2)
+        Re   = reynolds(v, D_ch, fl.ρ, fl.μ)
+        h0   = gnielinski(Re, fl.Pr, fl.k, D_ch)
+        κ    = curvature_ratio(D_ch, 2.0 * R_c_m)   # tightest helix (st→∞)
+        h0 * coil_nusselt_factor(κ), h0
+    end
+
+    # ── n_ch and r_ch: co-sized from geometry + thermal + dp ──────────────────
+    # Step 1: estimate n_max_geom using wall_t as channel diameter proxy
+    n_max_geom_approx = max(1, floor(Int, π * Float64(params.R_c) / wall_t_mm))
+
+    # Step 2: r_ch from dp budget at n_max_geom (smallest possible r → best h_cool)
+    r_mm = if prob.Q_flow_m3s > 0.0 && prob.dp_max_Pa_ch > 0.0
+        Q_ch_pre = prob.Q_flow_m3s / n_max_geom_approx
+        D_dp = channel_diameter_from_dp(Q_ch_pre, prob.dp_max_Pa_ch, L_m, fl.ρ, fl.μ)
+        D_dp * 1e3 / 2
+    else
+        wall_t_mm / 2.0
+    end
+
+    # Step 3: check channel fits in structural wall
+    if r_mm > wall_t_mm / 2.0
+        error("Chamber: channel r=$(round(r_mm,digits=2)) mm > wall_t/2=$(round(wall_t_mm/2,digits=2)) mm " *
+              "(wall_t=$(round(wall_t_mm,digits=2)) mm from Lamé). " *
+              "Increase dp_max_Pa_ch or reduce Q_flow_m3s.")
+    end
+
+    # Step 4: n_max_geom with actual r_ch (geometric packing)
+    n_max_geom = max(1, floor(Int, 2π * Float64(params.R_c) / (2 * r_mm)))
+
+    # Step 5: n_max_thermal — max n where h_cool(n, r_ch) ≥ h_cool_min (with Dean)
+    # h_cool decreases with n (less flow/channel), so thermal sets an upper bound on n
+    n_max_thermal = if h_cool_min <= 0.0
+        n_max_geom   # no thermal constraint
+    else
+        n_found = 1  # fallback: at least 1 channel
+        for n in n_max_geom:-1:1
+            h_max_n, _ = _h_cool_max(n, r_mm)
+            if h_max_n >= h_cool_min
+                n_found = n
+                break
+            end
+        end
+        if n_found == 1
+            h_max_1, _ = _h_cool_max(1, r_mm)
+            if h_max_1 < h_cool_min
+                @warn "Thermal wall constraint unsatisfiable even with 1 channel: " *
+                      "h_max=$(round(Int,h_max_1)) < h_min=$(round(Int,h_cool_min)) W/(m²K). " *
+                      "Increase Q_flow_m3s or dp_max_Pa_ch."
+            end
+        end
+        n_found
+    end
+
+    n_ch = if prob.n_channels > 0
+        prob.n_channels
+    else
+        min(n_max_geom, n_max_thermal)
+    end
+
+    # ── Recompute r_ch with final n_ch (may be slightly larger) ───────────────
+    if prob.Q_flow_m3s > 0.0 && prob.dp_max_Pa_ch > 0.0
+        Q_ch_final = prob.Q_flow_m3s / n_ch
+        D_dp_final = channel_diameter_from_dp(Q_ch_final, prob.dp_max_Pa_ch, L_m, fl.ρ, fl.μ)
+        r_mm = min(D_dp_final * 1e3 / 2, wall_t_mm / 2.0)
+    end
+
+    # ── Auto spiral_turns: minimum twist to satisfy h_cool ≥ h_cool_min ───────
+    D_ch_m   = 2.0 * r_mm / 1000.0
+    h_max, h_cool_0 = _h_cool_max(n_ch, r_mm)
+    st = if h_cool_min <= 0.0 || h_cool_0 >= h_cool_min
+        0.0
+    elseif h_max < h_cool_min
+        @warn "Thermal wall constraint unsatisfiable: h_max=$(round(Int,h_max)) < h_min=$(round(Int,h_cool_min)) W/(m²K)"
+        20.0
+    else
+        st_lo, st_hi = 1e-3, 20.0
+        for _ in 1:40
+            st_mid = (st_lo + st_hi) / 2.0
+            b      = L_m / (2π * st_mid)
+            R_hx   = (R_c_m^2 + b^2) / R_c_m
+            κ_mid  = curvature_ratio(D_ch_m, 2.0 * R_hx)
+            h_cool_0 * coil_nusselt_factor(κ_mid) >= h_cool_min ? (st_hi = st_mid) : (st_lo = st_mid)
+        end
+        st_hi
+    end
+    verbose && @printf("  n_ch=%d (geom≤%d, thermal≤%d)  r=%.3fmm  wall_t=%.2fmm  spiral=%.2f\n",
+                       n_ch, n_max_geom, n_max_thermal, r_mm, wall_t_mm, st)
+    verbose && @printf("  Bartz: h_g=%.0f  T_aw=%.0fK  h_cool_0=%.0f  h_cool_min=%.0f  h_max=%.0f W/m²K\n",
+                       h_g, T_aw, h_cool_0, max(h_cool_min,0.0), h_max)
+
     ch = chamber_setup(params;
-        n_channels        = prob.n_channels,
-        channel_r_mm      = prob.channel_r_mm,
-        min_wall_mm       = prob.min_wall_mm,
+        n_channels        = n_ch,
+        wall_t_mm         = wall_t_mm,
+        channel_r_mm      = r_mm,
         cps_wall_t_mm     = prob.cps_wall_t_mm,
         R_max_ratio       = prob.R_max_ratio,
-        spiral_turns      = prob.spiral_turns,
+        spiral_turns      = st,
         n_pts             = prob.n_pts,
-        σ_y_Pa            = prob.σ_y_Pa,
-        safety_factor     = prob.safety_factor,
         z_exit_offset_mm  = prob.z_exit_offset_mm,
         z_entry_offset_mm = prob.z_entry_offset_mm)
 
@@ -1388,8 +1624,9 @@ function render_all(sol::CoolingSolution;
     for mani in carved_manifolds
         mani.carved || continue
         (mbmin, mbmax) = bbox(mani)
-        carve_sdf!(grid,    xs, ys, zs, mani._geometry_sdf, mbmin, mbmax)
-        paint_sdf!(ch_grid, xs, ys, zs, mani._geometry_sdf, mbmin, mbmax)
+        paint_sdf!(grid,    xs, ys, zs, mani._trunk_outer_sdf, mbmin, mbmax)
+        carve_sdf!(grid,    xs, ys, zs, mani._geometry_sdf,    mbmin, mbmax)
+        paint_sdf!(ch_grid, xs, ys, zs, mani._geometry_sdf,    mbmin, mbmax)
     end
 
     if infill !== nothing
@@ -1454,8 +1691,9 @@ function render_all(sol::ChamberSolution;
     for mani in carved_manifolds
         mani.carved || continue
         (mbmin, mbmax) = bbox(mani)
-        carve_sdf!(grid,    xs, ys, zs, mani._geometry_sdf, mbmin, mbmax)
-        paint_sdf!(ch_grid, xs, ys, zs, mani._geometry_sdf, mbmin, mbmax)
+        paint_sdf!(grid,    xs, ys, zs, mani._trunk_outer_sdf, mbmin, mbmax)
+        carve_sdf!(grid,    xs, ys, zs, mani._geometry_sdf,    mbmin, mbmax)
+        paint_sdf!(ch_grid, xs, ys, zs, mani._geometry_sdf,    mbmin, mbmax)
     end
 
     if infill !== nothing

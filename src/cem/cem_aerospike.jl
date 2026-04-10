@@ -328,49 +328,43 @@ Geometry (z shared with spike):
   z = L_conv        : end of convergent section (inner r = R_c)
   z = L_c + L_conv  : injector face (cylindrical section end)
 
-Wall thickness is the maximum of the Lamé pressure sizing and the channel
-packaging requirement: `min_wall + 2·r_ch + min_wall`.  Channel depth is
-auto-computed as `min_wall + r_ch` so channels are centred in the wall.
+Wall thickness is driven by Lamé structural sizing (pressure vessel) — the outer surface
+is smooth and purely structural.  Channel radius fills half the wall: `r_ch = wall_t / 2`,
+channels centred at `cd = r_ch` from the hot face.
 
 # Keyword arguments
-- `n_channels`   : number of cooling channels (default 24)
-- `channel_r_mm` : channel radius [mm] (default 0.8)
-- `min_wall_mm`  : minimum solid wall on each side of a channel [mm] (default 0.6)
-- `spiral_turns` : total angular twist from injector to throat (default 0.5)
-- `n_pts`        : path resolution (default 80)
-- `σ_y_Pa`       : yield stress [Pa] (default 550e6 — Inconel 718)
-- `safety_factor`: structural safety factor (default 1.5)
+- `n_channels`    : number of cooling channels (default 48)
+- `wall_t_min_mm` : minimum wall thickness floor [mm] (default 2.0)
+- `cps_wall_t_mm` : CPS forced-solid wall [mm] passed to carve_channels_cps! (default 0.3)
+- `spiral_turns`  : total angular twist from injector to throat (default 0.5)
+- `n_pts`         : path resolution (default 80)
+- `σ_y_Pa`        : yield stress [Pa] (default 550e6 — Inconel 718)
+- `safety_factor` : structural safety factor (default 1.5)
 """
 function chamber_setup(params;
                        n_channels::Int           = 48,
-                       channel_r_mm::Float64     = 1.5,
-                       min_wall_mm::Float64      = 0.3,
+                       wall_t_mm::Float64        = 2.0,   # pre-computed by solve() from physics
+                       channel_r_mm::Float64     = 0.0,   # pre-computed by solve(); 0 = wall_t/2
                        cps_wall_t_mm::Float64    = 0.3,
                        R_max_ratio::Float64      = 1.5,
                        spiral_turns::Float64     = 0.5,
                        n_pts::Int                = 80,
-                       σ_y_Pa::Float64           = 550e6,
-                       safety_factor::Float64    = 1.5,
                        z_exit_offset_mm::Float64 = 1.0,
                        z_entry_offset_mm::Float64= 1.0)
 
     L_conv   = Float32(params.L_conv)
     R_cowl_t = Float32(params.R_cowl_t)
     R_c      = Float32(params.R_c)
-    p_c      = params.p_c
     A_t      = Float64(params.A_t)           # m²
     L_star   = 1.2                           # m (caractéristique LOX/RP-1)
 
     z_throat = 0f0
 
-    # ── Wall thickness ─────────────────────────────────────────────────────────
-    σ_adm  = σ_y_Pa / safety_factor
-    t_lame = Float64(R_c) * 1e-3 * p_c / (σ_adm - p_c / 2) * 1e3   # mm
-    t_ch   = 2 * min_wall_mm + 2 * channel_r_mm + cps_wall_t_mm
-    wall_t = Float32(max(t_lame, t_ch))
+    wall_t = Float32(wall_t_mm)
 
-    cr = Float32(channel_r_mm)
-    cd = wall_t - cr
+    # r_ch from physics (passed in), centred at mid-wall
+    cr = Float32(channel_r_mm > 0.0 ? channel_r_mm : wall_t_mm / 2.0)
+    cd = wall_t / 2f0   # depth from hot face = wall_t/2 → channel centred in wall
 
     # ── Profil intérieur paramétrique ─────────────────────────────────────────
     # Profil en cosinus de R_cowl_t (z=0) → R_max (z=z_fond).

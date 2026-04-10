@@ -160,6 +160,37 @@ Minimum number of parallel tubes to achieve total heat duty `Q_W`.
 min_tubes(Q_W, Q_per_tube) = max(1, Int(ceil(Q_W / Q_per_tube)))
 
 """
+    channel_diameter_from_dp(Q_ch_m3s, dp_max_Pa, L_m, ρ, μ;
+                              D_lo=1e-4, D_hi=2e-2, tol=1e-7) → D [m]
+
+Invert Darcy-Weisbach + Blasius to find the minimum channel diameter such
+that the pressure drop for a single channel with flow rate `Q_ch_m3s` and
+length `L_m` does not exceed `dp_max_Pa`.
+
+Uses bisection (50 iterations, converges to `tol` m ≈ 0.1 µm).
+"""
+function channel_diameter_from_dp(Q_ch_m3s, dp_max_Pa, L_m, ρ, μ;
+                                   D_lo=1e-4, D_hi=2e-2, tol=1e-7)
+    function dp_for_D(D)
+        v  = Q_ch_m3s / (π * (D / 2)^2)
+        Re = ρ * v * D / μ
+        f  = Re > 2300 ? 0.316 * Re^(-0.25) : 64 / max(Re, 1.0)
+        f * (L_m / D) * (ρ * v^2 / 2)
+    end
+    # Ensure bounds bracket the root
+    dp_lo = dp_for_D(D_lo)
+    dp_hi = dp_for_D(D_hi)
+    dp_lo <= dp_max_Pa && return D_lo   # even smallest D is under budget
+    dp_hi >= dp_max_Pa && return D_hi   # even largest D exceeds budget
+    for _ in 1:50
+        D_mid = (D_lo + D_hi) / 2
+        D_hi - D_lo < tol && break
+        dp_for_D(D_mid) > dp_max_Pa ? (D_lo = D_mid) : (D_hi = D_mid)
+    end
+    (D_lo + D_hi) / 2
+end
+
+"""
     pipe_sizing(flow_m3s, dp_max_Pa, L, f::FluidProps;
                 D_i=4e-3, dT_lm=40.0, heating=true) → NamedTuple
 

@@ -7,7 +7,7 @@
 #    demo_junction_assemble()  # 3. combine les 2 grilles → STL final
 # ============================================================
 
-using GaSdf
+@isdefined(GaSdf) || eval(:(using GaSdf))
 using Printf
 using Serialization
 
@@ -66,7 +66,6 @@ function demo_junction_spike(;
         2e-5, 293.0, 50_000.0, geo.spike_hot;
         solid            = geo.spike_sdf,
         channel_depth_mm = 2.0,
-        channel_d_mm     = 1.0,
         fluid            = LOX,
         n_channels       = 12,
         entry_zone       = entry_fn,
@@ -82,7 +81,7 @@ function demo_junction_spike(;
     trunk_out = Vec3(0f0, 0f0, Float32(h_base + 2f0))
     mani_out  = solve(ManifoldProblem(:collect, 2e-5, trunk_out, cool_sol;
                       topology=:dome, dp_max_Pa=dp_max_Pa, upstream=cool_sol))
-    trunk_in  = Vec3(0f0, 0f0, Float32(h_base + 4f0))
+    trunk_in  = Vec3(0f0, 2f0, Float32(h_base + 4f0))
     mani_in   = solve(ManifoldProblem(:distribute, 2e-5, trunk_in, cool_sol;
                       topology=:annular, dp_max_Pa=dp_max_Pa, upstream=mani_out))
 
@@ -95,14 +94,16 @@ function demo_junction_spike(;
     grid, xs, ys, zs = voxelize(cool_sol._solid_sdf, bmin, bmax, res)
 
     # Étape 2 : creuser les canaux (spike — 12 canaux espacés, pas besoin de CPS)
-    ch_grid = fill(1.0f0, size(grid))
+    ch_grid       = fill(1.0f0, size(grid))
     carve_channels!(grid, ch_grid, xs, ys, zs, cool_sol.paths, cr)
+    ch_grid_only  = copy(ch_grid)   # canaux seuls, sans manifolds — pour l'assemblage
 
-    # Étape 3 : manifolds
+    # Étape 3 : manifolds (trunk solide + cavité/anneau CPS creusés)
     for m in [mani_in, mani_out]
         (mbmin, mbmax) = bbox(m)
-        carve_sdf!(grid,    xs, ys, zs, geometry_sdf(m), mbmin, mbmax)
-        paint_sdf!(ch_grid, xs, ys, zs, geometry_sdf(m), mbmin, mbmax)
+        paint_sdf!(grid,    xs, ys, zs, trunk_outer_sdf(m), mbmin, mbmax)
+        carve_sdf!(grid,    xs, ys, zs, geometry_sdf(m),    mbmin, mbmax)
+        paint_sdf!(ch_grid, xs, ys, zs, geometry_sdf(m),    mbmin, mbmax)
     end
 
     # Étape 4 (optionnelle) : infill gyroid dans le cœur du spike
@@ -119,6 +120,7 @@ function demo_junction_spike(;
     mkpath(OUTPUT_DIR_J)
     save_voxel_grid(joinpath(OUTPUT_DIR_J, "$(prefix)_solid.jls"), grid, xs, ys, zs)
     save_voxel_grid(joinpath(OUTPUT_DIR_J, "$(prefix)_channels.jls"), ch_grid, xs, ys, zs)
+    save_voxel_grid(joinpath(OUTPUT_DIR_J, "$(prefix)_channels_only.jls"), ch_grid_only, xs, ys, zs)
 
     return cool_sol, mani_in, mani_out
 end
@@ -137,25 +139,23 @@ function demo_junction_chamber(;
         F_N               = 10_000.0,
         p_c               = 5e6,
         cowl_factor       = 1.5,
-        n_channels        = 48,
-        channel_r_mm      = 1.2,
-        min_wall_mm       = 0.3,
-        cps_wall_t_mm     = 0.3,
-        spiral_turns      = 0.5,
+        n_channels        = nothing,
+        Q_flow_m3s        = 6e-5,
+        dp_max_Pa_ch      = 50_000.0,
+        wall_t_min_mm     = 2.0,
         z_entry_offset_mm = 15.0,  # mm depuis z_top — réserver place aux injecteurs
         z_exit_offset_mm  = 1.0,
-        resolution        = 0.5,
+        resolution        = 0.35,
         dp_max_Pa         = 20_000.0,
         prefix            = "junction_chamber")
 
     res    = Float32(resolution)
     ch_sol = solve(ChamberProblem(Float64(F_N), Float64(p_c);
-                                  cowl_factor   = cowl_factor,
-                                  n_channels    = n_channels,
-                                  channel_r_mm  = channel_r_mm,
-                                  min_wall_mm   = min_wall_mm,
-                                  cps_wall_t_mm     = cps_wall_t_mm,
-                                  spiral_turns      = spiral_turns,
+                                  cowl_factor       = cowl_factor,
+                                  n_channels        = n_channels,
+                                  Q_flow_m3s        = Q_flow_m3s,
+                                  dp_max_Pa_ch      = dp_max_Pa_ch,
+                                  wall_t_min_mm     = wall_t_min_mm,
                                   z_entry_offset_mm = z_entry_offset_mm,
                                   z_exit_offset_mm  = z_exit_offset_mm))
     p      = physics(ch_sol)
@@ -185,11 +185,12 @@ function demo_junction_chamber(;
     carve_channels!(grid, ch_grid, xs, ys, zs, entry_caps, cr)
     carve_channels!(grid, ch_grid, xs, ys, zs, exit_caps,  cr)
 
-    # Étape 3 : manifolds
+    # Étape 3 : manifolds (trunk solide + anneau CPS creusé)
     for m in [mani_distrib, mani_collect]
         (mbmin, mbmax) = bbox(m)
-        carve_sdf!(grid,    xs, ys, zs, geometry_sdf(m), mbmin, mbmax)
-        paint_sdf!(ch_grid, xs, ys, zs, geometry_sdf(m), mbmin, mbmax)
+        paint_sdf!(grid,    xs, ys, zs, trunk_outer_sdf(m), mbmin, mbmax)
+        carve_sdf!(grid,    xs, ys, zs, geometry_sdf(m),    mbmin, mbmax)
+        paint_sdf!(ch_grid, xs, ys, zs, geometry_sdf(m),    mbmin, mbmax)
     end
 
     mkpath(OUTPUT_DIR_J)
@@ -220,17 +221,19 @@ function demo_junction_assemble(;
         spike_r_scale  = 1.0,   # — agrandit le spike radialement (compense l'aire de gorge)
         post_radius_mm = 0.0)   # mm — fût central reliant base spike → fond de chambre (0 = désactivé)
 
-    sp_solid_path = joinpath(OUTPUT_DIR_J, "$(spike_prefix)_solid.jls")
-    sp_ch_path    = joinpath(OUTPUT_DIR_J, "$(spike_prefix)_channels.jls")
-    ch_solid_path = joinpath(OUTPUT_DIR_J, "$(chamber_prefix)_solid.jls")
-    ch_ch_path    = joinpath(OUTPUT_DIR_J, "$(chamber_prefix)_channels.jls")
+    sp_solid_path    = joinpath(OUTPUT_DIR_J, "$(spike_prefix)_solid.jls")
+    sp_ch_path       = joinpath(OUTPUT_DIR_J, "$(spike_prefix)_channels.jls")
+    sp_chonly_path   = joinpath(OUTPUT_DIR_J, "$(spike_prefix)_channels_only.jls")
+    ch_solid_path    = joinpath(OUTPUT_DIR_J, "$(chamber_prefix)_solid.jls")
+    ch_ch_path       = joinpath(OUTPUT_DIR_J, "$(chamber_prefix)_channels.jls")
 
-    for f in [sp_solid_path, sp_ch_path, ch_solid_path, ch_ch_path]
+    for f in [sp_solid_path, sp_ch_path, sp_chonly_path, ch_solid_path, ch_ch_path]
         isfile(f) || error("Fichier manquant : $f\nLancer demo_junction_spike() et demo_junction_chamber() d'abord.")
     end
 
     g_sp, xs_sp, ys_sp, zs_sp = load_voxel_grid(sp_solid_path)
     g_ch_sp, _, _, _           = load_voxel_grid(sp_ch_path)
+    g_ch_sp_only, _, _, _      = load_voxel_grid(sp_chonly_path)
     g_ch, xs_ch, ys_ch, zs_ch = load_voxel_grid(ch_solid_path)
     g_ch_ch, _, _, _           = load_voxel_grid(ch_ch_path)
 
@@ -282,15 +285,15 @@ function demo_junction_assemble(;
 
     # Re-échantillonne spike dans la grille commune
     g_sp_r    = resample(g_sp,    xs_sp, ys_sp, zs_sp, xs, ys, zs)
-    g_ch_sp_r = resample(g_ch_sp, xs_sp, ys_sp, zs_sp, xs, ys, zs)
+    g_ch_sp_r      = resample(g_ch_sp,      xs_sp, ys_sp, zs_sp, xs, ys, zs)
+    g_ch_sp_only_r = resample(g_ch_sp_only, xs_sp, ys_sp, zs_sp, xs, ys, zs)
 
     # ── Union voxel ───────────────────────────────────────────────────────────
     solid_grid = min.(g_sp_r, g_ch_r)            # union des deux solides
     ch_grid    = min.(g_ch_sp_r, g_ch_ch_r)      # union des canaux des deux pièces
 
-    # Restaurer les canaux du spike effacés par le solide chambre (zone dôme ≈ fond de chambre)
-    # N.B. : on utilise g_ch_sp_r (canaux spike seuls, bien séparés), PAS ch_grid (canaux chambre
-    # denses qui se chevauchent — les marquer vides ici efface les murs entre canaux).
+    # Restaurer les cavités spike effacées par le solide chambre :
+    # canaux + manifolds (les trunks traversent physiquement le fond de chambre → trous intentionnels)
     solid_grid[g_ch_sp_r .< 0] .= 1.0f0
 
     # ── Fût central spike → fond de chambre ───────────────────────────────────

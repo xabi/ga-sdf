@@ -62,9 +62,9 @@ Gains accessibles par ordre de facilité :
 
 Objectif : réduire les paramètres manuels de chaque Problem en les dérivant des données physiques.
 
-- [ ] **`channel_r_mm`** — déduire de `dp_max`, `Q_flow`, `L_channel` via Dittus-Boelter inversé (déjà faisable avec `turbulent_flow.jl`)
-- [ ] **`n_channels`** — déduire de `surface_area / (2πr × pitch_factor)` plutôt que valeur fixe
-- [ ] **`spiral_turns`** dans `chamber_setup` — optimiser via résistance hydraulique minimale plutôt que valeur arbitraire
+- [x] **`channel_r_mm`** — déduit de Lamé (wall_t structural) + dp budget ; paroi lisse et purement structurale
+- [x] **`n_channels`** — déduit de min(contrainte géométrique, contrainte thermique Bartz+Dean)
+- [x] **`spiral_turns`** dans `chamber_setup` — bisection sur Dean vortex pour satisfaire h_cool_min (Bartz)
 - [ ] **`manifold_radius`** — dimensionner automatiquement pour que dp_manifold ≤ x% dp_total (actuellement fixé à la main)
 - [ ] Étude systématique : passer en revue chaque `Problem` du framework et identifier tous les paramètres dérivables physiquement
 
