@@ -229,15 +229,19 @@ function manifold_annular(trunk::Vec3, sinks::Vector{Vec3}, r_tube::Float32;
     trunk_end   = ring_entry + L_trunk * tangent_dir
 
     # Torus fluid-channel SDF (inner: r_tube)
+    # Three components: torus ring + tangential trunk exit + axial approach from trunk
     torus_inner_sdf = let rc=ring_center, R=R_ring, r=r_tube,
-                          re=ring_entry, te=trunk_end
+                          re=ring_entry, te=trunk_end, tr=trunk
         function(p::Vec3)
             q      = p - rc
             d_ring = sqrt((sqrt(q[1]^2 + q[2]^2) - R)^2 + q[3]^2) - r
+            # Tangential exit (from ring_entry outward)
             ab     = te - re;  ab2 = dot(ab, ab)
             t_c    = ab2 > 1f-12 ? clamp(dot(p - re, ab) / ab2, 0f0, 1f0) : 0f0
             d_tr   = norm(p - re - t_c * ab) - r
-            min(d_ring, d_tr)
+            # Axial approach: capsule from trunk position to ring_entry
+            d_ax   = sdf_capsule(p, tr, re, r)
+            min(d_ring, d_tr, d_ax)
         end
     end
 

@@ -1166,15 +1166,17 @@ function solve(prob::ManifoldProblem; verbose=true)
         r_outer_val = Float32(r_in) + r_wall
         trunk_outer_fn = if topo === :annular
             let rc=ring_center, R=R_ring, r_o=r_outer_val,
-                A=trunk_seg[1], B=trunk_seg[2], bs=up_base
+                A=trunk_seg[1], B=trunk_seg[2], bs=up_base, tp=prob.trunk_pos
                 function(p::Vec3)
                     # Torus outer shell (r = r_in + wall_t)
                     q = p - rc
                     d_tor = sqrt((sqrt(q[1]^2 + q[2]^2) - R)^2 + q[3]^2) - r_o
-                    # Trunk outer capsule
+                    # Tangential trunk exit capsule
                     d_cap = sdf_capsule(p, A, B, r_o)
-                    # Union of both, clipped to exterior
-                    d_pipe = min(d_tor, d_cap)
+                    # Axial approach: capsule from trunk_pos to ring_entry (A)
+                    d_ax  = sdf_capsule(p, tp, A, r_o)
+                    # Union of all three, clipped to exterior
+                    d_pipe = min(d_tor, d_cap, d_ax)
                     bs !== nothing ? max(d_pipe, -bs(p)) : d_pipe
                 end
             end
@@ -1483,9 +1485,9 @@ function solve(prob::ChamberProblem; verbose=true)
         0.0
     elseif h_max < h_cool_min
         @warn "Thermal wall constraint unsatisfiable: h_max=$(round(Int,h_max)) < h_min=$(round(Int,h_cool_min)) W/(m²K)"
-        20.0
+        1.0
     else
-        st_lo, st_hi = 1e-3, 20.0
+        st_lo, st_hi = 1e-3, 1.0
         for _ in 1:40
             st_mid = (st_lo + st_hi) / 2.0
             b_hx   = L_m / (2π * st_mid)
@@ -1518,7 +1520,36 @@ function solve(prob::ChamberProblem; verbose=true)
         z_entry_offset_mm = prob.z_entry_offset_mm)
 
     cr     = Float32(ch.channel_r_mm)
-    ch_sdf = channels_sdf(ch.cooling_paths, cr)
+    # Analytic channel SDF: untwist helix → repeat_radial → profile in (tangential, radial)
+    # Tidal locking: hw=tangential (a_ch/2), hh=radial (b_ch/2), naturally aligned
+    ch_sdf = let
+        ze    = ch.cooling_paths[1][1][3]          # z_entry (injector side)
+        zx    = Float32(ch.z_exit)
+        Lch   = ze - zx
+        stf   = Float32(st)
+        nch   = n_ch
+        zpts  = ch.z_pts
+        rin   = ch.r_inner
+        zt    = Float32(ch.z_throat)
+        cdf   = Float32(cr)
+        hw    = AR > 1.0 ? Float32(a_ch) / 2f0 : cdf
+        hh    = AR > 1.0 ? Float32(b_ch) / 2f0 : cdf
+        prof  = profile_rounded_rect(hw, hh, min(hw, hh) * 0.25f0)
+        plane = Bivec3(1f0, 0f0, 0f0)
+        function(p::Vec3)
+            z  = p[3]
+            s  = clamp((ze - z) / Lch, 0f0, 1f0)
+            # Untwist helix then fold angle to nearest channel (centered fold)
+            Ru = make_rotor(plane, -2f0 * Float32(π) * stf * s)
+            pu = apply_rotor(Ru, p)
+            rq = sqrt(pu[1]^2 + pu[2]^2)
+            θ  = atan(pu[2], pu[1])
+            Δφ = 2f0 * Float32(π) / nch
+            dθ = mod(θ + Δφ * 0.5f0, Δφ) - Δφ * 0.5f0   # ∈ [-Δφ/2, +Δφ/2]
+            Rw = _interp_linear(clamp(z, zt, ze), zpts, rin) + hh  # flush hot wall
+            prof(rq * dθ, rq - Rw)   # (tangential arc, radial)
+        end
+    end
 
     # path[1] = z_entry (near injector), path[end] = z_exit (near bec/throat).
     # Physical flow: fluid enters at bec → path[end]; exits at injector → path[1].
@@ -1708,17 +1739,9 @@ function render_all(sol::ChamberSolution;
                         vcat(sol._ports_entry, sol._ports_exit))
 
     connectors = port_connectors(free_ports, sol._geometry_sdf, sol.channel_radius_mm)
-    p = sol.params
-    if p.channel_aspect_ratio > 1f0
-        hw = Float32(p.channel_width_mm)  / 2f0
-        hh = Float32(p.channel_height_mm) / 2f0
-        carve_channels_cps!(grid, ch_grid, xs, ys, zs, sol.cooling_paths, hw, hh; wall_t=wt)
-        carve_channels!(grid, ch_grid, xs, ys, zs, connectors, sol.channel_radius_mm)
-    else
-        carve_channels_cps!(grid, ch_grid, xs, ys, zs, sol.cooling_paths, sol.channel_radius_mm;
-                            wall_t=wt)
-        carve_channels!(grid, ch_grid, xs, ys, zs, connectors, sol.channel_radius_mm)
-    end
+    carve_sdf!(grid,    xs, ys, zs, sol._channel_sdf, bmin, bmax)
+    paint_sdf!(ch_grid, xs, ys, zs, sol._channel_sdf, bmin, bmax)
+    carve_channels!(grid, ch_grid, xs, ys, zs, connectors, sol.channel_radius_mm)
 
     for mani in carved_manifolds
         mani.carved || continue
