@@ -11,10 +11,10 @@
   # env.GREET = "devenv";
 
   # https://devenv.sh/packages/
-  # packages = [ pkgs.git ];
+  packages = [ pkgs.meshlab ];
 
   # https://devenv.sh/languages/
-  languages.julia.enable = true;
+  languages.julia.enable = !pkgs.stdenv.isDarwin;
   languages.python = {
     enable = true;
     uv = {
