@@ -353,7 +353,7 @@ function _carve_path_cpu!(solid_grid::Array{Float32,3}, xs, ys, zs,
         length(path) < 2 && continue
         F = Frames(path; up=up, fixed_up=fixed_up)
         for M in F.motors
-            c = M.t
+            c = motor_origin(M)
             ci = clamp(round(Int, (c[1] - xs[1]) / dx) + 1, 1, nx)
             cj = clamp(round(Int, (c[2] - ys[1]) / dy) + 1, 1, ny)
             ck = clamp(round(Int, (c[3] - zs[1]) / dz) + 1, 1, nz)
@@ -400,7 +400,7 @@ function paint_path!(grid::Array{Float32,3}, xs, ys, zs,
         length(path) < 2 && continue
         F = Frames(path; up=up, fixed_up=fixed_up)
         for M in F.motors
-            c = M.t
+            c = motor_origin(M)
             ci = clamp(round(Int, (c[1] - xs[1]) / dx) + 1, 1, nx)
             cj = clamp(round(Int, (c[2] - ys[1]) / dy) + 1, 1, ny)
             ck = clamp(round(Int, (c[3] - zs[1]) / dz) + 1, 1, nz)
