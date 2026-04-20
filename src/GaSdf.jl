@@ -1,6 +1,9 @@
 module GaSdf
 
 using LinearAlgebra
+@static if Sys.isapple()
+    using AppleAccelerate
+end
 using StaticArrays
 using SparseArrays
 using LinearSolve
@@ -65,6 +68,7 @@ export InfillProblem, InfillSolution
 export HeatExchangerProblem, HeatExchangerSolution
 export TopOptProblem, TopOptSolution, RectDomain
 export ChamberProblem, ChamberSolution
+export SpikeCoolingProblem
 export JunctionProblem, JunctionSolution
 export ThermalProblem, ThermalSolution
 export ChainSolution, solve_chain
@@ -152,6 +156,7 @@ export apply_infill!, export_stl
 # CEM presets
 export WATER_60C, LOX, RP1, LH2
 export INCONEL718, STEEL316L, AL6061
+export LOX_RP1, LOX_LH2, LOX_CH4
 
 # CEM Heat Exchanger
 export render_hx, render_hx_channels

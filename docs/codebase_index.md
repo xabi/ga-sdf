@@ -131,7 +131,7 @@
 - `manifold_star(trunk, sinks)` — segments directs tronc→chaque puits
 - `manifold_mst(trunk, sinks)` — arbre couvrant minimal (Prim)
 - `manifold_plenum(trunk, sinks, r_tube; solid_sdf, wall_margin)` — collecteur sphérique + tube axial → `(sdf_fn, segments, center, r_coll)`
-- `manifold_annular(trunk, sinks, r_tube; solid_sdf, wall_margin)` — collecteur toroïdal → `(sdf_fn, segments, ring_center, R_ring)`
+- `manifold_annular(trunk, sinks, r_tube; solid_sdf, wall_margin)` — collecteur toroïdal, R_ring = rayon moyen des ports (rétréci si hors solide) → `(sdf_fn, segments, ring_center, R_ring)`
 - `manifold_dome(trunk, sinks, r_tube; solid_sdf, wall_margin, e1, e2, aspect)` — collecteur superellipsoïde aplati → `(sdf_fn, segments, center, R_dome)`
 
 ---
@@ -195,6 +195,23 @@
 ### Protocole CEMSolution
 Toute solution implémente : `geometry_sdf`, `remaining_solid`, `base_solid`, `bbox`, `entry_sdf`, `exit_sdf`, `port_positions`, `channel_radius`, `physics`
 
+### Presets matériaux et propergols
+
+**Matériaux structurels** (NamedTuple : `name`, `λ_W_mK`, `σ_y_MPa`)
+- `INCONEL718` — superalliage Ni (λ=11, σ_y=1034)
+- `STEEL316L` — inox (λ=16, σ_y=290)
+- `AL6061` — aluminium (λ=167, σ_y=276)
+
+**Fluides coolant** (FluidProps via `fluid(:key)`)
+- `WATER_60C`, `LOX`, `RP1`, `LH2` — pré-exportés
+
+**Gaz de combustion** (NamedTuple : `name`, `gamma`, `T_c_K`, `M_mol`, `mu_g`, `cp_g`, `Pr_g`, `c_star`)
+- `LOX_RP1` — LOX/RP-1 typique (γ=1.22, T_c=3500K, c*=1750m/s)
+- `LOX_LH2` — LOX/LH₂ typique (γ=1.26, T_c=3550K, c*=2360m/s)
+- `LOX_CH4` — LOX/CH₄ typique (γ=1.19, T_c=3600K, c*=1850m/s)
+
+Utilisation : `SpikeProblem(F, p_c; combustion=LOX_CH4)` — les 6 champs gaz sont déduits du preset, surchargeables individuellement.
+
 ### Problems / Solutions
 
 | Problem | Solution | Résout |
@@ -207,6 +224,7 @@ Toute solution implémente : `geometry_sdf`, `remaining_solid`, `base_solid`, `b
 | `TopOptProblem(upstream, params, setup_fn; resolution_mm, passive_void_sdf, ...)` | `TopOptSolution` | Optimisation topologique dans la chaîne CEM |
 | `HeatExchangerProblem(Q_W, fluid_hot, ..., fluid_cold, ...; solid, entry_sdf, exit_sdf, r_lobe, n_layers, ...)` | `HeatExchangerSolution` | Échangeur bifluide figure-8, ε-NTU |
 | `ChamberProblem(F_N, p_c; wall_t_min_mm, cps_wall_t_mm, Q_flow_m3s, dp_max_Pa_ch, T_wall_max_K, T_c_K, ...)` | `ChamberSolution` | Chambre de combustion annulaire : wall_t Lamé, r_ch dp, n_ch thermal+géom, spiral Dean |
+| `SpikeCoolingProblem(F_N, p_c; cowl_factor, Q_flow_m3s, dp_max_Pa, T_wall_max_K, fluid, ...)` | `CoolingSolution` | NLP Ipopt (n, r, d) pour spike : Bartz + Dittus-Boelter droit, délègue à CoolingProblem |
 
 ### Rendu
 - `render(sol; output, resolution, use_gpu)` — voxélise + STL
@@ -216,7 +234,7 @@ Toute solution implémente : `geometry_sdf`, `remaining_solid`, `base_solid`, `b
 ### Helpers internes notables (cem_framework.jl)
 - `channels_sdf(paths, profile_fn; fixed_up)` — SDF union de tous les canaux d'un chemin
 - `_size_cooling_channels(Q_flow, dp_max, n_ch, D, fluid, L)` → `(d_mm, n_ch, dp, h)`
-- `_size_manifold_pipe(Q, dp_max, L, fluid)` → `r_in [mm]`
+- `_size_manifold_pipe(Q, dp_max, L, fluid)` → `r_in [mm]` — NLP Ipopt, résultat borné par `max(r_nlp, r_channel)` dans `solve(ManifoldProblem)`
 
 ---
 

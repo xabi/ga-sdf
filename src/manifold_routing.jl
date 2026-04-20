@@ -200,7 +200,8 @@ function manifold_annular(trunk::Vec3, sinks::Vector{Vec3}, r_tube::Float32;
     z_mean      = Float32(sum(s[3] for s in sinks) / length(sinks)) + z_ring_offset
     ring_center = Vec3(0f0, 0f0, z_mean)
 
-    # Major radius: push ring to outer surface if solid_sdf available
+    # Major radius: at port average radius (where channels actually are).
+    # If solid_sdf shows R_geom is outside the body, shrink inward.
     R_geom = Float32(sum(sqrt(s[1]^2 + s[2]^2) for s in sinks) / length(sinks))
 
     R_ring = if solid_sdf !== nothing
@@ -208,13 +209,17 @@ function manifold_annular(trunk::Vec3, sinks::Vector{Vec3}, r_tube::Float32;
         trunk_xy_n = norm(trunk_xy)
         probe_dir  = trunk_xy_n > 1f-6 ? trunk_xy / trunk_xy_n : Vec3(1f0, 0f0, 0f0)
         probe_pt   = r -> solid_sdf(ring_center + Vec3(r * probe_dir[1], r * probe_dir[2], 0f0))
-        R_lo, R_hi = R_geom, R_geom + r_tube * 4f0
-        probe_pt(R_lo) > 0f0 && (R_lo = R_geom * 0.5f0)
-        for _ in 1:12
-            R_mid = (R_lo + R_hi) / 2f0
-            probe_pt(R_mid) < 0f0 ? (R_lo = R_mid) : (R_hi = R_mid)
+        if probe_pt(R_geom) < 0f0
+            R_geom   # already inside solid — use it
+        else
+            # Shrink inward until inside
+            R_lo, R_hi = r_tube, R_geom
+            for _ in 1:12
+                R_mid = (R_lo + R_hi) / 2f0
+                probe_pt(R_mid) < 0f0 ? (R_lo = R_mid) : (R_hi = R_mid)
+            end
+            R_lo
         end
-        R_lo
     else
         R_geom
     end
@@ -229,9 +234,9 @@ function manifold_annular(trunk::Vec3, sinks::Vector{Vec3}, r_tube::Float32;
     trunk_end   = ring_entry + L_trunk * tangent_dir
 
     # Torus fluid-channel SDF (inner: r_tube)
-    # Three components: torus ring + tangential trunk exit + axial approach from trunk
+    # Two components: torus ring + tangential trunk exit
     torus_inner_sdf = let rc=ring_center, R=R_ring, r=r_tube,
-                          re=ring_entry, te=trunk_end, tr=trunk
+                          re=ring_entry, te=trunk_end
         function(p::Vec3)
             q      = p - rc
             d_ring = sqrt((sqrt(q[1]^2 + q[2]^2) - R)^2 + q[3]^2) - r
@@ -239,9 +244,7 @@ function manifold_annular(trunk::Vec3, sinks::Vector{Vec3}, r_tube::Float32;
             ab     = te - re;  ab2 = dot(ab, ab)
             t_c    = ab2 > 1f-12 ? clamp(dot(p - re, ab) / ab2, 0f0, 1f0) : 0f0
             d_tr   = norm(p - re - t_c * ab) - r
-            # Axial approach: capsule from trunk position to ring_entry
-            d_ax   = sdf_capsule(p, tr, re, r)
-            min(d_ring, d_tr, d_ax)
+            min(d_ring, d_tr)
         end
     end
 

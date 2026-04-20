@@ -147,12 +147,18 @@ end
 
 Piecewise-linear interpolation with clamp at both ends.
 """
-@inline function _interp_linear(x::Float32, xs::Vector{Float32}, ys::Vector{Float32})::Float32
-    x <= xs[1]   && return ys[1]
-    x >= xs[end] && return ys[end]
-    i = clamp(searchsortedlast(xs, x), 1, length(xs) - 1)
-    t = (x - xs[i]) / (xs[i+1] - xs[i])
-    ys[i] + t * (ys[i+1] - ys[i])
+@inline function _interp_linear(x::Float32, xs, ys)::Float32
+    n = length(xs)
+    x <= xs[1] && return ys[1]
+    x >= xs[n] && return ys[n]
+    # binary search (GPU-safe, no Base.Sort)
+    lo, hi = 1, n
+    while lo < hi - 1
+        mid = (lo + hi) >>> 1
+        xs[mid] <= x ? (lo = mid) : (hi = mid)
+    end
+    t = (x - xs[lo]) / (xs[lo+1] - xs[lo])
+    ys[lo] + t * (ys[lo+1] - ys[lo])
 end
 
 """
@@ -161,10 +167,10 @@ end
 True 2D signed distance from (r_c, z) to a solid-of-revolution profile polyline.
 `zs` must be in ascending order.  Sign: negative inside.
 """
-@inline function _profile_sdf_2d(r_c::Float32, z::Float32,
-                                  zs::Vector{Float32}, rs::Vector{Float32})::Float32
+@inline function _profile_sdf_2d(r_c::Float32, z::Float32, zs, rs)::Float32
+    n = length(zs)
     d2_min = Inf32
-    for i in 1:length(zs)-1
+    for i in 1:n-1
         az, ar = zs[i],   rs[i]
         bz, br = zs[i+1], rs[i+1]
         dz = bz - az;  dr = br - ar
@@ -177,7 +183,7 @@ True 2D signed distance from (r_c, z) to a solid-of-revolution profile polyline.
         end
         d2 < d2_min && (d2_min = d2)
     end
-    inside = (z >= zs[1]) & (z <= zs[end]) & (r_c <= _interp_linear(z, zs, rs))
+    inside = (z >= zs[1]) & (z <= zs[n]) & (r_c <= _interp_linear(z, zs, rs))
     (inside ? -1f0 : 1f0) * sqrt(d2_min)
 end
 
@@ -259,7 +265,7 @@ function aerospike_spike_body_sdf(params, h_base::Float32, R_mount::Float32,
     zs = [z_spike_asc; z_body[2:end]]
     rs = [r_spike_asc; r_body[2:end]]
 
-    sdf = let zs=zs, rs=rs
+    sdf = let zs=Tuple(zs), rs=Tuple(rs)
         p::Vec3 -> _profile_sdf_2d(sqrt(p[1]^2 + p[2]^2), p[3], zs, rs)
     end
     return sdf, params.R_spike_t, L_spike
@@ -429,7 +435,7 @@ function chamber_setup(params;
     # ── Chamber SDF ───────────────────────────────────────────────────────────
     # Solide annulaire : dans profil extérieur ET hors profil intérieur ET z ≥ 0
     # Le profil extérieur se ferme à z=z_fond (calotte), pas besoin de d_top.
-    chamber_sdf = let zi=z_pts, ri=r_inner, zo=z_outer, ro=r_outer
+    chamber_sdf = let zi=Tuple(z_pts), ri=Tuple(r_inner), zo=Tuple(z_outer), ro=Tuple(r_outer)
         p::Vec3 -> begin
             r_c = sqrt(p[1]^2 + p[2]^2)
             z   = p[3]
