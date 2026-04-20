@@ -7,7 +7,7 @@
 #    demo_junction_assemble()  # 3. combine les 2 grilles → STL final
 # ============================================================
 
-@isdefined(GaSdf) || eval(:(using GaSdf))
+using GaSdf
 using Printf
 using Serialization
 
@@ -54,29 +54,16 @@ function demo_junction_spike(;
 
     # Allonger le corps du spike jusqu'au fond de chambre
     ch_geo  = chamber_setup(params)
-    h_base  = ch_geo.z_fond          # corps monte jusqu'à la calotte
+    h_base  = ch_geo.z_fond
     geo     = spike_setup(params; h_base=h_base)
     L_spike = geo.L_spike
 
-    cap_h_entry = 8f0; cap_h_exit = 3f0
-    entry_fn = p -> -(p[3] - (h_base - cap_h_entry))
-    exit_fn  = p ->   p[3] + (L_spike - cap_h_exit)
-
-    cool_sol = solve(CoolingProblem(
-        2e-5, 293.0, 50_000.0, geo.spike_hot;
-        solid            = geo.spike_sdf,
-        channel_depth_mm = 2.0,
-        fluid            = LOX,
-        n_channels       = 12,
-        entry_zone       = entry_fn,
-        exit_zone        = exit_fn,
-        bbox_min         = geo.bbox_min,
-        bbox_max         = geo.bbox_max,
-        resolution       = res,
-        path_method      = :field,
-        profile_fn       = geo.profile_fn,
-        z_base           = Float64(h_base - cap_h_entry),
-        z_tip            = Float64(-L_spike + cap_h_exit)))
+    cool_sol = solve(SpikeCoolingProblem(F_N, p_c;
+        cowl_factor   = cowl_factor,
+        Q_flow_m3s    = 2e-5,
+        dp_max_Pa     = dp_max_Pa,
+        fluid         = LOX,
+        resolution    = res))
 
     trunk_out = Vec3(0f0, 0f0, Float32(h_base + 2f0))
     mani_out  = solve(ManifoldProblem(:collect, 2e-5, trunk_out, cool_sol;

@@ -72,8 +72,10 @@ Objectif : réduire les paramètres manuels de chaque Problem en les dérivant d
 - [x] **`channel_r_mm`** — déduit de Lamé (wall_t structural) + dp budget ; paroi lisse et purement structurale
 - [x] **`n_channels`** — déduit de min(contrainte géométrique, contrainte thermique Bartz+Dean)
 - [x] **`spiral_turns`** dans `chamber_setup` — bisection sur Dean vortex pour satisfaire h_cool_min (Bartz)
-- [ ] **`manifold_radius`** — dimensionner automatiquement pour que dp_manifold ≤ x% dp_total (actuellement fixé à la main)
-- [ ] Étude systématique : passer en revue chaque `Problem` du framework et identifier tous les paramètres dérivables physiquement
+- [x] **`manifold_radius`** — dimensionné automatiquement : NLP dp + borne géométrique `r_manifold ≥ r_channel`
+- [x] **Preset propergol** — `LOX_RP1`, `LOX_LH2`, `LOX_CH4` : gamma, T_c, M_mol, mu_g, cp_g, Pr_g, c_star. Utilisé par défaut dans `SpikeProblem`, `ChamberProblem`, `SpikeCoolingProblem`.
+- [ ] **Preset matériau unifié** — regrouper λ_wall, σ_y, E dans un NamedTuple (:INCONEL718, :STEEL316L, :AL6061) utilisé par ChamberProblem, SpikeCoolingProblem, StructuralProblem
+- [ ] Étude systématique (suite) : passer en revue chaque `Problem` et identifier les paramètres dérivables restants (T_cool_in_K ← FluidProps.T_sat, flow_rate ManifoldProblem ← sinks, etc.)
 
 ### Intégration TopOpt dans la chaîne solve()
 
