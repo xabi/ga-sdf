@@ -52,6 +52,8 @@ include(joinpath("cem", "cem_chain.jl"))
 
 # Types
 export Vec3, Bivec3, Rotor, Motor, LocalFrame, Frames, FluidProps
+export PGAMotor, pga, motor, motor_log, motor_exp, slerp_se3
+export screw_bivector, motor_from_screw
 
 # CEM types
 export CEMProblem, CEMSolution

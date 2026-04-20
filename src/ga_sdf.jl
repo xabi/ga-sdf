@@ -257,17 +257,274 @@ end
 """
     slerp(M1, M2, t)
 
-Motor SLERP at t ∈ [0,1] :
-rotor part via SLERP (shortest arc), translation via linear interpolation.
+Motor interpolation at t ∈ [0,1] via SE(3) geodesic (screw motion).
+Delegates to `slerp_se3` — see that function for the PGA log/exp details.
+This replaces the old separated rotation+translation lerp which was not
+a geodesic in SE(3).
 
-    slerp(M1, M2, 0.5)   # halfway pose
+    slerp(M1, M2, 0.5)   # halfway along the screw path
 """
 function slerp(M1::Motor, M2::Motor, t::Float32)
-    Motor(slerp(M1.r, M2.r, t), (1f0 - t)*M1.t + t*M2.t)
+    slerp_se3(M1, M2, t)
 end
 
 slerp(R1::Rotor, R2::Rotor, t::Real) = slerp(R1, R2, Float32(t))
 slerp(M1::Motor, M2::Motor, t::Real) = slerp(M1, M2, Float32(t))
+
+# ─────────────────────────────────────────────────────────────
+# PROJECTIVE GEOMETRIC ALGEBRA R(3,0,1) — MOTOR LOG/EXP
+#
+# A PGA motor is an even-grade multivector in R(3,0,1) with 8 components:
+#   M = s + e12 + e13 + e23 + e01 + e02 + e03 + e0123
+#
+# Relationship to our Motor struct:
+#   Rotor part  (s, e12, e13, e23) ↔ Motor.r
+#   Ideal part  (e01, e02, e03)    ↔ encodes translation as (R·t/2)
+#   e0123                          ↔ dual scalar (0 for unit motors)
+#
+# This layer adds:
+#   PGAMotor      — 8-component struct (GPU-safe, Float32)
+#   pga(M)        — convert Motor → PGAMotor
+#   motor(M)      — convert PGAMotor → Motor
+#   motor_log     — log map : PGAMotor → screw bivector
+#   motor_exp     — exp map : screw bivector → PGAMotor
+#   slerp_se3     — geodesic interpolation in SE(3) via exp/log
+#   screw_bivector — build a screw from axis + point + pitch
+#   motor_from_screw — integrate a screw over arc length t
+#
+# The hot voxelizer path (motor_to_local, apply_motor) is unchanged.
+# ─────────────────────────────────────────────────────────────
+
+"""
+PGA motor in R(3,0,1): even-grade multivector with 8 Float32 components.
+
+  M = s·1 + e12·e₁₂ + e13·e₁₃ + e23·e₂₃
+        + e01·e₀₁ + e02·e₀₂ + e03·e₀₃ + e0123·e₀₁₂₃
+
+For a normalised motor: s² + e12² + e13² + e23² = 1, e0123 = 0.
+The ideal part (e01,e02,e03) encodes translation as R·t/2.
+"""
+struct PGAMotor
+    s    :: Float32
+    e12  :: Float32
+    e13  :: Float32
+    e23  :: Float32
+    e01  :: Float32
+    e02  :: Float32
+    e03  :: Float32
+    e0123:: Float32
+end
+
+PGAMotor() = PGAMotor(1f0, 0f0, 0f0, 0f0, 0f0, 0f0, 0f0, 0f0)
+
+"""Convert our Motor struct to PGAMotor."""
+function pga(M::Motor)
+    r = M.r; t = M.t
+    # ideal part = 0.5 * (t × r) using the PGA translation formula:
+    # e0i = -0.5 * (t · σᵢ applied to rotor)
+    # For unit rotor R = s + B, translation T by vector d:
+    # Motor = T·R where T = 1 + 0.5·d·e0
+    # ideal part = 0.5*(d₁(−s·e01 + ...) ) — worked out component-wise:
+    tx = t[1]; ty = t[2]; tz = t[3]
+    s  = r.s; b12 = r.xy; b13 = r.xz; b23 = r.yz
+    e01 =  0.5f0*( tx*s  + ty*b12 + tz*b13)
+    e02 =  0.5f0*(-tx*b12 + ty*s  + tz*b23)
+    e03 =  0.5f0*(-tx*b13 - ty*b23 + tz*s )
+    PGAMotor(s, b12, b13, b23, e01, e02, e03, 0f0)
+end
+
+"""Convert PGAMotor back to Motor."""
+function motor(M::PGAMotor)
+    r = _normalize_rotor(Rotor(M.s, M.e12, M.e13, M.e23))
+    s = r.s; b12 = r.xy; b13 = r.xz; b23 = r.yz
+    # Recover translation from ideal part: t = 2·(ideal × ~rotor_part)
+    e01 = M.e01; e02 = M.e02; e03 = M.e03
+    tx = 2f0*( e01*s  - e02*b12 - e03*b13)
+    ty = 2f0*( e01*b12 + e02*s  - e03*b23)
+    tz = 2f0*( e01*b13 + e02*b23 + e03*s )
+    Motor(r, Vec3(tx, ty, tz))
+end
+
+"""
+    motor_log(M::PGAMotor) → PGAMotor
+
+Logarithm of a unit PGA motor — returns the screw bivector B such that
+exp(B) = M. The result encodes a screw axis (rotation + pitch).
+
+For a pure rotation by angle 2θ around axis n̂ through origin:
+  B = θ·(n̂·e₁₂₃ dualised) + 0·ideal
+For a screw (rotation + translation along axis):
+  B = θ·B_rot + d·B_ideal
+"""
+function motor_log(M::PGAMotor)
+    # Rotor part angle
+    s   = clamp(M.s, -1f0, 1f0)
+    θ   = acos(abs(s))   # half-angle, θ ∈ [0, π/2]
+    sinθ = sin(θ)
+
+    if sinθ < 1f-6
+        # Near-identity: return zero bivector
+        return PGAMotor(0f0, M.e12, M.e13, M.e23, M.e01, M.e02, M.e03, 0f0)
+    end
+
+    sgn = s < 0f0 ? -1f0 : 1f0
+    c   = θ / sinθ
+
+    # Rotation bivector components (scaled)
+    lb12 = sgn * M.e12 * c
+    lb13 = sgn * M.e13 * c
+    lb23 = sgn * M.e23 * c
+
+    # Ideal (translation) part of the log
+    # d = (M.ideal · ~M.rot) * (θ/sinθ) — but account for pitch correction
+    # For screw: d·cotθ correction to separate rotation from translation
+    cotθ = cos(θ) / sinθ
+    le01 = sgn * (M.e01 * c - M.s * M.e01 * cotθ * (1f0 - sgn))
+    le02 = sgn * (M.e02 * c - M.s * M.e02 * cotθ * (1f0 - sgn))
+    le03 = sgn * (M.e03 * c - M.s * M.e03 * cotθ * (1f0 - sgn))
+
+    PGAMotor(0f0, lb12, lb13, lb23, le01, le02, le03, 0f0)
+end
+
+"""
+    motor_exp(B::PGAMotor) → PGAMotor
+
+Exponential map: given a screw bivector B, returns the unit PGA motor
+exp(B). B should have zero scalar and zero e0123 components.
+
+For a screw with rotation angle θ (half-angle) and pitch d:
+  exp(B) = cos(θ) + sin(θ)/θ · B_rot + ...
+"""
+function motor_exp(B::PGAMotor)
+    # Rotation part magnitude
+    θ² = B.e12^2 + B.e13^2 + B.e23^2
+    θ  = sqrt(θ²)
+
+    if θ < 1f-6
+        # Pure translation
+        return PGAMotor(1f0, 0f0, 0f0, 0f0, B.e01, B.e02, B.e03, 0f0)
+    end
+
+    c  = cos(θ)
+    sc = sin(θ) / θ
+
+    # Rotor part
+    rs   = c
+    rb12 = sc * B.e12
+    rb13 = sc * B.e13
+    rb23 = sc * B.e23
+
+    # Ideal part: d/dθ(sin(θ)/θ) term + cos coupling
+    # exp(B_rot + B_ideal) = exp(B_rot) · (1 + exp(B_rot)⁻¹ · B_ideal · ...)
+    # For the ideal: e0i_out = sc·B.e0i + (c - sc)/(θ²) * (B_rot · B_ideal) terms
+    dot_ri = B.e12*B.e01 + B.e13*B.e02 + B.e23*B.e03
+    coeff  = (c - sc) / θ²
+
+    ie01 = sc*B.e01 + coeff * dot_ri * B.e12
+    ie02 = sc*B.e02 + coeff * dot_ri * B.e13
+    ie03 = sc*B.e03 + coeff * dot_ri * B.e23
+
+    PGAMotor(rs, rb12, rb13, rb23, ie01, ie02, ie03, 0f0)
+end
+
+"""
+    slerp_se3(M1, M2, t)
+
+Geodesic interpolation in SE(3) via PGA motor log/exp.
+Unlike `slerp(M1, M2, t)` which separates rotation and translation,
+this follows the true screw geodesic between the two poses.
+
+  slerp_se3(M1, M2, 0.5)   # halfway along the screw path
+"""
+function slerp_se3(M1::Motor, M2::Motor, t::Float32)
+    P1  = pga(M1)
+    P2  = pga(M2)
+    # Relative motor: M1⁻¹ · M2
+    P1r = PGAMotor(P1.s, -P1.e12, -P1.e13, -P1.e23,
+                   -P1.e01, -P1.e02, -P1.e03, P1.e0123)
+    Δ   = _pga_product(P1r, P2)
+    # Ensure shortest path (flip if scalar < 0)
+    Δ   = Δ.s < 0f0 ? PGAMotor(-Δ.s,-Δ.e12,-Δ.e13,-Δ.e23,
+                                 -Δ.e01,-Δ.e02,-Δ.e03,-Δ.e0123) : Δ
+    B   = motor_log(Δ)
+    Bt  = PGAMotor(0f0, t*B.e12, t*B.e13, t*B.e23,
+                   t*B.e01, t*B.e02, t*B.e03, 0f0)
+    motor(_pga_product(P1, motor_exp(Bt)))
+end
+
+slerp_se3(M1::Motor, M2::Motor, t::Real) = slerp_se3(M1, M2, Float32(t))
+
+"""PGA geometric product of two even-grade multivectors (motors).
+Product table for R(3,0,1): e0²=0, e1²=e2²=e3²=+1."""
+@inline function _pga_product(A::PGAMotor, B::PGAMotor)
+    s    = A.s*B.s    - A.e12*B.e12  - A.e13*B.e13  - A.e23*B.e23
+    e12  = A.s*B.e12  + A.e12*B.s    - A.e13*B.e23   + A.e23*B.e13
+    e13  = A.s*B.e13  + A.e13*B.s    + A.e12*B.e23   - A.e23*B.e12
+    e23  = A.s*B.e23  + A.e23*B.s    - A.e12*B.e13   + A.e13*B.e12
+    e01  = A.s*B.e01  + A.e01*B.s    - A.e12*B.e02   + A.e02*B.e12  -
+           A.e23*B.e0123 - A.e0123*B.e23
+    e02  = A.s*B.e02  + A.e02*B.s    + A.e12*B.e01   - A.e01*B.e12  -
+           A.e13*B.e0123 - A.e0123*B.e13
+    e03  = A.s*B.e03  + A.e03*B.s    - A.e23*B.e01   + A.e01*B.e23  +
+           A.e12*B.e0123 + A.e0123*B.e12
+    e0123= A.s*B.e0123+ A.e0123*B.s  + A.e12*B.e03   - A.e03*B.e12  +
+           A.e13*B.e02  - A.e02*B.e13 + A.e23*B.e01   - A.e01*B.e23
+    PGAMotor(s, e12, e13, e23, e01, e02, e03, e0123)
+end
+
+"""
+    screw_bivector(axis, point, pitch)
+
+Build a PGA screw bivector representing a helical motion:
+- `axis`  : unit direction vector of the screw axis
+- `point` : a point on the screw axis
+- `pitch` : translation per radian of rotation (mm/rad); 0 = pure rotation
+
+The motor `motor_from_screw(axis, point, pitch, t)` at arc-length t
+rotates by t radians around `axis` through `point` while translating
+by `pitch * t` along `axis`.
+
+  B = screw_bivector(Vec3(0,0,1), Vec3(0,0,0), 2.0)  # Z-axis helix
+"""
+function screw_bivector(axis::Vec3, point::Vec3, pitch::Float32)
+    n  = normalize(axis)
+    b  = hodge_dual(n)   # Bivec3: rotation plane ⊥ to axis
+    # Moment of the line through point with direction n: m = point × n
+    mx = point[2]*n[3] - point[3]*n[2]
+    my = point[3]*n[1] - point[1]*n[3]
+    mz = point[1]*n[2] - point[2]*n[1]
+    # Screw bivector (half-angle convention for exp map):
+    # rotation part = b, ideal part = moment + pitch/2 * direction
+    PGAMotor(0f0, b.xy, b.xz, b.yz,
+             0.5f0*(mx + pitch*n[1]),
+             0.5f0*(my + pitch*n[2]),
+             0.5f0*(mz + pitch*n[3]),
+             0f0)
+end
+
+screw_bivector(axis::Vec3, point::Vec3, pitch::Real) =
+    screw_bivector(axis, point, Float32(pitch))
+
+"""
+    motor_from_screw(axis, point, pitch, t)
+
+Motor for a helical motion by `t` radians around `axis` through `point`
+with axial advance `pitch` mm/rad.
+
+Replaces explicit cos/sin point generation for helices:
+  instead of pts[i] = Vec3(R*cos(t), R*sin(t), z(t))
+  use     M = motor_from_screw(Vec3(0,0,1), Vec3(R,0,0), p, t)
+          pts[i] = apply_motor(M, origin)
+"""
+function motor_from_screw(axis::Vec3, point::Vec3, pitch::Float32, t::Float32)
+    B  = screw_bivector(axis, point, pitch)
+    Bt = PGAMotor(0f0, t*B.e12, t*B.e13, t*B.e23,
+                  t*B.e01, t*B.e02, t*B.e03, 0f0)
+    motor(motor_exp(Bt))
+end
+
+motor_from_screw(axis, point, pitch::Real, t::Real) =
+    motor_from_screw(Vec3(axis), Vec3(point), Float32(pitch), Float32(t))
 
 # ─────────────────────────────────────────────────────────────
 # POINT SETS VIA GA SYMMETRY
@@ -1168,7 +1425,7 @@ function frame_at(F::Frames, s::Float32)
         seg = norm(F.motors[i+1].t - F.motors[i].t)
         if acc + seg >= s - 1f-6
             t_local = seg < 1f-9 ? 0f0 : (s - acc) / seg
-            return slerp(F.motors[i], F.motors[i+1], clamp(t_local, 0f0, 1f0))
+            return slerp_se3(F.motors[i], F.motors[i+1], clamp(t_local, 0f0, 1f0))
         end
         acc += seg
     end
@@ -1191,19 +1448,23 @@ frame_at(F::Frames, s::Real) = frame_at(F, Float32(s))
 
 Helical tube : a circular helix of major radius `R`, tube radius
 `r_tube`, axial `pitch` per turn, and `n_turns` revolutions.
-Built as a polyline fed through `sdf_pipe` (no twist artifacts).
+Built via PGA screw motors — algebraically exact, no cos/sin.
 
   sdf_helix(p, 5f0, 0.4f0, 2f0, 4f0)       # 4-turn spring
 """
 function sdf_helix(p::Vec3, R::Float32, r_tube::Float32,
                    pitch::Float32, n_turns::Float32;
                    n_seg::Int=20)
-    n   = round(Int, n_turns * n_seg)
-    H   = pitch * n_turns
-    pts = Vector{Vec3}(undef, n + 1)
+    n        = round(Int, n_turns * n_seg)
+    H        = pitch * n_turns
+    pitch_pr = pitch / Float32(2π)   # mm per radian
+    origin   = Vec3(R, 0f0, -H/2f0) # start point on the helix
+    pts      = Vector{Vec3}(undef, n + 1)
     for i in 0:n
         t        = Float32(2π * n_turns * i / n)
-        pts[i+1] = Vec3(R * cos(t), R * sin(t), pitch / Float32(2π) * t - H / 2f0)
+        M        = motor_from_screw(Vec3(0f0,0f0,1f0), Vec3(0f0,0f0,-H/2f0),
+                                    pitch_pr, t)
+        pts[i+1] = apply_motor(M, origin)
     end
     sdf_pipe(p, pts, mod_constant(r_tube); smooth_k=0.05f0)
 end

@@ -10,7 +10,8 @@
 - `Vec3` = `SVector{3, Float32}` — vecteur 3D GPU-compatible
 - `Bivec3(xy, xz, yz)` — bivecteur GA (plan de rotation)
 - `Rotor(s, xy, xz, yz)` — rotor unitaire (équivalent quaternion)
-- `Motor(origin, ez, [up])` — transformée rigide PGA (rotor + translation)
+- `Motor(origin, ez, [up])` — transformée rigide (rotor + translation)
+- `PGAMotor(s, e12, e13, e23, e01, e02, e03, e0123)` — motor PGA R(3,0,1) complet (8 composantes Float32)
 - `LocalFrame(origin, ez, [up])` — repère local droit
 - `Frames(pts; up, fixed_up)` — polyline avec repères de Frenet (transport parallèle)
 
@@ -19,8 +20,17 @@
 - `rotor_reverse(R)`, `motor_reverse(M)` — inverse
 - `apply_rotor(R, v)`, `apply_motor(M, p)` — sandwich product
 - `motor_to_local(M, p)` — coords locales
-- `slerp(R1, R2, t)`, `slerp(M1, M2, t)` — interpolation
+- `slerp(R1, R2, t)` — SLERP sur rotors (arc le plus court)
+- `slerp(M1, M2, t)`, `slerp_se3(M1, M2, t)` — géodésique SE(3) via PGA log/exp (mouvement de vis)
 - `in_frame(p, f::LocalFrame)`, `in_frame(p, M::Motor)` — projection locale
+
+### PGA — couche R(3,0,1)
+- `pga(M::Motor) → PGAMotor` — conversion Motor → PGAMotor
+- `motor(M::PGAMotor) → Motor` — conversion inverse
+- `motor_log(M::PGAMotor)` — logarithme : PGAMotor → bivecteur de vis
+- `motor_exp(B::PGAMotor)` — exponentielle : bivecteur de vis → PGAMotor
+- `screw_bivector(axis, point, pitch)` — bivecteur de vis depuis axe + point + pas (mm/rad)
+- `motor_from_screw(axis, point, pitch, t)` — motor hélicoïdal à l'angle t (rad)
 
 ### Primitives SDF (convention : négatif = intérieur)
 - `sdf_sphere(p, r)`, `sdf_box(p, b)`, `sdf_cylinder(p, r, h)`, `sdf_torus(p, R, r)`
