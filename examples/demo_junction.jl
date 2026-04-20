@@ -162,15 +162,15 @@ function demo_junction_chamber(;
     # Étape 1 : solide de base (rapide — SDF analytique simple)
     grid, xs, ys, zs = voxelize(geometry_sdf(ch_sol), bmin, bmax, res)
 
-    # Étape 2 : creuser les canaux avec CPS
+    # Étape 2 : creuser les canaux (SDF direct, sans CPS)
     ch_grid = fill(1.0f0, size(grid))
     ph = physics(ch_sol)
     if ph.channel_aspect_ratio > 1f0
         hw = Float32(ph.channel_width_mm)  / 2f0
         hh = Float32(ph.channel_height_mm) / 2f0
-        carve_channels_cps!(grid, ch_grid, xs, ys, zs, ch_sol.cooling_paths, hw, hh; wall_t=Float32(wt))
+        carve_channels!(grid, ch_grid, xs, ys, zs, ch_sol.cooling_paths, hw, hh)
     else
-        carve_channels_cps!(grid, ch_grid, xs, ys, zs, ch_sol.cooling_paths, cr; wall_t=Float32(wt))
+        carve_channels!(grid, ch_grid, xs, ys, zs, ch_sol.cooling_paths, cr)
     end
 
     # End-caps aux extrémités pour connexion propre au manifold
