@@ -129,15 +129,16 @@ function demo_junction_chamber(;
         prefix            = "junction_chamber")
 
     res    = Float32(resolution)
-    ch_sol = solve(ChamberProblem(Float64(F_N), Float64(p_c);
+    ch_geo = solve(ChamberProblem(Float64(F_N), Float64(p_c);
                                   cowl_factor       = cowl_factor,
-                                  n_channels        = n_channels,
-                                  Q_flow_m3s        = Q_flow_m3s,
-                                  dp_max_Pa_ch      = dp_max_Pa_ch,
                                   wall_t_min_mm     = wall_t_min_mm,
                                   z_entry_offset_mm = z_entry_offset_mm,
                                   z_exit_offset_mm  = z_exit_offset_mm))
-    p      = physics(ch_sol)
+    ch_sol = solve(ChamberCoolingProblem(ch_geo;
+                                  n_channels        = n_channels,
+                                  Q_flow_m3s        = Q_flow_m3s,
+                                  dp_max_Pa_ch      = dp_max_Pa_ch))
+    p      = physics(ch_geo)
 
     R_trunk_distrib = Float32(p.R_cowl_t_mm + p.wall_t_mm + 5f0)
     trunk_distrib   = Vec3(R_trunk_distrib, 0f0, Float32(p.z_exit_mm))

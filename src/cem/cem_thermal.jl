@@ -47,7 +47,7 @@ Paramètres :
 - `objective`     : :min_T_wall (défaut) ou :min_dp
 """
 struct ThermalProblem <: CEMProblem
-    source       :: ChamberSolution
+    source       :: CoolingSolution
     T_wall_max_K :: Float64
     dp_max_Pa    :: Float64
     st_min       :: Float64
@@ -56,7 +56,7 @@ struct ThermalProblem <: CEMProblem
     objective    :: Symbol
 end
 
-function ThermalProblem(source::ChamberSolution;
+function ThermalProblem(source::CoolingSolution;
                         T_wall_max_K = 0.0,
                         dp_max_Pa    = 50_000.0,
                         st_min       = 1e-3,
@@ -103,35 +103,41 @@ sous contraintes dp ≤ dp_max et T_wall ≤ T_wall_max.
 """
 function solve(prob::ThermalProblem; verbose=true)
     src  = prob.source
-    p    = src.problem
-    phys = physics(src)
+    p    = src.problem   # ChamberCoolingProblem
+    p    isa ChamberCoolingProblem ||
+        error("ThermalProblem: source must be a CoolingSolution from ChamberCoolingProblem")
+    ch_prob = p.chamber.problem   # ChamberProblem
 
     # ── Paramètres fixes ──────────────────────────────────────────────────────
-    h_g      = Float64(phys.h_g_W_m2K)
-    T_aw     = Float64(phys.T_aw_K)
-    T_cool   = p.T_cool_in_K
-    T_w_max  = prob.T_wall_max_K > 0.0 ? prob.T_wall_max_K : p.T_wall_max_K
-    dp_max   = prob.dp_max_Pa
+    comb    = p.combustion
+    params  = size_aerospike(ch_prob.F_N, ch_prob.p_c_Pa; cowl_factor=ch_prob.cowl_factor)
+    D_t_m   = 2.0 * Float64(params.R_t_eq) / 1000.0
+    h_g, T_aw = bartz_htc(ch_prob.p_c_Pa, D_t_m, comb.c_star,
+        comb.mu_g, comb.cp_g, comb.Pr_g, comb.T_c_K, comb.gamma)
 
-    params   = size_aerospike(p.F_N, p.p_c_Pa; cowl_factor=p.cowl_factor)
-    R_c_m    = Float64(params.R_c) / 1000.0
-    L_m      = (Float64(params.L_c) + Float64(params.L_conv)) * 1e-3
+    T_cool  = p.T_cool_in_K
+    T_w_max = prob.T_wall_max_K > 0.0 ? prob.T_wall_max_K : p.T_wall_max_K
+    dp_max  = prob.dp_max_Pa
+
+    R_c_m = Float64(params.R_c) / 1000.0
+    L_m   = (Float64(params.L_c) + Float64(params.L_conv)) * 1e-3
 
     fl       = p.fluid
     ρ, μ, kf, Pr = fl.ρ, fl.μ, fl.k, fl.Pr
 
+    wall_t_mm = Float64(physics(p.chamber).wall_t_mm)
     AR   = p.channel_aspect_ratio
-    b_ch = Float64(phys.wall_t_mm) / 2.0e3   # radial depth [m]
-    a_ch = AR > 1.0 ? AR * b_ch : 2.0 * b_ch  # tangential width [m]
-    A_ch = AR > 1.0 ? a_ch * b_ch : π * b_ch^2   # section [m²]
-    D_h  = AR > 1.0 ? 2.0 * a_ch * b_ch / (a_ch + b_ch) : 2.0 * b_ch   # D_h [m]
-    t_w  = Float64(phys.wall_t_mm) / 1000.0   # épaisseur paroi [m]
+    b_ch = wall_t_mm / 2.0e3       # radial depth [m]
+    a_ch = AR > 1.0 ? AR * b_ch : 2.0 * b_ch
+    A_ch = AR > 1.0 ? a_ch * b_ch : π * b_ch^2
+    D_h  = AR > 1.0 ? 2.0 * a_ch * b_ch / (a_ch + b_ch) : 2.0 * b_ch
+    t_w  = wall_t_mm / 1000.0
     λ_w  = prob.λ_wall_W_mK
     Q    = max(p.Q_flow_m3s, 1e-8)
 
-    # n fixé depuis la ChamberSolution — ThermalProblem optimise uniquement st
-    n_fixed  = Float64(phys.n_channels)
-    st_start = max(prob.st_min, Float64(phys.spiral_turns))
+    # n fixé depuis le CoolingSolution — ThermalProblem optimise uniquement st
+    n_fixed  = Float64(src.n_channels)
+    st_start = prob.st_min
 
     # Vitesse et Re fixés (n constant)
     v_ch = Q / (n_fixed * A_ch)

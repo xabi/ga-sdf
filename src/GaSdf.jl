@@ -67,7 +67,7 @@ export StructuralProblem, StructuralSolution
 export InfillProblem, InfillSolution
 export HeatExchangerProblem, HeatExchangerSolution
 export TopOptProblem, TopOptSolution, RectDomain
-export ChamberProblem, ChamberSolution
+export ChamberProblem, ChamberSolution, ChamberCoolingProblem
 export SpikeCoolingProblem
 export JunctionProblem, JunctionSolution
 export ThermalProblem, ThermalSolution

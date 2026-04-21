@@ -6,7 +6,7 @@
 #    à chaque sous-système, et propagé de problème en problème :
 #
 #    dp_pompe_total
-#    ├── dp_canaux     → ChamberProblem NLP (n, spiral_turns)
+#    ├── dp_canaux     → ChamberCoolingProblem NLP (n, spiral_turns)
 #    ├── dp_mani_in    → ManifoldProblem :distribute (r_pipe)
 #    └── dp_mani_out   → ManifoldProblem :collect    (r_pipe)
 #
@@ -14,7 +14,7 @@
 #    Le rapport affiche ce qui est consommé et ce qui reste.
 #
 #  API :
-#    solve_chain(prob::ChamberProblem; dp_pump_Pa, frac_*, ...) → ChainSolution
+#    solve_chain(prob::ChamberCoolingProblem; dp_pump_Pa, frac_*, ...) → ChainSolution
 # ============================================================
 
 # ─────────────────────────────────────────────────────────────
@@ -27,13 +27,13 @@
 Résultat de `solve_chain` : toutes les solutions + bilan du budget dp.
 
 Champs :
-- `chamber`  : `ChamberSolution` (canaux + géométrie)
+- `chamber`  : `CoolingSolution` (canaux + géométrie)
 - `mani_in`  : `ManifoldSolution` distributeur  (entrée coolant)
 - `mani_out` : `ManifoldSolution` collecteur     (sortie coolant)
 - `budget`   : NamedTuple — budget dp à chaque étape (Pa)
 """
 struct ChainSolution
-    chamber  :: ChamberSolution
+    chamber  :: CoolingSolution
     mani_in  :: ManifoldSolution
     mani_out :: ManifoldSolution
     budget   :: NamedTuple
@@ -44,7 +44,7 @@ end
 # ─────────────────────────────────────────────────────────────
 
 """
-    solve_chain(prob::ChamberProblem; kwargs...) → ChainSolution
+    solve_chain(prob::ChamberCoolingProblem; kwargs...) → ChainSolution
 
 Résolution séquentielle avec propagation du budget de pression pompe.
 
@@ -65,7 +65,7 @@ La somme des fractions peut être < 1 (marge non allouée).
 Chaque problème reçoit `dp_max = min(prob.dp_max, budget_alloué)` :
 le budget peut donc resserrer une contrainte existante, jamais la relâcher.
 """
-function solve_chain(prob::ChamberProblem;
+function solve_chain(prob::ChamberCoolingProblem;
                      dp_pump_Pa       = 500_000.0,
                      frac_channels    = 0.6,
                      frac_mani_in     = 0.2,
@@ -78,58 +78,41 @@ function solve_chain(prob::ChamberProblem;
     total_frac = frac_channels + frac_mani_in + frac_mani_out
     total_frac > 1.0 && @warn "solve_chain: fractions totalisent $(round(total_frac*100))% > 100%"
 
-    # Budgets alloués par fraction
     dp_ch_budget  = frac_channels * dp_pump_Pa
     dp_in_budget  = frac_mani_in  * dp_pump_Pa
     dp_out_budget = frac_mani_out * dp_pump_Pa
     dp_marge      = (1.0 - total_frac) * dp_pump_Pa
 
+    ch_prob = prob.chamber.problem
     if verbose
-        _chain_header(prob.F_N, prob.p_c_Pa, dp_pump_Pa,
+        _chain_header(ch_prob.F_N, ch_prob.p_c_Pa, dp_pump_Pa,
                       frac_channels, frac_mani_in, frac_mani_out,
                       dp_ch_budget, dp_in_budget, dp_out_budget, dp_marge)
     end
 
-    # ── [1] ChamberProblem ────────────────────────────────────────────────────
-    # Le budget est la contrainte la plus restrictive entre prob.dp_max_Pa_ch
-    # et la fraction allouée.  On ne relâche jamais une contrainte existante.
+    # ── [1] ChamberCoolingProblem ─────────────────────────────────────────────
     dp_ch_max = min(prob.dp_max_Pa_ch, dp_ch_budget)
 
-    # Reconstruit ChamberProblem avec le dp_max ajusté
-    prob_ch = ChamberProblem(prob.F_N, prob.p_c_Pa;
-        n_channels           = prob.n_channels > 0 ? prob.n_channels : nothing,
-        wall_t_min_mm        = prob.wall_t_min_mm,
-        cps_wall_t_mm        = prob.cps_wall_t_mm,
-        R_max_ratio          = prob.R_max_ratio,
-        n_pts                = prob.n_pts,
-        σ_y_Pa               = prob.σ_y_Pa,
-        safety_factor        = prob.safety_factor,
+    prob_cool = ChamberCoolingProblem(prob.chamber;
+        combustion           = prob.combustion,
         fluid                = prob.fluid,
-        z_exit_offset_mm     = prob.z_exit_offset_mm,
-        z_entry_offset_mm    = prob.z_entry_offset_mm,
-        cowl_factor          = prob.cowl_factor,
-        Q_flow_m3s           = prob.Q_flow_m3s > 0.0 ? prob.Q_flow_m3s : nothing,
+        Q_flow_m3s           = prob.Q_flow_m3s,
         dp_max_Pa_ch         = dp_ch_max,
-        pitch_factor         = prob.pitch_factor,
-        channel_aspect_ratio = prob.channel_aspect_ratio,
         T_wall_max_K         = prob.T_wall_max_K,
         T_cool_in_K          = prob.T_cool_in_K,
-        T_c_K                = prob.T_c_K,
-        gamma_c              = prob.gamma_c,
-        mu_g                 = prob.mu_g,
-        cp_g_gas             = prob.cp_g_gas,
-        Pr_g                 = prob.Pr_g,
-        c_star               = prob.c_star,
+        n_channels           = prob.n_channels > 0 ? prob.n_channels : nothing,
+        pitch_factor         = prob.pitch_factor,
+        channel_aspect_ratio = prob.channel_aspect_ratio,
+        n_pts                = prob.n_pts,
         λ_wall_W_mK         = prob.λ_wall_W_mK)
 
     verbose && println("\n  [1/3] Canaux — budget alloué : $(round(Int, dp_ch_max)) Pa")
-    chamber = solve(prob_ch; verbose)
+    chamber = solve(prob_cool; verbose)
     ph_ch   = physics(chamber)
     dp_ch   = Float64(ph_ch.dp_Pa)
-    Tw      = Float64(ph_ch.T_wall_K)
 
     if verbose
-        _chain_step_report("Canaux", dp_ch, dp_ch_max, prob.T_wall_max_K, Tw)
+        _chain_step_report("Canaux", dp_ch, dp_ch_max, nothing, nothing)
     end
 
     # ── [2] ManifoldProblem :distribute (entrée coolant — côté bec) ──────────
@@ -167,9 +150,7 @@ function solve_chain(prob::ChamberProblem;
         dp_mani_out   = dp_out,
         dp_total      = dp_total,
         dp_marge      = dp_pump_Pa - dp_total,
-        T_wall_K      = Tw,
-        T_wall_max_K  = prob.T_wall_max_K,
-        feasible      = dp_total ≤ dp_pump_Pa && Tw ≤ prob.T_wall_max_K,
+        feasible      = dp_total ≤ dp_pump_Pa,
     )
 
     verbose && _chain_bilan(budget)
@@ -223,19 +204,16 @@ function _chain_bilan(b)
             b.dp_mani_out, 100*b.dp_mani_out/b.dp_pump_Pa)
     println("    " * "·"^40)
     ok_dp = b.dp_total ≤ b.dp_pump_Pa
-    ok_tw = b.T_wall_K ≤ b.T_wall_max_K
     @printf("    dp total        = %8.0f Pa / %8.0f Pa  (%4.1f%%)  %s\n",
             b.dp_total, b.dp_pump_Pa, 100*b.dp_total/b.dp_pump_Pa, ok_dp ? "✓" : "⚠")
     @printf("    marge pompe     = %8.0f Pa\n", b.dp_marge)
-    @printf("    T_wall          =    %.0f K / %.0f K  %s\n",
-            b.T_wall_K, b.T_wall_max_K, ok_tw ? "✓" : "⚠")
     println(bar)
-    b.feasible || @warn "solve_chain: contrainte(s) non respectée(s) — vérifier le bilan"
+    b.feasible || @warn "solve_chain: budget de pression dépassé — vérifier le bilan"
 end
 
 function Base.show(io::IO, c::ChainSolution)
     b = c.budget
-    @printf(io, "ChainSolution  dp=%.0f/%.0f Pa (%.0f%%)  T_wall=%.0fK/%s",
+    @printf(io, "ChainSolution  dp=%.0f/%.0f Pa (%.0f%%)  %s",
             b.dp_total, b.dp_pump_Pa, 100*b.dp_total/b.dp_pump_Pa,
-            b.T_wall_K, b.feasible ? "✓" : "⚠")
+            b.feasible ? "✓" : "⚠")
 end
