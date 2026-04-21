@@ -2,7 +2,7 @@
 
 julia_version = "1.12.5"
 manifest_format = "2.0"
-project_hash = "78fe6ecb4c978a9c2f7452e4ebaa7fa4b4ad5762"
+project_hash = "8215a984118b4ad03c26b3aff12a93f32f1e2b4a"
 
 [[deps.ADTypes]]
 git-tree-sha1 = "f7304359109c768cf32dc5fa2d371565bb63b68a"
@@ -87,6 +87,16 @@ deps = ["CommonSolve", "LinearAlgebra", "Printf", "Reexport", "SparseArrays"]
 git-tree-sha1 = "796eedcb42226861a51d92d28ee82d4985ee860b"
 uuid = "2169fc97-5a83-5252-b627-83903c6c433c"
 version = "0.5.1"
+
+[[deps.AppleAccelerate]]
+deps = ["Libdl", "LinearAlgebra", "SparseArrays"]
+git-tree-sha1 = "d3fe615e394f765b7ef7e0a1ca10b007305d7e6f"
+uuid = "13e28ba4-7ad8-5781-acae-3021b1ed3924"
+version = "0.6.0"
+weakdeps = ["AbstractFFTs"]
+
+    [deps.AppleAccelerate.extensions]
+    AppleAccelerateAbstractFFTsExt = "AbstractFFTs"
 
 [[deps.ArgTools]]
 uuid = "0dad84c5-d112-42e6-8d28-ef12dabb789f"
@@ -553,9 +563,7 @@ deps = ["AlgebraicMultigrid", "CUDA", "Ferrite", "FileIO", "GeometryBasics", "Ip
 path = "."
 uuid = "00754fff-64be-4ca6-8037-da085f949a5c"
 version = "0.1.0"
-
-    [deps.GaSdf.weakdeps]
-    AppleAccelerate = "13e28ba4-7ad8-5781-acae-3021b1ed3924"
+weakdeps = ["AppleAccelerate"]
 
 [[deps.GeometryBasics]]
 deps = ["EarCut_jll", "Extents", "IterTools", "LinearAlgebra", "PrecompileTools", "Random", "StaticArrays"]

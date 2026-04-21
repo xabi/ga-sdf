@@ -1922,6 +1922,107 @@ function render(prob::CEMProblem; solve_kwargs=(), render_kwargs...)
     sol
 end
 
+# ─────────────────────────────────────────────────────────────
+# VOXELIZE_SCENE — high-level multi-pass voxelization
+# ─────────────────────────────────────────────────────────────
+
+# Shared: compute port connectors for uncovered ports
+function _free_port_connectors(sol, manifolds::Vector{ManifoldSolution})
+    plenum_covered = Set{Vec3}()
+    for m in manifolds
+        m.carved || continue
+        for p in covered_ports(m); push!(plenum_covered, p); end
+    end
+    ports_in  = sol isa ChamberSolution ? sol._ports_entry : sol._ports_entry
+    ports_out = sol isa ChamberSolution ? sol._ports_exit  : sol._ports_exit
+    free = filter(p -> !any(q -> sqrt(sum((p - q) .^ 2)) < 0.5f0, plenum_covered),
+        vcat(ports_in, ports_out))
+    solid = sol isa ChamberSolution ? sol._geometry_sdf : sol._solid_sdf
+    port_connectors(free, solid, sol.channel_radius_mm)
+end
+
+# Shared: apply manifolds to grids
+function _apply_manifolds!(grid, ch_grid, xs, ys, zs, manifolds::Vector{ManifoldSolution})
+    for m in manifolds
+        m.carved || continue
+        (mbmin, mbmax) = bbox(m)
+        paint_sdf!(grid,    xs, ys, zs, m._trunk_outer_sdf, mbmin, mbmax)
+        carve_sdf!(grid,    xs, ys, zs, m._geometry_sdf,    mbmin, mbmax)
+        paint_sdf!(ch_grid, xs, ys, zs, m._geometry_sdf,    mbmin, mbmax)
+    end
+end
+
+"""
+    voxelize_scene(sol::CoolingSolution, bmin, bmax, resolution; kwargs...)
+
+Multi-pass voxelization: GPU solid + CPU channel carve + manifolds + infill.
+Returns `(grid, ch_grid, xs, ys, zs)`.
+
+Pipeline:
+1. `_solid_sdf` → GPU (isbitstype)
+2. `carve_channels!` → CPU segment-local (or CPS)
+3. manifold paint/carve → CPU bbox-local
+4. infill → CPU (with recompute_sdf! for correct distances)
+"""
+function voxelize_scene(sol::CoolingSolution, bmin::Vec3, bmax::Vec3, resolution;
+    manifolds::Vector{ManifoldSolution}=ManifoldSolution[],
+    infill::Union{InfillSolution,Nothing}=nothing,
+    cps::Bool=false, cps_wall_t::Real=0.0)
+
+    res = Float32(resolution)
+    grid, xs, ys, zs = voxelize(sol._solid_sdf, bmin, bmax, res)
+    ch_grid = fill(1.0f0, size(grid))
+
+    if cps
+        carve_channels_cps!(grid, ch_grid, xs, ys, zs, sol.paths, sol.channel_radius_mm;
+            wall_t=cps_wall_t)
+    else
+        carve_channels!(grid, ch_grid, xs, ys, zs, sol.paths, sol.channel_radius_mm)
+    end
+    connectors = _free_port_connectors(sol, manifolds)
+    carve_channels!(grid, ch_grid, xs, ys, zs, connectors, sol.channel_radius_mm)
+
+    _apply_manifolds!(grid, ch_grid, xs, ys, zs, manifolds)
+
+    if infill !== nothing
+        recompute_sdf!(grid, res)
+        apply_infill!(grid, xs, ys, zs, infill)
+    end
+    return grid, ch_grid, xs, ys, zs
+end
+
+"""
+    voxelize_scene(sol::ChamberSolution, bmin, bmax, resolution; kwargs...)
+
+Multi-pass voxelization for combustion chamber.
+Returns `(grid, ch_grid, xs, ys, zs)`.
+"""
+function voxelize_scene(sol::ChamberSolution, bmin::Vec3, bmax::Vec3, resolution;
+    manifolds::Vector{ManifoldSolution}=ManifoldSolution[],
+    infill::Union{InfillSolution,Nothing}=nothing)
+
+    res = Float32(resolution)
+    grid, xs, ys, zs = voxelize(sol._geometry_sdf, bmin, bmax, res)
+    ch_grid = fill(1.0f0, size(grid))
+
+    carve_sdf!(grid, xs, ys, zs, sol._channel_sdf, bmin, bmax)
+    paint_sdf!(ch_grid, xs, ys, zs, sol._channel_sdf, bmin, bmax)
+    connectors = _free_port_connectors(sol, manifolds)
+    carve_channels!(grid, ch_grid, xs, ys, zs, connectors, sol.channel_radius_mm)
+
+    _apply_manifolds!(grid, ch_grid, xs, ys, zs, manifolds)
+
+    if infill !== nothing
+        recompute_sdf!(grid, res)
+        apply_infill!(grid, xs, ys, zs, infill)
+    end
+    return grid, ch_grid, xs, ys, zs
+end
+
+# ─────────────────────────────────────────────────────────────
+# RENDER_ALL — voxelize_scene + STL export
+# ─────────────────────────────────────────────────────────────
+
 """
     render_all(sol::CoolingSolution; prefix, resolution, output_dir, carved_manifolds, infill)
 
@@ -1948,42 +2049,9 @@ function render_all(sol::CoolingSolution;
     println("Resolution : $resolution mm")
     t0 = time()
 
-    grid, xs, ys, zs = voxelize(sol._solid_sdf, bmin, bmax, resolution; use_gpu=false)
+    grid, ch_grid, xs, ys, zs = voxelize_scene(sol, bmin, bmax, resolution;
+        manifolds=carved_manifolds, infill=infill, cps=cps, cps_wall_t=cps_wall_t)
     println("Voxelization   : $(round(time()-t0, digits=2))s")
-
-    ch_grid = fill(1.0f0, size(grid)...)
-
-    plenum_covered = Set{Vec3}()
-    for m in carved_manifolds
-        m.carved || continue
-        for p in covered_ports(m)
-            push!(plenum_covered, p)
-        end
-    end
-    free_ports = filter(p -> !any(q -> sqrt(sum((p - q) .^ 2)) < 0.5f0, plenum_covered),
-        vcat(sol._ports_entry, sol._ports_exit))
-
-    connectors = port_connectors(free_ports, sol._solid_sdf, sol.channel_radius_mm)
-    if cps
-        carve_channels_cps!(grid, ch_grid, xs, ys, zs, sol.paths, sol.channel_radius_mm;
-            wall_t=cps_wall_t)
-    else
-        carve_channels!(grid, ch_grid, xs, ys, zs, sol.paths, sol.channel_radius_mm)
-    end
-    carve_channels!(grid, ch_grid, xs, ys, zs, connectors, sol.channel_radius_mm)
-
-    for mani in carved_manifolds
-        mani.carved || continue
-        (mbmin, mbmax) = bbox(mani)
-        paint_sdf!(grid, xs, ys, zs, mani._trunk_outer_sdf, mbmin, mbmax)
-        carve_sdf!(grid, xs, ys, zs, mani._geometry_sdf, mbmin, mbmax)
-        paint_sdf!(ch_grid, xs, ys, zs, mani._geometry_sdf, mbmin, mbmax)
-    end
-
-    if infill !== nothing
-        recompute_sdf!(grid, resolution)
-        apply_infill!(grid, xs, ys, zs, infill)
-    end
 
     t1 = time()
     export_stl(grid, xs, ys, zs, solid_path)
@@ -1994,10 +2062,10 @@ function render_all(sol::CoolingSolution;
 end
 
 """
-    render_all(sol::ChamberSolution; prefix, resolution, output_dir, carved_manifolds, infill, cps_wall_t)
+    render_all(sol::ChamberSolution; prefix, resolution, output_dir, carved_manifolds, infill)
 
 Voxelize a `ChamberSolution` and export two STL files:
-- `<output_dir>/<prefix>_solid.stl`    — solid body with CPS channels carved
+- `<output_dir>/<prefix>_solid.stl`    — solid body with channels carved
 - `<output_dir>/<prefix>_channels.stl` — channels alone
 """
 function render_all(sol::ChamberSolution;
@@ -2008,7 +2076,6 @@ function render_all(sol::ChamberSolution;
     infill::Union{InfillSolution,Nothing}=nothing,
     cps_wall_t::Real=-1.0)
     resolution = Float32(resolution)
-    wt = cps_wall_t < 0 ? Float64(sol.params.cps_wall_t_mm) : Float64(cps_wall_t)
     mkpath(output_dir)
     (bmin, bmax) = bbox(sol)
 
@@ -2019,38 +2086,9 @@ function render_all(sol::ChamberSolution;
     println("Resolution : $resolution mm")
     t0 = time()
 
-    grid, xs, ys, zs = voxelize(sol._geometry_sdf, bmin, bmax, resolution; use_gpu=false)
+    grid, ch_grid, xs, ys, zs = voxelize_scene(sol, bmin, bmax, resolution;
+        manifolds=carved_manifolds, infill=infill)
     println("Voxelization   : $(round(time()-t0, digits=2))s")
-
-    ch_grid = fill(1.0f0, size(grid)...)
-
-    plenum_covered = Set{Vec3}()
-    for m in carved_manifolds
-        m.carved || continue
-        for p in covered_ports(m)
-            push!(plenum_covered, p)
-        end
-    end
-    free_ports = filter(p -> !any(q -> sqrt(sum((p - q) .^ 2)) < 0.5f0, plenum_covered),
-        vcat(sol._ports_entry, sol._ports_exit))
-
-    connectors = port_connectors(free_ports, sol._geometry_sdf, sol.channel_radius_mm)
-    carve_sdf!(grid, xs, ys, zs, sol._channel_sdf, bmin, bmax)
-    paint_sdf!(ch_grid, xs, ys, zs, sol._channel_sdf, bmin, bmax)
-    carve_channels!(grid, ch_grid, xs, ys, zs, connectors, sol.channel_radius_mm)
-
-    for mani in carved_manifolds
-        mani.carved || continue
-        (mbmin, mbmax) = bbox(mani)
-        paint_sdf!(grid, xs, ys, zs, mani._trunk_outer_sdf, mbmin, mbmax)
-        carve_sdf!(grid, xs, ys, zs, mani._geometry_sdf, mbmin, mbmax)
-        paint_sdf!(ch_grid, xs, ys, zs, mani._geometry_sdf, mbmin, mbmax)
-    end
-
-    if infill !== nothing
-        recompute_sdf!(grid, resolution)
-        apply_infill!(grid, xs, ys, zs, infill)
-    end
 
     t1 = time()
     export_stl(grid, xs, ys, zs, solid_path)

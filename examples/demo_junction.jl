@@ -73,36 +73,28 @@ function demo_junction_spike(;
                       topology=:annular, dp_max_Pa=dp_max_Pa, upstream=mani_out))
 
     bmin, bmax = bbox(cool_sol)
-    cr = cool_sol.channel_radius_mm
-    wt = Float32(cool_sol.problem.channel_depth_mm)
+    manifolds = ManifoldSolution[mani_in, mani_out]
+
+    # Infill (solve before voxelization so voxelize_scene handles it)
+    infill_sol = if with_infill
+        println("\n=== infill spike ===")
+        solve(InfillProblem(mani_in, 2.0;
+              min_volume_mm3 = min_volume_mm3,
+              lattice_fn     = (p, t) -> sdf_gyroid(p, 0.25f0, t),
+              lattice_t      = lattice_t))
+    else
+        nothing
+    end
 
     println("\n=== voxelise spike solid ===")
-    # Étape 1 : solide de base (rapide — SDF sans canaux)
-    grid, xs, ys, zs = voxelize(cool_sol._solid_sdf, bmin, bmax, res)
+    grid, ch_grid, xs, ys, zs = voxelize_scene(cool_sol, bmin, bmax, res;
+        manifolds=manifolds, infill=infill_sol)
 
-    # Étape 2 : creuser les canaux (spike — 12 canaux espacés, pas besoin de CPS)
-    ch_grid       = fill(1.0f0, size(grid))
-    carve_channels!(grid, ch_grid, xs, ys, zs, cool_sol.paths, cr)
-    ch_grid_only  = copy(ch_grid)   # canaux seuls, sans manifolds — pour l'assemblage
-
-    # Étape 3 : manifolds (trunk solide + cavité/anneau CPS creusés)
-    for m in [mani_in, mani_out]
-        (mbmin, mbmax) = bbox(m)
-        paint_sdf!(grid,    xs, ys, zs, trunk_outer_sdf(m), mbmin, mbmax)
-        carve_sdf!(grid,    xs, ys, zs, geometry_sdf(m),    mbmin, mbmax)
-        paint_sdf!(ch_grid, xs, ys, zs, geometry_sdf(m),    mbmin, mbmax)
-    end
-
-    # Étape 4 (optionnelle) : infill gyroid dans le cœur du spike
-    if with_infill
-        println("\n=== infill spike ===")
-        infill_sol = solve(InfillProblem(mani_in, 2.0;
-                           min_volume_mm3 = min_volume_mm3,
-                           lattice_fn     = (p, t) -> sdf_gyroid(p, 0.25f0, t),
-                           lattice_t      = lattice_t))
-        recompute_sdf!(grid, res)
-        apply_infill!(grid, xs, ys, zs, infill_sol)
-    end
+    # Channels only (without manifolds) — needed for assembly
+    ch_grid_only  = fill(1.0f0, size(grid))
+    _dummy_solid  = fill(-1.0f0, size(grid))
+    carve_channels!(_dummy_solid, ch_grid_only, xs, ys, zs,
+                    cool_sol.paths, cool_sol.channel_radius_mm)
 
     mkpath(OUTPUT_DIR_J)
     save_voxel_grid(joinpath(OUTPUT_DIR_J, "$(prefix)_solid.jls"), grid, xs, ys, zs)
@@ -155,37 +147,12 @@ function demo_junction_chamber(;
                             topology=:annular, dp_max_Pa=dp_max_Pa, upstream=mani_distrib))
 
     bmin, bmax = bbox(ch_sol)
-    cr = ch_sol.channel_radius_mm
-    wt = physics(ch_sol).wall_t_mm
+
+    manifolds = ManifoldSolution[mani_distrib, mani_collect]
 
     println("\n=== voxelise chamber solid ===")
-    # Étape 1 : solide de base (rapide — SDF analytique simple)
-    grid, xs, ys, zs = voxelize(geometry_sdf(ch_sol), bmin, bmax, res)
-
-    # Étape 2 : creuser les canaux (SDF direct, sans CPS)
-    ch_grid = fill(1.0f0, size(grid))
-    ph = physics(ch_sol)
-    if ph.channel_aspect_ratio > 1f0
-        hw = Float32(ph.channel_width_mm)  / 2f0
-        hh = Float32(ph.channel_height_mm) / 2f0
-        carve_channels!(grid, ch_grid, xs, ys, zs, ch_sol.cooling_paths, hw, hh)
-    else
-        carve_channels!(grid, ch_grid, xs, ys, zs, ch_sol.cooling_paths, cr)
-    end
-
-    # End-caps aux extrémités pour connexion propre au manifold
-    entry_caps = [path[1:min(2,end)] for path in ch_sol.cooling_paths]
-    exit_caps  = [path[max(1,end-1):end] for path in ch_sol.cooling_paths]
-    carve_channels!(grid, ch_grid, xs, ys, zs, entry_caps, cr)
-    carve_channels!(grid, ch_grid, xs, ys, zs, exit_caps,  cr)
-
-    # Étape 3 : manifolds (trunk solide + anneau CPS creusé)
-    for m in [mani_distrib, mani_collect]
-        (mbmin, mbmax) = bbox(m)
-        paint_sdf!(grid,    xs, ys, zs, trunk_outer_sdf(m), mbmin, mbmax)
-        carve_sdf!(grid,    xs, ys, zs, geometry_sdf(m),    mbmin, mbmax)
-        paint_sdf!(ch_grid, xs, ys, zs, geometry_sdf(m),    mbmin, mbmax)
-    end
+    grid, ch_grid, xs, ys, zs = voxelize_scene(ch_sol, bmin, bmax, res;
+        manifolds=manifolds)
 
     mkpath(OUTPUT_DIR_J)
     save_voxel_grid(joinpath(OUTPUT_DIR_J, "$(prefix)_solid.jls"), grid, xs, ys, zs)

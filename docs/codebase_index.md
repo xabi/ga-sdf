@@ -231,6 +231,10 @@ Utilisation : `SpikeProblem(F, p_c; combustion=LOX_CH4)` — les 6 champs gaz so
 - `render_all(sol, upstreams...; resolution, carved_manifolds, infill)` — pipeline complet
 - `render_hx(sol; prefix, resolution)`, `render_hx_channels(sol; ...)` — rendu HX
 
+### Scène voxel multi-pass (cem_framework.jl)
+- `voxelize_scene(sol::CoolingSolution, bmin, bmax, res; manifolds, infill, cps, cps_wall_t)` — GPU solid + CPU carve_channels + manifolds + infill → `(grid, ch_grid, xs, ys, zs)`
+- `voxelize_scene(sol::ChamberSolution, bmin, bmax, res; manifolds, infill)` — GPU solid + CPU carve_sdf(channels) + manifolds + infill → `(grid, ch_grid, xs, ys, zs)`
+
 ### Helpers internes notables (cem_framework.jl)
 - `channels_sdf(paths, profile_fn; fixed_up)` — SDF union de tous les canaux d'un chemin
 - `_size_cooling_channels(Q_flow, dp_max, n_ch, D, fluid, L)` → `(d_mm, n_ch, dp, h)`

@@ -213,15 +213,23 @@ function voxelize(scene_fn, bbox_min::Vec3, bbox_max::Vec3, resolution::Float32;
     nx, ny, nz = length(xs), length(ys), length(zs)
     println("Grid       : $(nx) × $(ny) × $(nz) = $(nx*ny*nz) voxels")
 
-    if use_gpu && GPU_BACKEND === :cuda
+    # Auto-fallback: closures capturing Vector/non-isbits data can't run on GPU
+    gpu_ok = use_gpu && isbitstype(typeof(scene_fn))
+
+    if gpu_ok && GPU_BACKEND === :cuda
         println("Backend    : CUDA  ($(CUDA.name(CUDA.device())))")
         _voxelize_cuda(scene_fn, xs, ys, zs, nx, ny, nz)
-    elseif use_gpu && GPU_BACKEND === :metal
+    elseif gpu_ok && GPU_BACKEND === :metal
         println("Backend    : Metal ($(Metal.device().name))")
         _voxelize_metal(scene_fn, xs, ys, zs, nx, ny, nz)
     else
-        use_gpu && GPU_BACKEND === :cpu && println("Backend    : CPU   (no GPU found, falling back)")
-        !use_gpu                        && println("Backend    : CPU   ($(Threads.nthreads()) threads)")
+        if use_gpu && !gpu_ok
+            println("Backend    : CPU   ($(Threads.nthreads()) threads, SDF closure not isbits)")
+        elseif use_gpu && GPU_BACKEND === :cpu
+            println("Backend    : CPU   (no GPU found, falling back)")
+        else
+            println("Backend    : CPU   ($(Threads.nthreads()) threads)")
+        end
         _voxelize_cpu(scene_fn, xs, ys, zs, nx, ny, nz)
     end
 end
@@ -716,6 +724,67 @@ function carve_channels!(solid_grid::Array{Float32,3},
                     sval >= 0f0 && continue   # already void — don't carve outside solid
                     @inbounds solid_grid[i, j, k] = max(sval, r_mm - dist)
                     @inbounds ch_grid[i, j, k]    = min(ch_grid[i, j, k], dist - r_mm)
+                end
+            end
+        end
+    end
+end
+
+"""
+    carve_channels!(solid_grid, ch_grid, xs, ys, zs, paths, hw, hh)
+
+Rectangular cross-section variant: half-width `hw` (radial) and half-height `hh` (axial/Z).
+Local frame: tangent along segment, "up" = Z-projected into cross-section plane,
+"right" = cross(tangent, up).  Box test in (right, up) coordinates.
+"""
+function carve_channels!(solid_grid::Array{Float32,3},
+                         ch_grid::Array{Float32,3},
+                         xs, ys, zs,
+                         paths::Vector{Vector{Vec3}},
+                         hw::Float32, hh::Float32)
+    nx, ny, nz = size(solid_grid)
+    r_bound = sqrt(hw^2 + hh^2)  # bounding radius for AABB
+    z_up = Vec3(0f0, 0f0, 1f0)
+    for path in paths
+        for seg in 1:(length(path) - 1)
+            a   = path[seg]
+            b   = path[seg + 1]
+            ab  = b - a
+            ab2 = dot(ab, ab)
+            ab2 < 1f-12 && continue
+            tang = ab / sqrt(ab2)
+
+            # local frame: right (radial), up (axial)
+            up_raw = z_up - dot(z_up, tang) * tang
+            up_n   = norm(up_raw)
+            up     = up_n > 1f-6 ? up_raw / up_n : Vec3(1f0, 0f0, 0f0)
+            right  = Vec3(tang[2]*up[3] - tang[3]*up[2],
+                          tang[3]*up[1] - tang[1]*up[3],
+                          tang[1]*up[2] - tang[2]*up[1])
+
+            lo = Vec3(min(a[1], b[1]) - r_bound, min(a[2], b[2]) - r_bound, min(a[3], b[3]) - r_bound)
+            hi = Vec3(max(a[1], b[1]) + r_bound, max(a[2], b[2]) + r_bound, max(a[3], b[3]) + r_bound)
+
+            i0 = max(1, searchsortedfirst(xs, lo[1]))
+            i1 = min(nx, searchsortedlast(xs, hi[1]))
+            j0 = max(1, searchsortedfirst(ys, lo[2]))
+            j1 = min(ny, searchsortedlast(ys, hi[2]))
+            k0 = max(1, searchsortedfirst(zs, lo[3]))
+            k1 = min(nz, searchsortedlast(zs, hi[3]))
+
+            for k in k0:k1, j in j0:j1, i in i0:i1
+                p  = Vec3(xs[i], ys[j], zs[k])
+                t  = clamp(dot(p - a, ab) / ab2, 0f0, 1f0)
+                q  = p - a - t * ab          # vector from nearest point on segment
+                qr = abs(dot(q, right))       # distance in "width" direction
+                qu = abs(dot(q, up))          # distance in "height" direction
+                if qr < hw && qu < hh
+                    # signed distance to box boundary (negative inside)
+                    d_box = max(qr - hw, qu - hh)
+                    sval  = @inbounds solid_grid[i, j, k]
+                    sval >= 0f0 && continue
+                    @inbounds solid_grid[i, j, k] = max(sval, -d_box)
+                    @inbounds ch_grid[i, j, k]    = min(ch_grid[i, j, k], d_box)
                 end
             end
         end

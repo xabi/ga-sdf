@@ -151,6 +151,7 @@ export geometry_sdf, trunk_outer_sdf, bbox, entry_sdf, exit_sdf
 export port_positions, port_exits, channel_radius
 export remaining_solid, base_solid, physics
 export covered_ports, solve, render, render_all
+export voxelize_scene
 export apply_infill!, export_stl
 
 # CEM presets
