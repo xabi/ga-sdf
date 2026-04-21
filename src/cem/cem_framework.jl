@@ -1707,7 +1707,7 @@ function solve(prob::ChamberCoolingProblem; verbose=true)
             θ  = atan(pu[2], pu[1])
             Δφ = 2.0f0 * Float32(π) / nch
             dθ = mod(θ + Δφ * 0.5f0, Δφ) - Δφ * 0.5f0
-            Rw = _interp_linear(clamp(z, zt, ze), zpts, rin) + hh
+            Rw = _interp_linear(clamp(z, zt, ze), zpts, rin) + 2.0f0 * hh  # = r_inner + cd
             prof(rq * dθ, rq - Rw)
         end
     end
