@@ -250,6 +250,7 @@ struct CoolingProblem <: CEMProblem
     pitch_factor::Float64          # tube diameters per revolution (:field method)
     Re_min::Float64          # min Reynolds for turbulent HT (0 = dp-only sizing)
     auto_n_channels::Bool             # true = deduce n from geometry + pitch_factor
+    cross_section::Any       # profile fn (x,y)->Float32 for sdf_sweep; nothing = profile_circle
 end
 
 function CoolingProblem(Q_flow_m3s, T_fluid_K, dp_max_Pa, hot_surface_sdf;
@@ -272,7 +273,8 @@ function CoolingProblem(Q_flow_m3s, T_fluid_K, dp_max_Pa, hot_surface_sdf;
     z_base=nothing,
     z_tip=nothing,
     pitch_factor=1.5,
-    Re_min=5000.0)
+    Re_min=5000.0,
+    cross_section=nothing)
     auto_n = n_channels === nothing
     n_ch = auto_n ? 8 : Int(n_channels)   # 8 = placeholder when auto
     d_mm = channel_d_mm !== nothing ? Float64(channel_d_mm) : 0.0  # 0.0 = auto
@@ -293,7 +295,7 @@ function CoolingProblem(Q_flow_m3s, T_fluid_K, dp_max_Pa, hot_surface_sdf;
         z_tip !== nothing ? Float64(z_tip) : nothing,
         Float64(pitch_factor),
         Float64(Re_min),
-        auto_n)
+        auto_n, cross_section)
 end
 
 # ─────────────────────────────────────────────────────────────
@@ -825,6 +827,8 @@ struct SpikeCoolingProblem <: CEMProblem
     cap_h_exit::Float32
     # Chamber coupling: spike body height = chamber z_fond (required)
     chamber_z_fond_mm::Float64
+    # Channel cross-section aspect ratio (width/depth, 1.0 = circular, 4.0 = rect 4:1)
+    channel_aspect_ratio::Float64
 end
 
 function SpikeCoolingProblem(F_N, p_c_Pa, chamber_z_fond_mm;
@@ -854,7 +858,8 @@ function SpikeCoolingProblem(F_N, p_c_Pa, chamber_z_fond_mm;
     path_method      = :field,
     resolution       = 0.5f0,
     cap_h_entry      = 8.0f0,
-    cap_h_exit       = 3.0f0)
+    cap_h_exit       = 3.0f0,
+    channel_aspect_ratio = 1.0)
 
     SpikeCoolingProblem(
         Float64(F_N), Float64(p_c_Pa), Float64(cowl_factor),
@@ -869,7 +874,7 @@ function SpikeCoolingProblem(F_N, p_c_Pa, chamber_z_fond_mm;
         Float64(λ_wall_W_mK),
         Symbol(path_method), Float32(resolution),
         Float32(cap_h_entry), Float32(cap_h_exit),
-        Float64(chamber_z_fond_mm))
+        Float64(chamber_z_fond_mm), Float64(channel_aspect_ratio))
 end
 
 # Convenience constructor: derive chamber_z_fond_mm from a ChamberSolution
@@ -1258,7 +1263,9 @@ function solve(prob::CoolingProblem; verbose::Bool=true)
         error("solid= required to carve channels when hot_surface_sdf is a raw function")
     end
 
-    ch_sdf = channels_sdf(paths, Float32(d_mm / 2))
+    prof     = prob.cross_section !== nothing ? prob.cross_section : profile_circle(Float32(d_mm / 2))
+    fixed_up = prob.cross_section !== nothing   # keep rect orientation on helical paths
+    ch_sdf   = channels_sdf(paths, prof; fixed_up)
     cooled = p -> sdf_subtract(solid_sdf(p), ch_sdf(p))
 
     ports_in = [path[1] for path in paths]
@@ -1907,6 +1914,19 @@ function solve(prob::SpikeCoolingProblem; verbose::Bool=true)
     exit_fn  = p ->   p[3] + (Float32(L_spike) - cap_h_exit)
     res = prob.resolution
 
+    # Build rectangular cross-section profile if aspect_ratio > 1
+    # r_mm = D_h/2 → b_ch (depth) = r_mm*(AR+1)/AR, a_ch (width) = r_mm*(AR+1)
+    # Frame convention with up=(0,0,1): lp[1]=radial(depth), lp[2]=axial(width)
+    AR = prob.channel_aspect_ratio
+    cross_section = if AR > 1.01
+        b_half = Float32(r_mm * (AR + 1.0) / AR / 2.0)   # half-depth (radial)
+        a_half = Float32(r_mm * (AR + 1.0) / 2.0)         # half-width (axial)
+        rc     = min(a_half, b_half) * 0.25f0
+        profile_rounded_rect(b_half, a_half, rc)
+    else
+        nothing
+    end
+
     cool_sol = solve(CoolingProblem(
         prob.Q_flow_m3s, prob.T_cool_in_K, prob.dp_max_Pa, geo.spike_hot;
         solid            = geo.spike_sdf,
@@ -1922,7 +1942,8 @@ function solve(prob::SpikeCoolingProblem; verbose::Bool=true)
         path_method      = prob.path_method,
         profile_fn       = geo.profile_fn,
         z_base           = Float64(h_base - cap_h_entry),
-        z_tip            = Float64(-L_spike + cap_h_exit));
+        z_tip            = Float64(-L_spike + cap_h_exit),
+        cross_section    = cross_section);
         verbose=verbose)
 
     cool_sol
