@@ -654,6 +654,8 @@ struct ChamberProblem <: CEMProblem
     z_exit_offset_mm::Float64
     z_entry_offset_mm::Float64
     cowl_factor::Float64
+    dome_shape::Symbol
+    L_star::Float64
 end
 
 function ChamberProblem(F_N, p_c_Pa;
@@ -665,13 +667,15 @@ function ChamberProblem(F_N, p_c_Pa;
     T_wall_K=900.0,
     z_exit_offset_mm=1.0,
     z_entry_offset_mm=1.0,
-    cowl_factor=1.5)
+    cowl_factor=1.5,
+    dome_shape=:cosine,
+    L_star=1.2)
     ChamberProblem(Float64(F_N), Float64(p_c_Pa),
         Float64(wall_t_min_mm), Float64(R_max_ratio),
         Int(n_pts), Float64(σ_y_Pa), Float64(safety_factor),
         Float64(T_wall_K),
         Float64(z_exit_offset_mm), Float64(z_entry_offset_mm),
-        Float64(cowl_factor))
+        Float64(cowl_factor), Symbol(dome_shape), Float64(L_star))
 end
 
 # Inconel 718 yield strength knockdown vs temperature
@@ -819,9 +823,11 @@ struct SpikeCoolingProblem <: CEMProblem
     resolution::Float32
     cap_h_entry::Float32
     cap_h_exit::Float32
+    # Chamber coupling: spike body height = chamber z_fond (required)
+    chamber_z_fond_mm::Float64
 end
 
-function SpikeCoolingProblem(F_N, p_c_Pa;
+function SpikeCoolingProblem(F_N, p_c_Pa, chamber_z_fond_mm;
     combustion      = LOX_RP1,
     cowl_factor     = 1.5,
     gamma_c         = combustion.gamma,
@@ -862,7 +868,13 @@ function SpikeCoolingProblem(F_N, p_c_Pa;
         Int(n_channels), Float64(channel_radius_mm), Float64(channel_depth_mm),
         Float64(λ_wall_W_mK),
         Symbol(path_method), Float32(resolution),
-        Float32(cap_h_entry), Float32(cap_h_exit))
+        Float32(cap_h_entry), Float32(cap_h_exit),
+        Float64(chamber_z_fond_mm))
+end
+
+# Convenience constructor: derive chamber_z_fond_mm from a ChamberSolution
+function SpikeCoolingProblem(F_N, p_c_Pa, chamber::ChamberSolution; kwargs...)
+    SpikeCoolingProblem(F_N, p_c_Pa, Float64(physics(chamber).z_fond_mm); kwargs...)
 end
 
 # ─────────────────────────────────────────────────────────────
@@ -1590,7 +1602,9 @@ function solve(prob::ChamberProblem; verbose=true)
         R_max_ratio=prob.R_max_ratio,
         n_pts=prob.n_pts,
         z_exit_offset_mm=prob.z_exit_offset_mm,
-        z_entry_offset_mm=prob.z_entry_offset_mm)
+        z_entry_offset_mm=prob.z_entry_offset_mm,
+        dome_shape=prob.dome_shape,
+        L_star=prob.L_star)
 
     verbose && @printf(
         "ChamberProblem  F=%.0fN  p_c=%.2fMPa  wall_t=%.2fmm  z_fond=%.1fmm\n",
@@ -1734,7 +1748,9 @@ function solve(prob::ChamberCoolingProblem; verbose=true)
         spiral_turns=st,
         n_pts=prob.n_pts,
         z_exit_offset_mm=ch_prob.z_exit_offset_mm,
-        z_entry_offset_mm=ch_prob.z_entry_offset_mm)
+        z_entry_offset_mm=ch_prob.z_entry_offset_mm,
+        dome_shape=ch_prob.dome_shape,
+        L_star=ch_prob.L_star)
 
     cr = Float32(ch.channel_r_mm)
 
@@ -1756,6 +1772,7 @@ function solve(prob::ChamberCoolingProblem; verbose=true)
         plane = Bivec3(1.0f0, 0.0f0, 0.0f0)
         function (p::Vec3)
             z  = p[3]
+            (z < zx - hh || z > ze + hh) && return 1.0f0  # hors de la plage z du canal
             s  = clamp((ze - z) / Lch, 0.0f0, 1.0f0)
             Ru = make_rotor(plane, -2.0f0 * Float32(π) * stf * s)
             pu = apply_rotor(Ru, p)
@@ -1790,8 +1807,7 @@ end
 function solve(prob::SpikeCoolingProblem; verbose::Bool=true)
     # ── 1. Geometry ───────────────────────────────────────────────────────────
     params  = size_aerospike(prob.F_N, prob.p_c_Pa; cowl_factor=prob.cowl_factor)
-    ch_geo  = chamber_setup(params)
-    h_base  = ch_geo.z_fond
+    h_base  = Float32(prob.chamber_z_fond_mm)
     geo     = spike_setup(params; h_base=h_base)
     L_spike = geo.L_spike
     R_throat = Float64(geo.R_throat)   # mm — tightest radius → packing constraint

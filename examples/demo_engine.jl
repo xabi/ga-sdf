@@ -350,10 +350,7 @@ end
 Voxelise le spike (SpikeCoolingProblem NLP + infill) et sauvegarde les grilles.
 Doit être lancé avant `demo_junction_assemble()`.
 """
-function demo_junction_spike(;
-        F_N            = 10_000.0,
-        p_c            = 5e6,
-        cowl_factor    = 1.5,
+function demo_junction_spike(chamber_sol::ChamberSolution;
         resolution     = 0.5,
         dp_max_Pa      = 20_000.0,
         with_infill    = true,
@@ -361,26 +358,36 @@ function demo_junction_spike(;
         min_volume_mm3 = 200,
         prefix         = "junction_spike")
 
-    res    = Float32(resolution)
-    params = size_aerospike(Float64(F_N), Float64(p_c); cowl_factor=cowl_factor)
-
-    ch_geo  = chamber_setup(params)
-    h_base  = ch_geo.z_fond
+    ch_prob = chamber_sol.problem
+    F_N     = ch_prob.F_N
+    p_c     = ch_prob.p_c_Pa
+    res     = Float32(resolution)
+    params  = size_aerospike(F_N, p_c; cowl_factor=ch_prob.cowl_factor)
+    h_base  = Float32(physics(chamber_sol).z_fond_mm)
     geo     = spike_setup(params; h_base=h_base)
 
-    cool_sol = solve(SpikeCoolingProblem(F_N, p_c;
-        cowl_factor   = cowl_factor,
+    cool_sol = solve(SpikeCoolingProblem(F_N, p_c, chamber_sol;
+        cowl_factor   = ch_prob.cowl_factor,
         Q_flow_m3s    = 2e-5,
         dp_max_Pa     = dp_max_Pa,
         fluid         = LOX,
         resolution    = res))
 
+    # mani_out : collecteur axial (dome) à la pointe → tube axial vers le haut
     trunk_out = Vec3(0f0, 0f0, Float32(h_base + 2f0))
     mani_out  = solve(ManifoldProblem(:collect, 2e-5, trunk_out, cool_sol;
                       topology=:dome, dp_max_Pa=dp_max_Pa, upstream=cool_sol))
-    trunk_in  = Vec3(0f0, 2f0, Float32(h_base + 4f0))
+
+    # mani_in : anneau distributeur au niveau des ports d'entrée, à l'extérieur radial du corps
+    # Même approche que les manifolds de la chambre : trunk positionné radialement à l'extérieur,
+    # au même niveau z que les ports d'entrée des canaux.
+    ports_in  = port_positions(cool_sol)
+    z_in      = Float32(sum(p[3] for p in ports_in) / length(ports_in))
+    R_trunk   = geo.R_mount + 10f0
+    trunk_in  = Vec3(R_trunk, 0f0, z_in)
     mani_in   = solve(ManifoldProblem(:distribute, 2e-5, trunk_in, cool_sol;
-                      topology=:annular, dp_max_Pa=dp_max_Pa, upstream=mani_out))
+                      topology=:annular, dp_max_Pa=dp_max_Pa, upstream=mani_out,
+                      wall_margin=0.0, pipe_wall_t=1.5))
 
     bmin, bmax = bbox(cool_sol)
     manifolds  = ManifoldSolution[mani_in, mani_out]
@@ -430,6 +437,8 @@ function demo_junction_chamber(;
         z_exit_offset_mm  = 1.0,
         resolution        = 0.35,
         dp_max_Pa         = 20_000.0,
+        dome_shape        = :hemisphere,
+        L_star            = 1.2,
         prefix            = "junction_chamber")
 
     res    = Float32(resolution)
@@ -437,7 +446,9 @@ function demo_junction_chamber(;
                                   cowl_factor       = cowl_factor,
                                   wall_t_min_mm     = wall_t_min_mm,
                                   z_entry_offset_mm = z_entry_offset_mm,
-                                  z_exit_offset_mm  = z_exit_offset_mm))
+                                  z_exit_offset_mm  = z_exit_offset_mm,
+                                  dome_shape        = dome_shape,
+                                  L_star            = L_star))
     ch_sol = solve(ChamberCoolingProblem(ch_geo;
                                   n_channels        = n_channels,
                                   Q_flow_m3s        = Q_flow_m3s,
@@ -462,7 +473,7 @@ function demo_junction_chamber(;
     save_voxel_grid(joinpath(OUTPUT_DIR, "$(prefix)_solid.jls"),    grid,    xs, ys, zs)
     save_voxel_grid(joinpath(OUTPUT_DIR, "$(prefix)_channels.jls"), ch_grid, xs, ys, zs)
 
-    return ch_sol, mani_distrib, mani_collect
+    return ch_geo, ch_sol, mani_distrib, mani_collect
 end
 
 """

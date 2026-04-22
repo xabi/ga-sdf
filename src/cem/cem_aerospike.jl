@@ -357,13 +357,14 @@ function chamber_setup(params;
                        spiral_turns::Float64     = 0.5,
                        n_pts::Int                = 80,
                        z_exit_offset_mm::Float64 = 1.0,
-                       z_entry_offset_mm::Float64= 1.0)
+                       z_entry_offset_mm::Float64= 1.0,
+                       dome_shape::Symbol        = :cosine,
+                       L_star::Float64           = 1.2)
 
     L_conv   = Float32(params.L_conv)
     R_cowl_t = Float32(params.R_cowl_t)
     R_c      = Float32(params.R_c)
     A_t      = Float64(params.A_t)           # m²
-    L_star   = 1.2                           # m (caractéristique LOX/RP-1)
 
     z_throat = 0f0
 
@@ -373,56 +374,87 @@ function chamber_setup(params;
     cr = Float32(channel_r_mm > 0.0 ? channel_r_mm : wall_t_mm / 2.0)
     cd = Float32(channel_depth_mm > 0.0 ? channel_depth_mm : wall_t_mm / 2.0)  # depth from hot face to path centre
 
-    # ── Profil intérieur paramétrique ─────────────────────────────────────────
-    # Profil en cosinus de R_cowl_t (z=0) → R_max (z=z_fond).
-    # Volume cible V_c = L_star × A_t.  z_fond est résolu pour atteindre V_c.
-    #
-    # r_inner(z) =
-    #   z ∈ [0, L_conv]      : linéaire R_cowl_t → R_c   (section convergente)
-    # Profil intérieur (vide gaz) :
-    #   t ∈ [0, 0.5] : montée R_c → R_max  (demi-cosinus)
-    #   t ∈ [0.5, 1] : descente R_max → 0  (demi-cosinus)
-    # Profil extérieur (paroi) = intérieur + wall_t, avec calotte fermée
-    # sur wall_t supplémentaire (z_top → z_top + wall_t, r = wall_t → 0)
     R_max    = Float64(R_c) * R_max_ratio
-
-    # Forme normalisée r_shape(t), t ∈ [0,1]
-    r_shape = function(t::Float64)
-        t <= 0.5 ? Float64(R_c) + (R_max - Float64(R_c)) * (1 - cos(π * t * 2)) / 2 :
-                   R_max * cos(π * (t - 0.5))
-    end
-
-    # Volume du dôme par intégration numérique
-    N_int    = 1000
-    integral = sum(r_shape(i / N_int)^2 for i in 0:N_int) / (N_int + 1)
     V_conv   = π/3 * (Float64(R_cowl_t)^2 + Float64(R_cowl_t)*Float64(R_c) + Float64(R_c)^2) * Float64(L_conv)
     V_target = L_star * A_t * 1e9   # mm³
-    H_dome   = max(1.0, (V_target - V_conv) / (π * integral))
 
-    z_top      = Float32(Float64(L_conv) + H_dome)   # sommet du vide intérieur
-    z_fond = z_top + wall_t                       # sommet de la paroi extérieure
-
-    # ── Profil intérieur : throat → convergent → dôme → fermeture à r=0 ──────
-    N_prof  = 200
+    # ── Profil intérieur : throat → convergent → dôme ─────────────────────────
     z_inner_f = Float32[]
     r_inner_f = Float32[]
-    for i in 0:20           # convergent
+    for i in 0:20           # convergent linéaire R_cowl_t → R_c
         t = i / 20f0
         push!(z_inner_f, t * L_conv)
         push!(r_inner_f, R_cowl_t + (R_c - R_cowl_t) * t)
     end
-    for i in 1:N_prof       # dôme (R_c → R_max → 0)
-        t  = i / N_prof
-        push!(z_inner_f, L_conv + Float32(t * H_dome))
-        push!(r_inner_f, max(0f0, Float32(r_shape(t))))
+
+    local H_dome::Float64, z_top::Float32, z_fond::Float32
+
+    if dome_shape == :cosine
+        # Profil cosinus : R_c → R_max → 0  sur t ∈ [0,1]
+        r_shape = function(t::Float64)
+            t <= 0.5 ? Float64(R_c) + (R_max - Float64(R_c)) * (1 - cos(π * t * 2)) / 2 :
+                       R_max * cos(π * (t - 0.5))
+        end
+        N_int    = 1000
+        integral = sum(r_shape(i / N_int)^2 for i in 0:N_int) / (N_int + 1)
+        H_dome   = max(1.0, (V_target - V_conv) / (π * integral))
+        z_top    = Float32(Float64(L_conv) + H_dome)
+        z_fond   = z_top + wall_t
+
+        N_prof = 200
+        for i in 1:N_prof
+            t = i / N_prof
+            push!(z_inner_f, L_conv + Float32(t * H_dome))
+            push!(r_inner_f, max(0f0, Float32(r_shape(t))))
+        end
+
+    elseif dome_shape == :hemisphere
+        # Dôme hémisphérique :
+        #   1. Transition conique R_c → R_max  (hauteur = R_max - R_c)
+        #   2. Cylindre à R_max               (hauteur résolue pour atteindre V_target)
+        #   3. Calotte hémisphérique R_max → 0 (hauteur = R_max)
+        H_trans = R_max - Float64(R_c)
+        V_cone  = π/3 * H_trans * (Float64(R_c)^2 + Float64(R_c)*R_max + R_max^2)
+        H_hemi  = R_max
+        V_hemi  = 2π * R_max^3 / 3
+        H_cyl   = max(0.0, (V_target - V_conv - V_cone - V_hemi) / (π * R_max^2))
+        H_dome  = H_trans + H_cyl + H_hemi
+        z_top   = Float32(Float64(L_conv) + H_dome)
+        z_fond  = z_top + wall_t
+
+        # Transition conique
+        N_trans = max(10, round(Int, H_trans))
+        for i in 1:N_trans
+            t = Float64(i) / N_trans
+            push!(z_inner_f, Float32(Float64(L_conv) + t * H_trans))
+            push!(r_inner_f, Float32(Float64(R_c) + t * (R_max - Float64(R_c))))
+        end
+        # Cylindre
+        if H_cyl > 0.5
+            N_cyl = max(5, round(Int, H_cyl))
+            for i in 1:N_cyl
+                push!(z_inner_f, Float32(Float64(L_conv) + H_trans + H_cyl * i / N_cyl))
+                push!(r_inner_f, Float32(R_max))
+            end
+        end
+        # Calotte hémisphérique : r(α)=R_max·cos(α), z(α)=z_base+R_max·sin(α)
+        N_hemi     = max(40, round(Int, H_hemi))
+        z_cap_base = Float64(L_conv) + H_trans + H_cyl
+        for i in 1:N_hemi
+            α = π/2 * Float64(i) / N_hemi
+            push!(z_inner_f, Float32(z_cap_base + R_max * sin(α)))
+            push!(r_inner_f, Float32(max(0.0, R_max * cos(α))))
+        end
+    else
+        error("dome_shape must be :cosine or :hemisphere, got :$dome_shape")
     end
 
     # ── Profil extérieur : inner + wall_t, puis calotte fermée ────────────────
     z_outer_f = [z_inner_f; z_fond]
     r_outer_f = [r_inner_f .+ wall_t; 0f0]
 
-    @printf("ChamberSetup — R_cowl_t=%.1fmm  R_c=%.1fmm  R_max=%.1fmm  L_conv=%.1fmm\n",
-            R_cowl_t, R_c, R_max, L_conv)
+    @printf("ChamberSetup — R_cowl_t=%.1fmm  R_c=%.1fmm  R_max=%.1fmm  L_conv=%.1fmm  dome=%s\n",
+            R_cowl_t, R_c, R_max, L_conv, dome_shape)
     @printf("               H_dome=%.1fmm  z_top=%.1fmm  z_fond=%.1fmm  (vs L_c=%.1fmm)\n",
             H_dome, z_top, z_fond, params.L_c)
     @printf("               wall_t=%.2fmm  n_ch=%d  r_ch=%.2fmm  depth=%.2fmm\n",
