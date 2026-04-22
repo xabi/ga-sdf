@@ -103,6 +103,9 @@ function solve_chain(prob::ChamberCoolingProblem;
         n_channels           = prob.n_channels > 0 ? prob.n_channels : nothing,
         pitch_factor         = prob.pitch_factor,
         channel_aspect_ratio = prob.channel_aspect_ratio,
+        e_land_min_mm        = prob.e_land_min_mm,
+        b_ch_min_mm          = prob.b_ch_min_mm,
+        b_ch_max_mm          = prob.b_ch_max_mm,
         n_pts                = prob.n_pts,
         λ_wall_W_mK         = prob.λ_wall_W_mK)
 

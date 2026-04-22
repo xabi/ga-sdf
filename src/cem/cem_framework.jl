@@ -633,11 +633,12 @@ Size the annular combustion chamber geometry and structural wall (no channels).
 Use `ChamberCoolingProblem` to add cooling channels.
 
 # Keyword arguments
-- `wall_t_min_mm` : minimum wall thickness floor [mm] (default 2.0)
+- `wall_t_min_mm` : absolute minimum wall thickness floor [mm] (default 2.0, manufacturing)
 - `R_max_ratio`   : dome max radius / cowl radius (default 1.5)
 - `n_pts`         : path resolution hint (default 80)
-- `σ_y_Pa`        : yield strength [Pa] (default 550e6 — Inconel 718)
-- `safety_factor` : structural safety factor (default 1.5)
+- `σ_y_Pa`        : room-temperature yield strength [Pa] (default 1100e6 — Inconel 718)
+- `safety_factor` : structural safety factor (default 2.5)
+- `T_wall_K`      : operational hot-face temperature for σ_y knockdown [K] (default 900)
 - `cowl_factor`   : R_cowl_t / R_t_eq (default 1.5)
 - `z_exit_offset_mm` / `z_entry_offset_mm` : channel path end offsets [mm]
 """
@@ -649,6 +650,7 @@ struct ChamberProblem <: CEMProblem
     n_pts::Int
     σ_y_Pa::Float64
     safety_factor::Float64
+    T_wall_K::Float64
     z_exit_offset_mm::Float64
     z_entry_offset_mm::Float64
     cowl_factor::Float64
@@ -658,16 +660,26 @@ function ChamberProblem(F_N, p_c_Pa;
     wall_t_min_mm=2.0,
     R_max_ratio=1.5,
     n_pts=80,
-    σ_y_Pa=550e6,
-    safety_factor=1.5,
+    σ_y_Pa=1100e6,
+    safety_factor=2.5,
+    T_wall_K=900.0,
     z_exit_offset_mm=1.0,
     z_entry_offset_mm=1.0,
     cowl_factor=1.5)
     ChamberProblem(Float64(F_N), Float64(p_c_Pa),
         Float64(wall_t_min_mm), Float64(R_max_ratio),
         Int(n_pts), Float64(σ_y_Pa), Float64(safety_factor),
+        Float64(T_wall_K),
         Float64(z_exit_offset_mm), Float64(z_entry_offset_mm),
         Float64(cowl_factor))
+end
+
+# Inconel 718 yield strength knockdown vs temperature
+# Data points: room temp → high temp degradation
+function _inconel718_σy_knockdown(T_K::Float64)
+    T_pts = Float32[293, 600, 700, 800, 900, 1000, 1100, 1200]
+    k_pts = Float32[1.000, 0.950, 0.870, 0.750, 0.600, 0.430, 0.250, 0.120]
+    Float64(_interp_linear(Float32(clamp(T_K, 293.0, 1200.0)), T_pts, k_pts))
 end
 
 struct ChamberSolution <: CEMSolution
@@ -693,8 +705,11 @@ physics(s::ChamberSolution) = s._params
     ChamberCoolingProblem(chamber::ChamberSolution; kwargs...)
 
 NLP cooling design for an annular combustion chamber.
-Optimises `(n_channels, spiral_turns)` to minimise wall temperature
+Optimises `(n_channels, spiral_turns, channel_height)` to minimise wall temperature
 under dp and T_wall constraints.  Returns a `CoolingSolution`.
+
+Channel height `b_ch` is a free NLP variable in `[b_ch_min_mm, b_ch_max_mm]`.
+Final wall thickness: `max(structural_t_lame, 2·e_land_min_mm + b_ch_opt)`.
 
 # Keyword arguments
 - `combustion`          : combustion gas preset (default `LOX_RP1`)
@@ -706,6 +721,9 @@ under dp and T_wall constraints.  Returns a `CoolingSolution`.
 - `n_channels`          : number of channels (nothing = auto NLP)
 - `pitch_factor`        : max pitch / channel_width (default 1.5)
 - `channel_aspect_ratio`: width/height ratio (1.0 = circular, default 4.0)
+- `e_land_min_mm`       : minimum land thickness each side of channel [mm] (default 0.8)
+- `b_ch_min_mm`         : minimum channel height [mm] (default 0.5)
+- `b_ch_max_mm`         : maximum channel height [mm] (default 6.0)
 - `n_pts`               : path resolution (default 80)
 - `λ_wall_W_mK`         : wall thermal conductivity [W/(m·K)] (default 11.0)
 """
@@ -720,6 +738,9 @@ struct ChamberCoolingProblem <: CEMProblem
     n_channels::Int          # 0 = auto
     pitch_factor::Float64
     channel_aspect_ratio::Float64
+    e_land_min_mm::Float64
+    b_ch_min_mm::Float64
+    b_ch_max_mm::Float64
     n_pts::Int
     λ_wall_W_mK::Float64
 end
@@ -734,6 +755,9 @@ function ChamberCoolingProblem(chamber::ChamberSolution;
     n_channels=nothing,
     pitch_factor=1.5,
     channel_aspect_ratio=4.0,
+    e_land_min_mm=0.8,
+    b_ch_min_mm=0.5,
+    b_ch_max_mm=6.0,
     n_pts=80,
     λ_wall_W_mK=11.0)
     n_ch = n_channels !== nothing ? Int(n_channels) : 0
@@ -741,6 +765,7 @@ function ChamberCoolingProblem(chamber::ChamberSolution;
         Float64(Q_flow_m3s), Float64(dp_max_Pa_ch),
         Float64(T_wall_max_K), Float64(T_cool_in_K),
         n_ch, Float64(pitch_factor), Float64(channel_aspect_ratio),
+        Float64(e_land_min_mm), Float64(b_ch_min_mm), Float64(b_ch_max_mm),
         Int(n_pts), Float64(λ_wall_W_mK))
 end
 
@@ -1544,10 +1569,20 @@ Build the annular combustion chamber geometry (structural wall only, no channels
 function solve(prob::ChamberProblem; verbose=true)
     params = size_aerospike(prob.F_N, prob.p_c_Pa; cowl_factor=prob.cowl_factor)
 
-    # Lamé thin-wall structural sizing
-    σ_adm = prob.σ_y_Pa / prob.safety_factor
-    t_lame = Float64(params.R_c) * 1e-3 * prob.p_c_Pa / (σ_adm - prob.p_c_Pa / 2) * 1e3  # mm
+    # Lamé thick-wall structural sizing with temperature knockdown on σ_y
+    knockdown = _inconel718_σy_knockdown(prob.T_wall_K)
+    σ_y_hot   = prob.σ_y_Pa * knockdown
+    σ_adm     = σ_y_hot / prob.safety_factor
+    R_c_m     = Float64(params.R_c) * 1e-3
+    p         = prob.p_c_Pa
+    # Lamé thick-wall: t = R_i*(sqrt((σ_adm+p)/(σ_adm-p)) - 1)
+    t_lame = R_c_m * (sqrt((σ_adm + p) / (σ_adm - p)) - 1.0) * 1e3   # mm
     wall_t_mm = max(t_lame, prob.wall_t_min_mm)
+
+    verbose && @printf(
+        "ChamberProblem — Lamé t=%.2fmm (σ_y=%.0fMPa×%.2f=%.0fMPa/SF%.1f at %.0fK)  wall_t=%.2fmm\n",
+        t_lame, prob.σ_y_Pa/1e6, knockdown, σ_y_hot/1e6, prob.safety_factor,
+        prob.T_wall_K, wall_t_mm)
 
     ch = chamber_setup(params;
         n_channels=0,
@@ -1581,8 +1616,8 @@ function solve(prob::ChamberCoolingProblem; verbose=true)
     ch_prob = ch_sol.problem
     p_geom  = physics(ch_sol)   # (wall_t_mm, R_c_mm, R_cowl_t_mm, z_exit_mm, z_fond_mm)
 
-    params    = size_aerospike(ch_prob.F_N, ch_prob.p_c_Pa; cowl_factor=ch_prob.cowl_factor)
-    wall_t_mm = Float64(p_geom.wall_t_mm)
+    params          = size_aerospike(ch_prob.F_N, ch_prob.p_c_Pa; cowl_factor=ch_prob.cowl_factor)
+    wall_t_struct   = Float64(p_geom.wall_t_mm)  # structural minimum from ChamberProblem
 
     # ── Bartz HTC at throat ──────────────────────────────────────────────────
     D_t_m = 2.0 * Float64(params.R_t_eq) / 1000.0
@@ -1590,54 +1625,59 @@ function solve(prob::ChamberCoolingProblem; verbose=true)
     h_g, T_aw = bartz_htc(ch_prob.p_c_Pa, D_t_m, comb.c_star,
         comb.mu_g, comb.cp_g, comb.Pr_g, comb.T_c_K, comb.gamma)
 
-    fl  = prob.fluid
-    L_m = (Float64(params.L_c) + Float64(params.L_conv)) * 1e-3
-    R_c_m = Float64(params.R_c) / 1000.0
+    fl        = prob.fluid
+    L_m       = (Float64(params.L_c) + Float64(params.L_conv)) * 1e-3
+    R_c_m     = Float64(params.R_c) / 1000.0
+    AR        = prob.channel_aspect_ratio
+    e_land    = prob.e_land_min_mm          # minimum land each side [mm]
+    t_w_eff   = e_land * 1e-3              # effective conduction depth: inner land [m]
 
-    # ── Channel cross-section ────────────────────────────────────────────────
-    AR    = prob.channel_aspect_ratio
-    b_ch  = wall_t_mm / 2.0
-    a_ch  = AR > 1.0 ? AR * b_ch : 2.0 * b_ch
-    A_ch_m = AR > 1.0 ? (a_ch * b_ch * 1e-6) : (π * (b_ch * 1e-3)^2)
-    D_h_m  = AR > 1.0 ? (2.0 * a_ch * b_ch / (a_ch + b_ch) * 1e-3) : (2.0 * b_ch * 1e-3)
+    # ── Channel cross-section — functions of channel height b [mm] ───────────
+    _a_ch   = b -> AR > 1.0 ? AR * b : 2.0 * b
+    _A_ch_m = b -> AR > 1.0 ? (_a_ch(b) * b * 1e-6) : (π * (b * 1e-3)^2)
+    _D_h_m  = b -> AR > 1.0 ? (2.0 * _a_ch(b) * b / (_a_ch(b) + b) * 1e-3) : (2.0 * b * 1e-3)
 
-    # ── n bounds: coverage + geometric packing ───────────────────────────────
-    n_min_cov  = max(1, ceil(Int, 2π * Float64(params.R_c) / (prob.pitch_factor * a_ch)))
-    n_max_geom = max(n_min_cov, floor(Int, 2π * Float64(params.R_c) / a_ch))
+    # ── n bounds at mid-range b (conservative estimate for packing) ──────────
+    b_mid      = (prob.b_ch_min_mm + prob.b_ch_max_mm) / 2.0
+    a_ch_mid   = _a_ch(b_mid)
+    n_min_cov  = max(1, ceil(Int, 2π * Float64(params.R_c) / (prob.pitch_factor * a_ch_mid)))
+    n_max_geom = max(n_min_cov, floor(Int, 2π * Float64(params.R_c) / a_ch_mid))
 
-    Q        = max(prob.Q_flow_m3s, 1e-8)
-    t_w      = wall_t_mm * 1e-3
-    λ_w      = prob.λ_wall_W_mK
+    Q         = max(prob.Q_flow_m3s, 1e-8)
+    λ_w       = prob.λ_wall_W_mK
     T_cool_in = prob.T_cool_in_K
 
-    _v      = n -> Q / (n * A_ch_m)
-    _Re     = n -> fl.ρ * _v(n) * D_h_m / fl.μ
-    _h0     = n -> 0.023 * _Re(n)^0.8 * fl.Pr^0.4 * fl.k / D_h_m
-    _R_hx   = st -> (R_c_m^2 + (L_m / (2π * st))^2) / R_c_m
-    _κ      = st -> D_h_m / (2.0 * _R_hx(st))
-    _h_cool = (n, st) -> _h0(n) * (1.0 + 3.5 * _κ(st))
-    _U      = (n, st) -> 1.0 / (1.0 / h_g + t_w / λ_w + 1.0 / _h_cool(n, st))
-    _T_wall = (n, st) -> T_aw - _U(n, st) * (T_aw - T_cool_in) / h_g
-    _f_bl   = n -> 0.316 * _Re(n)^(-0.25)
-    _L_hx   = st -> sqrt(L_m^2 + (st * 2π * R_c_m)^2)
-    _dp     = (n, st) -> _f_bl(n) * (_L_hx(st) / D_h_m) * fl.ρ * _v(n)^2 / 2.0
+    # Thermal and hydraulic kernels — 3 variables: (n, b, st)
+    _v      = (n, b) -> Q / (n * _A_ch_m(b))
+    _Re     = (n, b) -> fl.ρ * _v(n, b) * _D_h_m(b) / fl.μ
+    _h0     = (n, b) -> 0.023 * _Re(n, b)^0.8 * fl.Pr^0.4 * fl.k / _D_h_m(b)
+    _R_hx   = st    -> (R_c_m^2 + (L_m / (2π * st))^2) / R_c_m
+    _κ      = (b, st) -> _D_h_m(b) / (2.0 * _R_hx(st))
+    _h_cool = (n, b, st) -> _h0(n, b) * (1.0 + 3.5 * _κ(b, st))
+    _U      = (n, b, st) -> 1.0 / (1.0 / h_g + t_w_eff / λ_w + 1.0 / _h_cool(n, b, st))
+    _T_wall = (n, b, st) -> T_aw - _U(n, b, st) * (T_aw - T_cool_in) / h_g
+    _f_bl   = (n, b)    -> 0.316 * _Re(n, b)^(-0.25)
+    _L_hx   = st        -> sqrt(L_m^2 + (st * 2π * R_c_m)^2)
+    _dp     = (n, b, st) -> _f_bl(n, b) * (_L_hx(st) / _D_h_m(b)) * fl.ρ * _v(n, b)^2 / 2.0
 
     model = Model(Ipopt.Optimizer)
     verbose || set_silent(model)
 
     n_start  = Float64(clamp(div(n_min_cov + n_max_geom, 2), n_min_cov, n_max_geom))
     st_start = 0.1
+    b_start  = clamp(2.0, prob.b_ch_min_mm, prob.b_ch_max_mm)
 
-    @variable(model, Float64(n_min_cov) <= n <= Float64(n_max_geom), start = n_start)
-    @variable(model, 1e-3 <= st <= 1.0, start = st_start)
+    @variable(model, Float64(n_min_cov) <= n  <= Float64(n_max_geom), start = n_start)
+    @variable(model, 1e-3              <= st  <= 1.0,                 start = st_start)
+    @variable(model, prob.b_ch_min_mm  <= b   <= prob.b_ch_max_mm,   start = b_start)
 
-    @operator(model, op_T_wall, 2, _T_wall)
-    @operator(model, op_dp, 2, _dp)
+    @operator(model, op_T_wall, 3, _T_wall)
+    @operator(model, op_dp,     3, _dp)
 
-    @constraint(model, op_T_wall(n, st) <= prob.T_wall_max_K)
-    @constraint(model, op_dp(n, st) <= prob.dp_max_Pa_ch)
+    @constraint(model, op_T_wall(n, b, st) <= prob.T_wall_max_K)
+    @constraint(model, op_dp(n, b, st)     <= prob.dp_max_Pa_ch)
 
-    @objective(model, Min, op_T_wall(n, st))
+    @objective(model, Min, op_T_wall(n, b, st))
 
     optimize!(model)
 
@@ -1646,26 +1686,40 @@ function solve(prob::ChamberCoolingProblem; verbose=true)
         JuMP.MOI.ALMOST_LOCALLY_SOLVED) && has_values(model)
 
     if conv_nlp
-        n_opt = clamp(round(Int, value(n)), n_min_cov, n_max_geom)
-        st    = clamp(value(st), 1e-3, 1.0)
+        n_opt  = clamp(round(Int, value(n)), n_min_cov, n_max_geom)
+        st     = clamp(value(st), 1e-3, 1.0)
+        b_opt  = clamp(value(b), prob.b_ch_min_mm, prob.b_ch_max_mm)
     else
-        @warn "ChamberCoolingProblem NLP: $(stat_nlp) — fallback n=$(n_min_cov), st=0.1"
+        @warn "ChamberCoolingProblem NLP: $(stat_nlp) — fallback n=$(n_min_cov), st=0.1, b=$(b_start)"
         n_opt = n_min_cov
         st    = 0.1
+        b_opt = b_start
     end
 
-    n_ch   = prob.n_channels > 0 ? prob.n_channels : n_opt
-    r_mm   = D_h_m * 1e3 / 2.0
-    Tw_sol = _T_wall(Float64(n_ch), st)
-    dp_sol = _dp(Float64(n_ch), st)
+    n_ch  = prob.n_channels > 0 ? prob.n_channels : n_opt
+    b_ch  = b_opt
+    a_ch  = _a_ch(b_ch)
+    D_h_m = _D_h_m(b_ch)
+    r_mm  = D_h_m * 1e3 / 2.0
+
+    # Final wall thickness: max of structural minimum and channel geometry requirement
+    # (inner land + channel height + outer land)
+    wall_t_mm = max(wall_t_struct, 2.0 * e_land + b_ch)
+    # Path centre depth from hot face: inner land + b_ch/2
+    cd_mm = e_land + b_ch / 2.0
+
+    Tw_sol = _T_wall(Float64(n_ch), b_ch, st)
+    dp_sol = _dp(Float64(n_ch), b_ch, st)
 
     if verbose
         shape_str = AR > 1.0 ?
             @sprintf("rect %.0f:1 (a=%.2fmm b=%.2fmm D_h=%.2fmm)", AR, a_ch, b_ch, D_h_m * 1e3) :
             @sprintf("circ r=%.2fmm", b_ch)
         @printf("  ChamberCoolingProblem NLP %s\n", string(stat_nlp))
-        @printf("  n=%d [%d…%d]  spiral=%.3f  %s  wall_t=%.2fmm\n",
-            n_ch, n_min_cov, n_max_geom, st, shape_str, wall_t_mm)
+        @printf("  n=%d [%d…%d]  spiral=%.3f  %s\n",
+            n_ch, n_min_cov, n_max_geom, st, shape_str)
+        @printf("  land=%.2fmm | channel=%.2fmm | land=%.2fmm  →  wall_t=%.2fmm\n",
+            e_land, b_ch, e_land, wall_t_mm)
         @printf("  T_wall=%.0fK (max=%.0fK)  dp=%.0fPa (max=%.0fPa)\n",
             Tw_sol, prob.T_wall_max_K, dp_sol, prob.dp_max_Pa_ch)
         @printf("  Bartz: h_g=%.0f W/m²K  T_aw=%.0fK\n", h_g, T_aw)
@@ -1675,6 +1729,7 @@ function solve(prob::ChamberCoolingProblem; verbose=true)
         n_channels=n_ch,
         wall_t_mm=wall_t_mm,
         channel_r_mm=r_mm,
+        channel_depth_mm=cd_mm,
         R_max_ratio=ch_prob.R_max_ratio,
         spiral_turns=st,
         n_pts=prob.n_pts,
@@ -1696,6 +1751,7 @@ function solve(prob::ChamberCoolingProblem; verbose=true)
         cdf  = Float32(cr)
         hw   = AR > 1.0 ? Float32(a_ch) / 2.0f0 : cdf
         hh   = AR > 1.0 ? Float32(b_ch) / 2.0f0 : cdf
+        cdd  = Float32(cd_mm)   # path centre depth from hot face = e_land + b_ch/2
         prof  = profile_rounded_rect(hw, hh, min(hw, hh) * 0.25f0)
         plane = Bivec3(1.0f0, 0.0f0, 0.0f0)
         function (p::Vec3)
@@ -1707,7 +1763,7 @@ function solve(prob::ChamberCoolingProblem; verbose=true)
             θ  = atan(pu[2], pu[1])
             Δφ = 2.0f0 * Float32(π) / nch
             dθ = mod(θ + Δφ * 0.5f0, Δφ) - Δφ * 0.5f0
-            Rw = _interp_linear(clamp(z, zt, ze), zpts, rin) + 2.0f0 * hh  # = r_inner + cd
+            Rw = _interp_linear(clamp(z, zt, ze), zpts, rin) + cdd  # r_inner + cd
             prof(rq * dθ, rq - Rw)
         end
     end
@@ -1717,9 +1773,10 @@ function solve(prob::ChamberCoolingProblem; verbose=true)
     ports_in  = [path[end] for path in ch.cooling_paths]
     ports_out = [path[1]   for path in ch.cooling_paths]
 
-    solid_sdf  = ch_sol._geometry_sdf
+    # Use the rebuilt geometry (wall_t_mm updated to wall_t_final = 2·e_land + b_ch)
+    solid_sdf  = ch.chamber_sdf
     cooled_sdf = p -> sdf_subtract(solid_sdf(p), ch_sdf(p))
-    h_cool_val = _h_cool(Float64(n_ch), st)
+    h_cool_val = _h_cool(Float64(n_ch), b_ch, st)
 
     CoolingSolution(prob, cr, n_ch, dp_sol, Float64(h_cool_val),
         ch.cooling_paths, cooled_sdf, ch_sdf, solid_sdf,

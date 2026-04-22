@@ -351,6 +351,7 @@ function chamber_setup(params;
                        n_channels::Int           = 48,
                        wall_t_mm::Float64        = 2.0,   # pre-computed by solve() from physics
                        channel_r_mm::Float64     = 0.0,   # pre-computed by solve(); 0 = wall_t/2
+                       channel_depth_mm::Float64 = 0.0,   # path centre depth from hot face; 0 = wall_t/2
                        cps_wall_t_mm::Float64    = 0.3,
                        R_max_ratio::Float64      = 1.5,
                        spiral_turns::Float64     = 0.5,
@@ -370,7 +371,7 @@ function chamber_setup(params;
 
     # r_ch from physics (passed in), centred at mid-wall
     cr = Float32(channel_r_mm > 0.0 ? channel_r_mm : wall_t_mm / 2.0)
-    cd = wall_t / 2f0   # depth from hot face = wall_t/2 → channel centred in wall
+    cd = Float32(channel_depth_mm > 0.0 ? channel_depth_mm : wall_t_mm / 2.0)  # depth from hot face to path centre
 
     # ── Profil intérieur paramétrique ─────────────────────────────────────────
     # Profil en cosinus de R_cowl_t (z=0) → R_max (z=z_fond).
