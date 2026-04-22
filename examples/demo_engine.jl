@@ -367,11 +367,12 @@ function demo_junction_spike(chamber_sol::ChamberSolution;
     geo     = spike_setup(params; h_base=h_base)
 
     cool_sol = solve(SpikeCoolingProblem(F_N, p_c, chamber_sol;
-        cowl_factor   = ch_prob.cowl_factor,
-        Q_flow_m3s    = 2e-5,
-        dp_max_Pa     = dp_max_Pa,
-        fluid         = LOX,
-        resolution    = res))
+        cowl_factor          = ch_prob.cowl_factor,
+        Q_flow_m3s           = 2e-5,
+        dp_max_Pa            = dp_max_Pa,
+        fluid                = LOX,
+        resolution           = res,
+        channel_aspect_ratio = 4.0))
 
     # mani_out : collecteur axial (dome) à la pointe → tube axial vers le haut
     trunk_out = Vec3(0f0, 0f0, Float32(h_base + 2f0))
