@@ -52,7 +52,36 @@
 - `compose(scenes...; smooth, k)` — union de plusieurs scènes
 
 ### Répétition
-- `repeat_infinite(p, s)`, `repeat_finite(p, s, n_min, n_max)`, `repeat_radial(p, n, plane)`
+- `repeat_infinite(p, s)`, `repeat_finite(p, s, n_min, n_max)`
+- `radial_copies(p, n, Π_a, Π_b)` → `Vector{Vec3}` — point original + n copies par rotation PGA, espacés de 2π/(n+1)
+- `screw_copies(p, n, Π_a, Π_b, dθ, dz)` → `Vector{Vec3}` — point original + n copies hélicoïdales (rotation dθ + translation dz par pas) ; ligne idéale dérivée automatiquement de l'axe
+- `pga_zaxis(cx,cy)`, `pga_xaxis(cy,cz)`, `pga_yaxis(cx,cz)` — retournent `(Π_a, Π_b)`, à splatter : `radial_copies(p, n, pga_zaxis(cx,cy)...)`
+- `PGA3D` — instance `CliffordAlgebra(:PGA3D)` pour construire des plans/axes personnalisés
+
+## src/pga.jl — Types de base PGA (SVector)
+
+### Types
+- `PGAMultivector` = `SVector{16, Float32}` — multivecteur PGA 3D
+- `PGAPlane` = `SVector{4, Float32}` — plan PGA (a,b,c,d)
+- `PGALine` = `SVector{6, Float32}` — ligne PGA (Plucker : d, m)
+- `PGAPoint` = `SVector{4, Float32}` — point PGA (x,y,z,w)
+- `PGAIdealLine` = `SVector{3, Float32}` — ligne idéale PGA (direction)
+
+### Constructeurs
+- `pga_multivector(vals...)`, `pga_multivector(vec)` — 16 composantes
+- `pga_plane(a,b,c,d)`, `pga_plane(vec)` — plan
+- `pga_line(dx,dy,dz,mx,my,mz)`, `pga_line(vec)` — ligne (Plucker)
+- `pga_point(x,y,z)`, `pga_point(x,y,z,w)`, `pga_point(vec)` — point
+- `pga_ideal_point(x,y,z)` — point à l'infini (w=0)
+- `pga_ideal_line(x,y,z)`, `pga_ideal_line(vec)` — ligne idéale
+- `pga_plane_e1`, `pga_plane_e2`, `pga_plane_e3`, `pga_plane_e0` — accès aux coefficients du plan
+- `pga_wedge(plane_a, plane_b)` — meet de deux plans → ligne (Plucker)
+- `pga_wedge(line, plane)` — meet d'une ligne et d'un plan → point
+- `pga_line_dx`, `pga_line_dy`, `pga_line_dz`, `pga_line_mx`, `pga_line_my`, `pga_line_mz` — accès aux composantes d'une ligne
+- `pga_line_d`, `pga_line_m` — direction et moment en `Vec3`
+- `pga_point_x`, `pga_point_y`, `pga_point_z`, `pga_point_w` — accès aux composantes du point
+- `pga_zero_multivector()`, `pga_zero_plane()`, `pga_zero_line()`
+- `pga_zero_point()`, `pga_zero_ideal_line()`
 
 ### Modulation de rayon (pour capsules/pipes)
 - `mod_constant(r)`, `mod_linear(r0, r1)`, `mod_smooth(r0, r1)`, `mod_wave(r0, amp, freq)`
