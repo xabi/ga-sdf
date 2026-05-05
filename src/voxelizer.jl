@@ -792,6 +792,58 @@ function carve_channels!(solid_grid::Array{Float32,3},
 end
 
 """
+    carve_sdf_local!(solid_grid, ch_grid, xs, ys, zs, paths, profile_fn, r_bound; up, fixed_up, tapered)
+
+Per-motor local-bbox carving with arbitrary cross-section profile.
+O(n_motors × (r_bound/dx)³) — efficient for sparse paths in large grids.
+
+- `profile_fn(x, y) -> Float32`           if `tapered=false` (default)
+- `profile_fn(z::Float64) -> (x,y)->Float32` if `tapered=true`
+- `r_bound` : bounding radius of profile (use sqrt(a²+b²) for rounded rect with half-extents a,b).
+"""
+function carve_sdf_local!(solid_grid::Array{Float32,3}, ch_grid::Array{Float32,3},
+                           xs, ys, zs,
+                           paths::Vector{Vector{Vec3}},
+                           profile_fn,
+                           r_bound::Float32;
+                           up::Vec3=Vec3(0f0,0f0,1f0),
+                           fixed_up::Bool=true,
+                           tapered::Bool=false)
+    nx, ny, nz = size(solid_grid)
+    for path in paths
+        length(path) < 2 && continue
+        fr = Frames(path; up=up, fixed_up=fixed_up)
+        for M in fr.motors
+            prof = tapered ? profile_fn(Float64(motor_origin(M)[3])) : profile_fn
+            _carve_motor!(solid_grid, ch_grid, xs, ys, zs, M, prof, r_bound, nx, ny, nz)
+        end
+    end
+end
+
+@inline function _carve_motor!(solid_grid, ch_grid, xs, ys, zs,
+                                M::Motor, profile_fn, r_bound::Float32,
+                                nx::Int, ny::Int, nz::Int)
+    origin = motor_origin(M)
+    i0 = max(1, searchsortedfirst(xs, origin[1] - r_bound))
+    i1 = min(nx, searchsortedlast(xs,  origin[1] + r_bound))
+    j0 = max(1, searchsortedfirst(ys, origin[2] - r_bound))
+    j1 = min(ny, searchsortedlast(ys,  origin[2] + r_bound))
+    k0 = max(1, searchsortedfirst(zs, origin[3] - r_bound))
+    k1 = min(nz, searchsortedlast(zs,  origin[3] + r_bound))
+    for k in k0:k1, j in j0:j1, i in i0:i1
+        p   = Vec3(xs[i], ys[j], zs[k])
+        lp  = motor_to_local(M, p)
+        val = profile_fn(lp[1], lp[2])
+        if val < 0f0
+            sval = @inbounds solid_grid[i, j, k]
+            sval >= 0f0 && continue
+            @inbounds solid_grid[i, j, k] = max(sval, -val)
+            @inbounds ch_grid[i, j, k]    = min(ch_grid[i, j, k], val)
+        end
+    end
+end
+
+"""
     recompute_sdf!(grid, res)
 
 Recompute a proper signed distance field from the binary solid/void state of
