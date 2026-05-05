@@ -168,9 +168,12 @@ function demo_spike_manifolds(;
     trunk_out = Vec3(0f0, 0f0, h_base + 2f0)
     mani_out  = solve(ManifoldProblem(:collect, 2e-5, trunk_out, cool_sol;
                       topology=:plenum, dp_max_Pa=20_000.0, upstream=cool_sol))
-    trunk_in  = Vec3(0f0, 0f0, h_base + 4f0)
+    R_trunk   = Float32(geo.R_mount) + 10f0
+    trunk_in  = Vec3(R_trunk, 0f0, h_base + 4f0)
     mani_in   = solve(ManifoldProblem(:distribute, 2e-5, trunk_in, cool_sol;
-                      topology=:annular, dp_max_Pa=20_000.0, upstream=mani_out))
+                      topology=:annular, dp_max_Pa=20_000.0, upstream=mani_out,
+                      trunk_exit=trunk_in,
+                      trunk_exit_dir=Vec3(0f0, 0f0, 1f0)))
 
     mkpath(OUTPUT_DIR)
     render_all(cool_sol; prefix="spike_mani", resolution=res,
@@ -229,9 +232,12 @@ function demo_spike_full(;
     trunk_out = Vec3(0f0, 0f0, h_base + 2f0)
     mani_out  = solve(ManifoldProblem(:collect, 2e-5, trunk_out, cool_sol;
                       topology=:dome, dp_max_Pa=20_000.0, upstream=cool_sol))
-    trunk_in  = Vec3(0f0, 0f0, h_base + 4f0)
+    R_trunk   = Float32(geo.R_mount) + 10f0
+    trunk_in  = Vec3(R_trunk, 0f0, h_base + 4f0)
     mani_in   = solve(ManifoldProblem(:distribute, 2e-5, trunk_in, cool_sol;
-                      topology=:annular, dp_max_Pa=20_000.0, upstream=mani_out))
+                      topology=:annular, dp_max_Pa=20_000.0, upstream=mani_out,
+                      trunk_exit=trunk_in,
+                      trunk_exit_dir=Vec3(0f0, 0f0, 1f0)))
 
     infill_sol = solve(InfillProblem(mani_in, 2.0;
                        min_volume_mm3 = 200,
@@ -385,10 +391,13 @@ function demo_junction_spike(chamber_sol::ChamberSolution;
     ports_in  = port_positions(cool_sol)
     z_in      = Float32(sum(p[3] for p in ports_in) / length(ports_in))
     R_trunk   = geo.R_mount + 10f0
-    trunk_in  = Vec3(R_trunk, 0f0, z_in)
+    # Exit: outside the spike, at same height as trunk_out, going +Z (parallel)
+    trunk_in  = Vec3(R_trunk, 0f0, Float32(h_base + 4f0))
     mani_in   = solve(ManifoldProblem(:distribute, 2e-5, trunk_in, cool_sol;
                       topology=:annular, dp_max_Pa=dp_max_Pa, upstream=mani_out,
-                      wall_margin=0.0, pipe_wall_t=1.5))
+                      wall_margin=0.0, pipe_wall_t=1.5,
+                      trunk_exit=trunk_in,
+                      trunk_exit_dir=Vec3(0f0, 0f0, 1f0)))
 
     bmin, bmax = bbox(cool_sol)
     manifolds  = ManifoldSolution[mani_in, mani_out]

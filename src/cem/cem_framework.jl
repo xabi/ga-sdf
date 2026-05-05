@@ -326,21 +326,25 @@ struct ManifoldProblem <: CEMProblem
     upstream::Union{CEMSolution,Nothing} # previous solution constraining available space
     wall_margin::Float32                     # min wall thickness to preserve [mm] (plenum only)
     z_ring_offset::Float32                     # décalage z du ring annulaire vs z_mean des ports [mm]
+    trunk_exit::Union{Vec3,Nothing}          # IK exit point for trunk (nothing = straight stub)
+    trunk_exit_dir::Union{Vec3,Nothing}      # exit direction of IK trunk
 end
 
 function ManifoldProblem(direction, flow_rate_m3s, trunk_pos, sinks;
     pipe_wall_t=0.5, dp_max_Pa=50_000.0, topology=:mst,
-    upstream=nothing, wall_margin=1.0, z_ring_offset_mm=0.0)
+    upstream=nothing, wall_margin=1.0, z_ring_offset_mm=0.0,
+    trunk_exit=nothing, trunk_exit_dir=nothing)
     direction ∈ (:distribute, :collect) ||
         error("ManifoldProblem direction must be :distribute or :collect")
     topology ∈ (:star, :mst, :steiner, :annular, :plenum, :dome, :auto) ||
         error("ManifoldProblem topology must be :star | :mst | :steiner | :annular | :plenum | :dome | :auto")
-    # Default upstream: the sinks solution itself (if it's a CEMSolution)
     up = upstream !== nothing ? upstream :
          sinks isa CEMSolution ? sinks : nothing
     ManifoldProblem(direction, Float64(flow_rate_m3s), Vec3(trunk_pos),
         sinks, Float64(pipe_wall_t), Float64(dp_max_Pa), topology, up, Float32(wall_margin),
-        Float32(z_ring_offset_mm))
+        Float32(z_ring_offset_mm),
+        trunk_exit     !== nothing ? Vec3(trunk_exit)     : nothing,
+        trunk_exit_dir !== nothing ? Vec3(trunk_exit_dir) : nothing)
 end
 
 """
@@ -418,7 +422,7 @@ function ManifoldProblem(direction, flow_rate_m3s, sinks;
     pts = sinks isa CEMSolution ?
           (direction == :collect ? port_exits(sinks) : port_positions(sinks)) :
           (sinks isa Vector{Vec3} ? sinks : Vec3[])
-    isempty(pts) && error("ManifoldProblem auto-trunk : sinks est vide")
+    isempty(pts) && error("ManifoldProblem auto-trunk: sinks is empty")
 
     trunk_pos, planarity, suggested = _manifold_auto_trunk(pts, direction, Float64(trunk_z_offset))
     topo = topology == :auto ? suggested : topology
@@ -1339,11 +1343,13 @@ function solve(prob::ManifoldProblem; verbose=true)
             pad = r_coll + 2.0f0
             trunk_seg = (pcenter, prob.trunk_pos)
         elseif topo === :annular
-            torus_inner_sdf, trunk_seg_ann, ring_center, R_ring =
+            torus_inner_sdf, trunk_seg_ann, ring_center, R_ring, elbow_outer =
                 manifold_annular(prob.trunk_pos, raw_sinks, Float32(r_in);
                     solid_sdf=up_base,
                     wall_margin=prob.wall_margin,
-                    z_ring_offset=prob.z_ring_offset)
+                    z_ring_offset=prob.z_ring_offset,
+                    trunk_exit=prob.trunk_exit,
+                    trunk_exit_dir=prob.trunk_exit_dir)
             # cavity_sdf = fluid channel (torus inner + trunk inner, already unioned)
             cavity_sdf = torus_inner_sdf
             branches = [trunk_seg_ann]
@@ -1366,14 +1372,14 @@ function solve(prob::ManifoldProblem; verbose=true)
         r_outer_val = Float32(r_in) + r_wall
         trunk_outer_fn = if topo === :annular
             let rc = ring_center, R = R_ring, r_o = r_outer_val,
-                A = trunk_seg[1], B = trunk_seg[2], bs = up_base
+                A = trunk_seg[1], B = trunk_seg[2], bs = up_base, eo = elbow_outer
 
                 function (p::Vec3)
                     # Torus outer shell (r = r_in + wall_t)
                     q = p - rc
                     d_tor = sqrt((sqrt(q[1]^2 + q[2]^2) - R)^2 + q[3]^2) - r_o
-                    # Tangential trunk exit capsule
-                    d_cap = sdf_capsule(p, A, B, r_o)
+                    # Trunk exit: bent elbow or straight capsule
+                    d_cap = eo !== nothing ? eo(p, r_o) : sdf_capsule(p, A, B, r_o)
                     # Union, clipped to exterior
                     d_pipe = min(d_tor, d_cap)
                     bs !== nothing ? max(d_pipe, -bs(p)) : d_pipe
