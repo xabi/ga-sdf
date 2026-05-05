@@ -1526,3 +1526,27 @@ end
 channels_sdf(paths::Vector{Vector{Vec3}}, radius::Real; kw...) =
     channels_sdf(paths, profile_circle(Float32(radius)); kw...)
 
+# Tapered cross-section: profile_fn(z::Float64) → profile (x,y)->Float32.
+# Builds one Frames per full path (like channels_sdf) but pre-computes a different
+# profile closure per waypoint so the cross-section varies along the path.
+function channels_sdf_tapered(paths::Vector{Vector{Vec3}}, profile_fn;
+                               up::Vec3=Vec3(0f0,0f0,1f0))
+    valid = filter(path -> length(path) >= 2, paths)
+    isempty(valid) && error("channels_sdf_tapered: no valid paths")
+    fns = map(valid) do path
+        fr    = Frames(path; up=up, fixed_up=true)
+        profs = [profile_fn(Float64(motor_origin(M)[3])) for M in fr.motors]
+        let fr=fr, profs=profs
+            p -> begin
+                sdfs = Vector{Float32}(undef, length(fr.motors))
+                for (i, M) in enumerate(fr.motors)
+                    lp      = motor_to_local(M, p)
+                    sdfs[i] = profs[i](lp[1], lp[2])
+                end
+                sdf_smooth_union(sdfs, 0.3f0)
+            end
+        end
+    end
+    return p -> mapreduce(f -> f(p), sdf_union, fns)
+end
+
