@@ -1,6 +1,7 @@
 module GaSdf
 
 using LinearAlgebra
+import CliffordAlgebras: CliffordAlgebra, (∧), (≀), (∨)
 @static if Sys.isapple()
     using AppleAccelerate
 end
@@ -36,10 +37,12 @@ const GPU_BACKEND = HAS_CUDA ? :cuda : HAS_METAL ? :metal : :cpu
 
 # ── Includes in dependency order ──────────────────────────────
 include("ga_sdf.jl")
+include("pga.jl")
 include("gpu_backend.jl")
 include("voxelizer.jl")
 include("harmonic_paths.jl")
 include("surface_paths.jl")
+include("ik_trunk.jl")
 include("manifold_routing.jl")
 include(joinpath("physics", "physics.jl"))
 include(joinpath("topopt", "topopt.jl"))
@@ -57,6 +60,14 @@ include(joinpath("cem", "cem_chain.jl"))
 export Vec3, Bivec3, Rotor, Motor, LocalFrame, Frames, FluidProps
 export PGAMotor, pga, motor, motor_log, motor_exp, slerp_se3
 export screw_bivector, motor_from_screw
+export PGA, PGAMultivector, PGAPlane, PGALine
+export PGAPoint, PGAIdealLine
+export pga_multivector, pga_plane, pga_line, pga_point, pga_ideal_line, pga_ideal_point, pga_wedge
+export pga_line_dx, pga_line_dy, pga_line_dz, pga_line_mx, pga_line_my, pga_line_mz
+export pga_line_d, pga_line_m
+export pga_point_x, pga_point_y, pga_point_z, pga_point_w
+export pga_plane_e1, pga_plane_e2, pga_plane_e3, pga_plane_e0
+export pga_zero_multivector, pga_zero_plane, pga_zero_line, pga_zero_point, pga_zero_ideal_line
 
 # CEM types
 export CEMProblem, CEMSolution
@@ -99,7 +110,8 @@ export sdf_union, sdf_intersect, sdf_subtract, sdf_smooth_union
 export sdf_translate, sdf_rotate, sdf_transform
 
 # SDF repetition
-export repeat_infinite, repeat_finite, repeat_radial
+export repeat_infinite, repeat_finite
+export radial_copies, screw_copies, PGA3D, pga_zaxis, pga_xaxis, pga_yaxis
 
 # Frames + profiles + sweep
 export in_frame, profile_circle, profile_ellipse, profile_rect, profile_rounded_rect
@@ -116,6 +128,7 @@ export place, compose
 export voxelize, offset, carve_sdf!, paint_sdf!, port_connectors, carve_channels!, recompute_sdf!
 export carve_path!, paint_path!
 export carve_path_cps!, paint_path_cps!, carve_channels_cps!
+export carve_sdf_local!
 
 # Harmonic paths
 export harmonic_map, coverage_paths, recursive_coverage_paths
