@@ -507,20 +507,15 @@ function chamber_setup(params;
     @printf("               path_len=%.1fmm  n_pts=%d (step=%.2fmm)\n",
             path_len, n_pts_auto, path_len / (n_pts_auto - 1))
 
-    # Option B : generate reference path at θ=0, then rotate via repeat_radial GA rotor
-    ref_path = Vec3[
-        let s = Float32(j-1) / Float32(n_pts_auto-1),
-            z = z_entry + s * (z_exit - z_entry),
-            r = _interp_linear(clamp(z, z_throat, z_top), z_pts, r_inner) + cd,
-            θ = 2f0 * Float32(π) * st * s
-            Vec3(r * cos(θ), r * sin(θ), z)
-        end
-        for j in 1:n_pts_auto
-    ]
+    # Cooling path via PGA screw_copies (variable radius) + radial_copies (channel replication)
+    dz_step  = (z_exit - z_entry) / Float32(n_pts_auto - 1)
+    dθ_step  = -Float32(2π) * st / Float32(n_pts_auto - 1)   # négatif = CCW
+    r_start  = _interp_linear(clamp(z_entry, z_throat, z_top), z_pts, r_inner) + cd
+    r_fn     = k -> _interp_linear(clamp(z_entry + k*dz_step, z_throat, z_top), z_pts, r_inner) + cd
+    ref_path = screw_copies(Vec3(r_start, 0f0, z_entry), n_pts_auto - 1,
+                            pga_zaxis()..., dθ_step, dz_step, r_fn)
     cooling_paths = Vector{Vec3}[
-        let R = make_rotor(Bivec3(1f0, 0f0, 0f0), Float32(2π * (i-1) / n_channels))
-            [apply_rotor(R, p) for p in ref_path]
-        end
+        [radial_copies(p, n_channels - 1, pga_zaxis()...)[i] for p in ref_path]
         for i in 1:n_channels
     ]
 
