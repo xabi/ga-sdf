@@ -193,7 +193,9 @@ Returns:
 """
 function manifold_annular(trunk::Vec3, sinks::Vector{Vec3}, r_tube::Float32;
                           solid_sdf=nothing, wall_margin::Float32=1.0f0,
-                          z_ring_offset::Float32=0.0f0)
+                          z_ring_offset::Float32=0.0f0,
+                          trunk_exit::Union{Vec3,Nothing}=nothing,
+                          trunk_exit_dir::Union{Vec3,Nothing}=nothing)
     isempty(sinks) && error("manifold_annular: no sinks")
 
     # Ring center: on axis at mean z of ports + optional offset
@@ -230,25 +232,33 @@ function manifold_annular(trunk::Vec3, sinks::Vector{Vec3}, r_tube::Float32;
     entry_dir   = trunk_xy_n > 1f-6 ? trunk_xy / trunk_xy_n : Vec3(1f0, 0f0, 0f0)
     ring_entry  = ring_center + Vec3(R_ring * entry_dir[1], R_ring * entry_dir[2], 0f0)
     tangent_dir = Vec3(-entry_dir[2], entry_dir[1], 0f0)
-    L_trunk     = R_ring * 0.5f0 + 4f0 * r_tube
-    trunk_end   = ring_entry + L_trunk * tangent_dir
 
-    # Torus fluid-channel SDF (inner: r_tube)
-    # Two components: torus ring + tangential trunk exit
-    torus_inner_sdf = let rc=ring_center, R=R_ring, r=r_tube,
-                          re=ring_entry, te=trunk_end
+    # ── Trunk SDF: IK chain or straight capsule ────────────────────────────────
+    if trunk_exit !== nothing
+        ik_pts          = ik_fabrik(ring_entry, tangent_dir, trunk_exit;
+                                    exit_dir=trunk_exit_dir)
+        trunk_end       = ik_pts[end]
+        trunk_sdf_inner = ik_trunk_sdf(ik_pts, r_tube)
+        elbow_outer     = (p::Vec3, r_o::Float32) -> ik_trunk_sdf(ik_pts, r_o)(p)
+    else
+        L_trunk         = R_ring * 0.5f0 + 4f0 * r_tube
+        trunk_end       = ring_entry + L_trunk * tangent_dir
+        trunk_sdf_inner = let re=ring_entry, te=trunk_end, r=r_tube
+            p::Vec3 -> sdf_capsule(p, re, te, r)
+        end
+        elbow_outer     = nothing
+    end
+
+    # ── Torus + trunk union (identical structure in both cases) ────────────────
+    torus_inner_sdf = let rc=ring_center, R=R_ring, r=r_tube, tsdf=trunk_sdf_inner
         function(p::Vec3)
-            q      = p - rc
+            q = p - rc
             d_ring = sqrt((sqrt(q[1]^2 + q[2]^2) - R)^2 + q[3]^2) - r
-            # Tangential exit (from ring_entry outward)
-            ab     = te - re;  ab2 = dot(ab, ab)
-            t_c    = ab2 > 1f-12 ? clamp(dot(p - re, ab) / ab2, 0f0, 1f0) : 0f0
-            d_tr   = norm(p - re - t_c * ab) - r
-            min(d_ring, d_tr)
+            min(d_ring, tsdf(p))
         end
     end
 
-    return torus_inner_sdf, (ring_entry, trunk_end), ring_center, R_ring
+    return torus_inner_sdf, (ring_entry, trunk_end), ring_center, R_ring, elbow_outer
 end
 
 # ─────────────────────────────────────────────────────────────
