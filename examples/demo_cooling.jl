@@ -73,7 +73,8 @@ function demo_sphere(;
         exit_zone        = exit_fn,
         bbox_min         = bbox_min,
         bbox_max         = bbox_max,
-        resolution       = resolution))
+        resolution       = resolution,
+        path_method      = :field))
 
     println(cool_sol)
     println("Physics : ", physics(cool_sol))
@@ -128,7 +129,9 @@ function demo_cylinder(;
         bbox_min         = bbox_min,
         bbox_max         = bbox_max,
         resolution       = resolution,
-        path_method      = :surface_revolution,
+        path_method      = :screw,
+        spiral_strength  = 1.0,
+        spiral_dir       = 1.0,
         profile_fn       = _ -> Float32(R),
         z_base           = Float64(-h/2 + cap_h),
         z_tip            = Float64( h/2 - cap_h)))
@@ -145,7 +148,7 @@ end
 
 
 """
-    demo_cone(; R, H, d, tube_r, n_ch, resolution, entry_dilate, exit_dilate, spiral_strength, spiral_dir)
+    demo_cone(; R, H, d, tube_r, n_ch, resolution, spiral_strength, spiral_dir)
 
 Solid cone with hot gas flowing OUTSIDE.  Two independent cooling circuits:
 
@@ -173,8 +176,6 @@ function demo_cone(;
         cap_h      =  4f0,   # axial zone height for entry/exit [mm]
         n_ch       = 12,
         resolution = 0.8f0,
-        entry_dilate = 1,
-        exit_dilate = 1,
         spiral_strength = 0.0,
         spiral_dir = 1.0)
 
@@ -219,7 +220,7 @@ function demo_cone(;
         resolution       = resolution,
         spiral_strength  = spiral_strength,
         spiral_dir       = spiral_dir,
-        path_method      = :surface_revolution,
+        path_method      = :screw,
         profile_fn       = z -> Float32(R * (H - z) / H),
         z_base           = Float64(cap_h),
         z_tip            = Float64(z_exit)))
