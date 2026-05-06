@@ -808,11 +808,23 @@ function carve_sdf_local!(solid_grid::Array{Float32,3}, ch_grid::Array{Float32,3
                            r_bound::Float32;
                            up::Vec3=Vec3(0f0,0f0,1f0),
                            fixed_up::Bool=true,
+                           tapered::Bool=false,
+                           max_seg::Float32=Inf32,
+                           max_angle_deg::Float32=Inf32)
+    valid = filter(path -> length(path) >= 2, paths)
+    frames = [Frames(p; up=up, fixed_up=fixed_up, max_seg=max_seg, max_angle_deg=max_angle_deg) for p in valid]
+    carve_sdf_local!(solid_grid, ch_grid, xs, ys, zs, frames, profile_fn, r_bound; tapered=tapered)
+end
+
+# Vector{Frames} — single implementation, all orientation pre-built.
+function carve_sdf_local!(solid_grid::Array{Float32,3}, ch_grid::Array{Float32,3},
+                           xs, ys, zs,
+                           frames::Vector{Frames},
+                           profile_fn,
+                           r_bound::Float32;
                            tapered::Bool=false)
     nx, ny, nz = size(solid_grid)
-    for path in paths
-        length(path) < 2 && continue
-        fr = Frames(path; up=up, fixed_up=fixed_up)
+    for fr in frames
         for M in fr.motors
             prof = tapered ? profile_fn(Float64(motor_origin(M)[3])) : profile_fn
             _carve_motor!(solid_grid, ch_grid, xs, ys, zs, M, prof, r_bound, nx, ny, nz)
