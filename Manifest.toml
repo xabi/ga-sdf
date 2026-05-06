@@ -2,7 +2,7 @@
 
 julia_version = "1.12.5"
 manifest_format = "2.0"
-project_hash = "c7b05206a882d2979ab6736eb50492e6739759a2"
+project_hash = "dd4a4dfe4d5ed6dc46493749ccd80a603cae31ae"
 
 [[deps.ADTypes]]
 git-tree-sha1 = "bbc22a9a08a0ef6460041086d8a7b27940ed4ffd"
@@ -246,19 +246,6 @@ weakdeps = ["SparseArrays"]
     [deps.ChainRulesCore.extensions]
     ChainRulesCoreSparseArraysExt = "SparseArrays"
 
-[[deps.CliffordAlgebras]]
-deps = ["Combinatorics", "LinearAlgebra", "SparseArrays", "StaticArrays"]
-git-tree-sha1 = "e6b708141170ed1a731d415d456c662ccc04b8ad"
-repo-rev = "master"
-repo-url = "https://github.com/ATell-SoundTheory/CliffordAlgebras.jl"
-uuid = "ca841f6f-225c-4bbd-a467-7a3512dfa6f6"
-version = "0.1.4"
-weakdeps = ["PrecompileTools", "PrettyTables"]
-
-    [deps.CliffordAlgebras.extensions]
-    CliffordAlgebrasPrecompileToolsExt = "PrecompileTools"
-    CliffordAlgebrasPrettyTablesExt = "PrettyTables"
-
 [[deps.CodeTracking]]
 deps = ["InteractiveUtils", "REPL", "UUIDs"]
 git-tree-sha1 = "cfb7a2e89e245a9d5016b70323db412b3a7438d5"
@@ -286,11 +273,6 @@ weakdeps = ["StyledStrings"]
 
     [deps.ColorTypes.extensions]
     StyledStringsExt = "StyledStrings"
-
-[[deps.Combinatorics]]
-git-tree-sha1 = "c761b00e7755700f9cdf5b02039939d1359330e1"
-uuid = "861a8166-3701-5b0c-9a16-15d98fcdc6aa"
-version = "1.1.0"
 
 [[deps.CommonMark]]
 deps = ["Crayons", "PrecompileTools"]
@@ -582,7 +564,7 @@ uuid = "096a3bc2-3ced-46d0-87f4-dd12716f4bfc"
 version = "0.3.0"
 
 [[deps.GaSdf]]
-deps = ["AlgebraicMultigrid", "CUDA", "CliffordAlgebras", "Ferrite", "FileIO", "GeometryBasics", "Ipopt", "JuMP", "LanguageServer", "LinearAlgebra", "LinearSolve", "MeshIO", "Meshing", "Metal", "Preconditioners", "Printf", "Random", "Revise", "SparseArrays", "StaticArrays", "Statistics"]
+deps = ["AlgebraicMultigrid", "BenchmarkTools", "CUDA", "Ferrite", "FileIO", "GeometryBasics", "Ipopt", "JuMP", "LanguageServer", "LinearAlgebra", "LinearSolve", "MeshIO", "Meshing", "Metal", "Preconditioners", "Printf", "Random", "Revise", "SparseArrays", "StaticArrays", "Statistics"]
 path = "."
 uuid = "00754fff-64be-4ca6-8037-da085f949a5c"
 version = "0.1.0"
