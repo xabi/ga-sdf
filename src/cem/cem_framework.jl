@@ -218,9 +218,7 @@ Examples:
 - `n_channels`       : minimum channels; auto-increased if dp > dp_max (default 8)
 - `bbox_min/max`     : bounding box (required when hot_surface_sdf is a raw function)
     - `resolution`       : voxel size [mm] (default 1.0)
-    - `entry_dilate`     : entry zone dilation in voxels (default 1)
-    - `exit_dilate`      : exit zone dilation in voxels (default 1)
-    - `spiral_strength` : tangential bias along the surface (default 0) [`:surface`/`:surface_revolution`]
+    - `spiral_strength` : number of helical turns for `:screw`; tangential bias weight for `:field` (default 0)
     - `spiral_dir`      : spiral direction (+1 or -1) (default 1)
     - `pitch_factor`    : tube diameters of axial advance per revolution (default 1.5) [`:field`]
 """
@@ -239,14 +237,12 @@ struct CoolingProblem <: CEMProblem
     bbox_min::Union{Vec3,Nothing}
     bbox_max::Union{Vec3,Nothing}
     resolution::Float32
-    entry_dilate::Int
-    exit_dilate::Int
     spiral_strength::Float32
     spiral_dir::Float32
-    path_method::Symbol           # :field | :surface_revolution | (default)
-    profile_fn::Any              # R(z) for :surface_revolution (nothing otherwise)
-    z_base::Union{Float64,Nothing}   # entry z for :surface_revolution
-    z_tip::Union{Float64,Nothing}   # exit  z for :surface_revolution
+    path_method::Symbol                  # :screw (default) | :field
+    profile_fn::Any                      # R(z) radius profile — required for :screw
+    z_base::Union{Float64,Nothing}       # axial start of channel coverage [mm]
+    z_tip::Union{Float64,Nothing}        # axial end of channel coverage [mm]
     pitch_factor::Float64          # tube diameters per revolution (:field method)
     Re_min::Float64          # min Reynolds for turbulent HT (0 = dp-only sizing)
     auto_n_channels::Bool             # true = deduce n from geometry + pitch_factor
@@ -264,11 +260,9 @@ function CoolingProblem(Q_flow_m3s, T_fluid_K, dp_max_Pa, hot_surface_sdf;
     bbox_min=nothing,
     bbox_max=nothing,
     resolution=1.0f0,
-    entry_dilate=1,
-    exit_dilate=1,
     spiral_strength=0.0,
     spiral_dir=1.0,
-    path_method=:harmonic,
+    path_method=:screw,
     profile_fn=nothing,
     z_base=nothing,
     z_tip=nothing,
@@ -287,7 +281,6 @@ function CoolingProblem(Q_flow_m3s, T_fluid_K, dp_max_Pa, hot_surface_sdf;
         bbox_min isa Vec3 ? bbox_min : nothing,
         bbox_max isa Vec3 ? bbox_max : nothing,
         Float32(resolution),
-        Int(entry_dilate), Int(exit_dilate),
         Float32(spiral_strength), Float32(spiral_dir),
         Symbol(path_method),
         profile_fn,
@@ -486,9 +479,11 @@ struct CoolingSolution <: CEMSolution
     dp_Pa::Float64
     h_W_m2K::Float64
     paths::Vector{Vector{Vec3}}
+    frames::Vector{Frames}  # pre-built motors; from screw_motors (:screw) or Frames() (:field)
     _geometry_sdf::Function    # cooled volume (original − channels)
     _channel_sdf::Function    # channels alone
     _solid_sdf::Function    # original solid (before channel subtraction)
+    _carve!::Function          # per-motor local-bbox carver
     _bbox_min::Vec3
     _bbox_max::Vec3
     _ports_entry::Vector{Vec3}
@@ -644,7 +639,7 @@ Use `ChamberCoolingProblem` to add cooling channels.
 - `n_pts`         : path resolution hint (default 80)
 - `σ_y_Pa`        : room-temperature yield strength [Pa] (default 1100e6 — Inconel 718)
 - `safety_factor` : structural safety factor (default 2.5)
-- `T_wall_K`      : operational hot-face temperature for σ_y knockdown [K] (default 900)
+- `T_wall_K`      : operational hot-face temperature for σ_y knockdown [K] (default 1100)
 - `cowl_factor`   : R_cowl_t / R_t_eq (default 1.5)
 - `z_exit_offset_mm` / `z_entry_offset_mm` : channel path end offsets [mm]
 """
@@ -670,7 +665,7 @@ function ChamberProblem(F_N, p_c_Pa;
     n_pts=80,
     σ_y_Pa=1100e6,
     safety_factor=2.5,
-    T_wall_K=900.0,
+    T_wall_K=1100.0,
     z_exit_offset_mm=1.0,
     z_entry_offset_mm=1.0,
     cowl_factor=1.5,
@@ -726,7 +721,7 @@ Final wall thickness: `max(structural_t_lame, 2·e_land_min_mm + b_ch_opt)`.
 - `fluid`               : coolant preset (default `LOX`)
 - `Q_flow_m3s`          : total coolant flow rate [m³/s] (default 8e-5)
 - `dp_max_Pa_ch`        : max pressure drop across channels [Pa] (default 10_000)
-- `T_wall_max_K`        : max hot-face wall temperature [K] (default 950)
+- `T_wall_max_K`        : max hot-face wall temperature [K] (default 1150)
 - `T_cool_in_K`         : coolant inlet temperature [K] (default 293)
 - `n_channels`          : number of channels (nothing = auto NLP)
 - `pitch_factor`        : max pitch / channel_width (default 1.5)
@@ -760,7 +755,7 @@ function ChamberCoolingProblem(chamber::ChamberSolution;
     fluid=LOX,
     Q_flow_m3s=8e-5,
     dp_max_Pa_ch=10_000.0,
-    T_wall_max_K=950.0,
+    T_wall_max_K=1150.0,
     T_cool_in_K=293.0,
     n_channels=nothing,
     pitch_factor=1.5,
@@ -831,8 +826,8 @@ struct SpikeCoolingProblem <: CEMProblem
     cap_h_exit::Float32
     # Chamber coupling: spike body height = chamber z_fond (required)
     chamber_z_fond_mm::Float64
-    # Channel cross-section aspect ratio (width/depth, 1.0 = circular, 4.0 = rect 4:1)
-    channel_aspect_ratio::Float64
+    # Spiral turns for :screw path method (signed: positive = CCW)
+    spiral_turns::Float64
 end
 
 function SpikeCoolingProblem(F_N, p_c_Pa, chamber_z_fond_mm;
@@ -848,7 +843,7 @@ function SpikeCoolingProblem(F_N, p_c_Pa, chamber_z_fond_mm;
     Q_flow_m3s      = 2e-5,
     T_cool_in_K     = 90.0,
     dp_max_Pa       = 50_000.0,
-    T_wall_max_K    = 950.0,
+    T_wall_max_K    = 1150.0,
     n_min           = 0,        # 0 = auto
     n_max           = 0,        # 0 = auto
     r_min_mm        = 0.3,
@@ -859,11 +854,11 @@ function SpikeCoolingProblem(F_N, p_c_Pa, chamber_z_fond_mm;
     channel_radius_mm = 0.0,    # 0 = NLP decides
     channel_depth_mm  = 0.0,    # 0 = NLP decides
     λ_wall_W_mK     = 11.0,
-    path_method      = :field,
+    path_method      = :screw,
     resolution       = 0.5f0,
     cap_h_entry      = 8.0f0,
     cap_h_exit       = 3.0f0,
-    channel_aspect_ratio = 1.0)
+    spiral_turns     = 1.0)
 
     SpikeCoolingProblem(
         Float64(F_N), Float64(p_c_Pa), Float64(cowl_factor),
@@ -878,7 +873,8 @@ function SpikeCoolingProblem(F_N, p_c_Pa, chamber_z_fond_mm;
         Float64(λ_wall_W_mK),
         Symbol(path_method), Float32(resolution),
         Float32(cap_h_entry), Float32(cap_h_exit),
-        Float64(chamber_z_fond_mm), Float64(channel_aspect_ratio))
+        Float64(chamber_z_fond_mm),
+        Float64(spiral_turns))
 end
 
 # Convenience constructor: derive chamber_z_fond_mm from a ChamberSolution
@@ -1030,7 +1026,7 @@ _inner_radius_mm(::CEMSolution) = error("Cannot infer inner radius from this sol
 function _size_cooling_channels(Q_flow_m3s, dp_max_Pa, n_ch_min,
     D_m, ρ, μ, k_f, Pr, L_m)
     n_ch = n_ch_min
-    for _ in 1:200
+    for _ in 1:20
         Q_ch = Q_flow_m3s / n_ch
         v = Q_ch / (π * (D_m / 2)^2)
         Re = ρ * v * D_m / μ
@@ -1043,7 +1039,18 @@ function _size_cooling_channels(Q_flow_m3s, dp_max_Pa, n_ch_min,
         end
         n_ch += 1
     end
-    error("Cannot satisfy dp_max with ≤200 channels — increase channel_d_mm or dp_max_Pa")
+    error("Cannot satisfy dp_max starting from n=$n_ch_min channels — increase channel_d_mm or dp_max_Pa")
+end
+
+# Auto channel count: distribute channels around the mean circumference given
+# a target channel radius r_mm [mm].  Falls back to prob.n_channels when
+# auto_n_channels is false or profile_fn is not set.
+function _auto_n_channels(prob::CoolingProblem, r_mm::Float64, bmin::Vec3, bmax::Vec3)
+    prob.auto_n_channels && prob.profile_fn !== nothing || return prob.n_channels
+    zb = prob.z_base !== nothing ? prob.z_base : Float64(bmin[3])
+    zt = prob.z_tip  !== nothing ? prob.z_tip  : Float64(bmax[3])
+    R_mean = mean(prob.profile_fn(z) for z in range(zt, zb; length=50))
+    max(1, floor(Int, 2π * R_mean / (2 * r_mm * prob.pitch_factor)))
 end
 
 # ─── Fluid property extraction ────────────────────────────────────────────────
@@ -1171,15 +1178,9 @@ function solve(prob::CoolingProblem; verbose::Bool=true)
     fl = prob.fluid
     L_m = Float64(norm(bmax - bmin)) * 1e-3   # rough path length estimate
 
-    # Auto n_channels: use profile_fn (mean circumference) when available
-    n_pre = if prob.auto_n_channels && prob.profile_fn !== nothing
-        zb = prob.z_base !== nothing ? prob.z_base : Float64(bmin[3])
-        zt = prob.z_tip !== nothing ? prob.z_tip : Float64(bmax[3])
-        R_mean = mean(prob.profile_fn(z) for z in range(zt, zb; length=50))
-        max(1, floor(Int, 2π * R_mean / (2 * (prob.channel_d_mm > 0 ? prob.channel_d_mm / 2 : 1.0) * prob.pitch_factor)))
-    else
-        prob.n_channels
-    end
+    # Auto n_channels: pre-size with placeholder diameter, then refine with solved D_m
+    r_pre  = prob.channel_d_mm > 0 ? prob.channel_d_mm / 2 : 1.0
+    n_pre  = _auto_n_channels(prob, r_pre, bmin, bmax)
 
     Q_ch_est = prob.Q_flow_m3s / max(n_pre, 1)
     D_m = if prob.channel_d_mm > 0
@@ -1193,16 +1194,7 @@ function solve(prob::CoolingProblem; verbose::Bool=true)
         D_dp
     end
 
-    # Refine n_channels with actual D_m when auto
-    n_target = if prob.auto_n_channels && prob.profile_fn !== nothing
-        zb = prob.z_base !== nothing ? prob.z_base : Float64(bmin[3])
-        zt = prob.z_tip !== nothing ? prob.z_tip : Float64(bmax[3])
-        R_mean = mean(prob.profile_fn(z) for z in range(zt, zb; length=50))
-        r_actual = D_m * 1e3 / 2
-        max(1, floor(Int, 2π * R_mean / (2 * r_actual * prob.pitch_factor)))
-    else
-        prob.n_channels
-    end
+    n_target = _auto_n_channels(prob, D_m * 1e3 / 2, bmin, bmax)
 
     d_mm, n_ch, dp, h = _size_cooling_channels(
         prob.Q_flow_m3s, prob.dp_max_Pa, n_target,
@@ -1217,14 +1209,61 @@ function solve(prob::CoolingProblem; verbose::Bool=true)
     solid_fn = prob.solid !== nothing ? _as_sdf(prob.solid) :
                prob.hot_surface_sdf isa CEMSolution ? geometry_sdf(prob.hot_surface_sdf) :
                nothing
-    paths = if prob.path_method === :surface_revolution
+    paths      = Vector{Vec3}[]
+    all_frames = Frames[]
+    if prob.path_method === :screw
         prob.profile_fn !== nothing ||
-            error("CoolingProblem: profile_fn= required for path_method=:surface_revolution")
-        zb = prob.z_base !== nothing ? prob.z_base : Float64(bmin[3])
-        zt = prob.z_tip !== nothing ? prob.z_tip : Float64(bmax[3])
-        surface_revolution_channels(prob.profile_fn, zb, zt, d_mm;
-            n_channels=n_ch,
-            spiral_turns=Float64(prob.spiral_strength) * Float64(prob.spiral_dir))
+            error("CoolingProblem: profile_fn= required for path_method=:screw")
+        zb = Float32(prob.z_base !== nothing ? prob.z_base : Float64(bmin[3]))
+        zt = Float32(prob.z_tip  !== nothing ? prob.z_tip  : Float64(bmax[3]))
+        depth  = Float32(prob.channel_depth_mm)
+        r_ch   = Float32(d_mm / 2)
+        # Clamp zt so profile_fn(zt) ≥ depth + 2*r_ch + 1mm (channel fits without going negative)
+        r_threshold = depth + 2f0 * r_ch + 1.0f0
+        if prob.profile_fn !== nothing
+            z_scan = zt
+            while z_scan < zb - Float32(d_mm) && Float32(prob.profile_fn(Float64(z_scan))) < r_threshold
+                z_scan += Float32(d_mm)
+            end
+            zt = z_scan
+        end
+        n_pts  = max(50, round(Int, abs(zt - zb) / Float32(d_mm) * 4))
+        dz     = (zt - zb) / Float32(n_pts - 1)
+        turns  = Float64(prob.spiral_strength) * Float64(prob.spiral_dir)
+        dθ     = Float32(2π * turns / (n_pts - 1))
+        # ── Build ref channel with normal-aware offset ──────────────
+        # Instead of offsetting purely radially (r_fn), we offset along
+        # the inward surface normal so the channel follows steep surfaces
+        # without clipping.
+        D_off  = Float64(depth + r_ch + 1.0f0)
+        pf_fn  = prob.profile_fn
+        ε_fd   = Float64(dz) * 0.01          # finite-diff step for slope
+
+        ref_pts = Vector{Vec3}(undef, n_pts)
+        ref_ups = Vector{Vec3}(undef, n_pts)
+        for k in 0:(n_pts - 1)
+            z_k   = Float64(zb) + k * Float64(dz)
+            θ_k   = k * Float64(dθ)
+            R_k   = pf_fn(z_k)
+            dRdz  = (pf_fn(z_k + ε_fd) - pf_fn(z_k - ε_fd)) / (2ε_fd)
+            sn    = sqrt(1.0 + dRdz^2)       # |normal|
+
+            # channel centre = surface point − D_off · n_inward
+            r_c = Float32(R_k - D_off / sn)
+            z_c = Float32(z_k + D_off * dRdz / sn)
+
+            cθ  = Float32(cos(θ_k));  sθ = Float32(sin(θ_k))
+            ref_pts[k+1] = Vec3(r_c * cθ, r_c * sθ, z_c)
+
+            # outward surface normal (for motor "up")
+            nr = Float32(1.0 / sn);  nz = Float32(-dRdz / sn)
+            ref_ups[k+1] = Vec3(nr * cθ, nr * sθ, nz)
+        end
+
+        ref_frames = Frames(ref_pts; up=ref_ups, fixed_up=true)
+        all_motors = radial_motors(ref_frames.motors, n_ch - 1, pga_zaxis()...)
+        all_frames = Frames[Frames(ms) for ms in all_motors]
+        paths      = [Vec3[motor_origin(M) for M in ms] for ms in all_motors]
     elseif prob.path_method === :field
         _pw_field = let D = Float32(d_mm), nc = n_ch, pf = Float32(prob.pitch_factor)
             p -> pf * nc * D / (2.0f0 * π * max(sqrt(p[1]^2 + p[2]^2), D))
@@ -1234,7 +1273,7 @@ function solve(prob::CoolingProblem; verbose::Bool=true)
         _n_steps = max(10_000,
             ceil(Int, 1.5f0 * (_L_field / Float32(d_mm)) *
                       (2.0f0 * π * _r_path) / (prob.resolution * 0.4f0)))
-        field_coverage_paths(
+        paths = field_coverage_paths(
             hot_sdf, entry_fn, exit_fn, n_ch;
             channel_depth=Float32(prob.channel_depth_mm),
             channel_d=Float32(d_mm),
@@ -1245,19 +1284,11 @@ function solve(prob::CoolingProblem; verbose::Bool=true)
             progress_weight=_pw_field,
             spiral_dir=Float32(prob.spiral_dir >= 0 ? 1.0 : -1.0),
             n_steps=_n_steps)
+        fixed_up_field = prob.cross_section !== nothing
+        all_frames = Frames[Frames(p; up=Vec3(0f0,0f0,1f0), fixed_up=fixed_up_field)
+                            for p in paths if length(p) >= 2]
     else
-        surface_coverage_paths(
-            hot_sdf, entry_fn, exit_fn, n_ch;
-            channel_depth=Float32(prob.channel_depth_mm),
-            channel_d=Float32(d_mm),
-            bbox_min=bmin,
-            bbox_max=bmax,
-            resolution=prob.resolution,
-            solid_sdf=solid_fn,
-            entry_dilate=prob.entry_dilate,
-            exit_dilate=prob.exit_dilate,
-            spiral_strength=prob.spiral_strength,
-            spiral_dir=prob.spiral_dir)
+        error("CoolingProblem: unknown path_method=$(prob.path_method), use :screw or :field")
     end
 
     # ── Carve channels into solid ─────────────────────────────────────────────
@@ -1267,16 +1298,22 @@ function solve(prob::CoolingProblem; verbose::Bool=true)
         error("solid= required to carve channels when hot_surface_sdf is a raw function")
     end
 
-    prof     = prob.cross_section !== nothing ? prob.cross_section : profile_circle(Float32(d_mm / 2))
-    fixed_up = prob.cross_section !== nothing   # keep rect orientation on helical paths
-    ch_sdf   = channels_sdf(paths, prof; fixed_up)
-    cooled = p -> sdf_subtract(solid_sdf(p), ch_sdf(p))
+    prof = prob.cross_section !== nothing ? prob.cross_section : profile_circle(Float32(d_mm / 2))
+    ch_sdf_raw = channels_sdf(all_frames, prof)
+    # Clip channel SDF to solid boundary so visualisation doesn't protrude outside
+    ch_sdf = let s=solid_sdf, c=ch_sdf_raw; p -> max(s(p), c(p)) end
+    cooled = p -> sdf_subtract(solid_sdf(p), ch_sdf_raw(p))
 
-    ports_in = [path[1] for path in paths]
+    ports_in  = [path[1]   for path in paths]
     ports_out = [path[end] for path in paths]
 
+    r_bound_ch = prob.cross_section !== nothing ? Float32(d_mm) : Float32(d_mm / 2)
+    _carve_fn = let fs=all_frames, pf=prof, rb=r_bound_ch
+        (sg, cg, xss, yss, zss) -> carve_sdf_local!(sg, cg, xss, yss, zss, fs, pf, rb)
+    end
+
     CoolingSolution(prob, Float32(d_mm / 2), n_ch, dp, h,
-        paths, cooled, ch_sdf, solid_sdf, bmin, bmax,
+        paths, all_frames, cooled, ch_sdf, solid_sdf, _carve_fn, bmin, bmax,
         ports_in, ports_out)
 end
 
@@ -1436,9 +1473,9 @@ function solve(prob::ManifoldProblem; verbose=true)
         maximum(p[2] for p in all_pts) + pad,
         maximum(p[3] for p in all_pts) + pad)
 
-    # Perte de charge effective (Darcy-Weisbach au point optimisé)
+    # Effective pressure drop (Darcy-Weisbach at the optimised operating point)
     r_m = Float64(r_in) * 1e-3
-    Q_eff = carved ? prob.flow_rate_m3s : Q_ch   # annular/plenum = débit total ; branches = débit/canal
+    Q_eff = carved ? prob.flow_rate_m3s : Q_ch   # annular/plenum = total flow; branches = per-channel flow
     v_eff = Q_eff / (π * r_m^2)
     Re_eff = 2.0 * ρ_f * v_eff * r_m / μ_f
     f_eff = Re_eff > 1.0 ? 0.316 * Re_eff^(-0.25) : 64.0 / Re_eff
@@ -1472,15 +1509,14 @@ end
 Voxel-space infill: find connected deep-interior zones then carve lattice.
 
 Steps:
-  1. Erode par wall_margin → voxels éligibles via SDF analytique de `remaining_solid`
-  2. DFS (Depth-First Search, parcours en profondeur) composantes connexes
-  3. Garder composantes ≥ min_volume_mm3
-  4. Creuser lattice_fn dans ces voxels
+  1. Erode by wall_margin → eligible voxels via the analytic SDF of `remaining_solid`
+  2. DFS to find connected components
+  3. Keep components ≥ min_volume_mm3
+  4. Carve lattice_fn into those voxels
 
-Le test d'éligibilité utilise `remaining_solid(prob.upstream)` — la SDF analytique
-de la géométrie restante (paroi extérieure moins tous les canaux creusés).
-Cela évite de recomputer les distances sur la grille entière (BFS approché) :
-la SDF analytique est exacte et ne nécessite pas de pré-traitement.
+Eligibility uses `remaining_solid(prob.upstream)` — the analytic SDF of the remaining
+solid (outer wall minus all carved channels).  This avoids recomputing distances over
+the entire grid: the analytic SDF is exact and requires no preprocessing.
 """
 function apply_infill!(grid::Array{Float32,3}, xs, ys, zs, infill::InfillSolution)
     prob = infill.problem
@@ -1489,10 +1525,9 @@ function apply_infill!(grid::Array{Float32,3}, xs, ys, zs, infill::InfillSolutio
     res = length(xs) > 1 ? xs[2] - xs[1] : 1.0f0
 
     # ── 1. Eligible voxels ────────────────────────────────────────────────────
-    # Utilise directement les valeurs de distance de la grille (après recompute_sdf!
-    # appelé par render_all). grid[i,j,k] = distance signée à la surface la plus
-    # proche (toutes carvings incluses : canaux, connecteurs, manifolds).
-    # grid < -m → voxel à plus de wall_margin de toute surface → éligible.
+    # Uses the grid SDF values computed by recompute_sdf! (called from render_all).
+    # grid[i,j,k] = signed distance to the nearest surface (all carvings included).
+    # grid < -m → voxel is more than wall_margin from any surface → eligible.
     eligible = falses(nx, ny, nz)
     Threads.@threads for k in 1:nz
         for j in 1:ny, i in 1:nx
@@ -1717,8 +1752,8 @@ function solve(prob::ChamberCoolingProblem; verbose=true)
         st     = clamp(value(st), 1e-3, 1.0)
         b_opt  = clamp(value(b), prob.b_ch_min_mm, prob.b_ch_max_mm)
     else
-        @warn "ChamberCoolingProblem NLP: $(stat_nlp) — fallback n=$(n_min_cov), st=0.1, b=$(b_start)"
-        n_opt = n_min_cov
+        @warn "ChamberCoolingProblem NLP: $(stat_nlp) — fallback n=$(n_max_geom), st=0.1, b=$(b_start)"
+        n_opt = n_max_geom
         st    = 0.1
         b_opt = b_start
     end
@@ -1808,8 +1843,17 @@ function solve(prob::ChamberCoolingProblem; verbose=true)
     cooled_sdf = p -> sdf_subtract(solid_sdf(p), ch_sdf(p))
     h_cool_val = _h_cool(Float64(n_ch), b_ch, st)
 
+    # Chamber channels are nearly vertical → fixed_up frame is ill-conditioned.
+    # Use the analytical ch_sdf directly (cylindrical coords → correct orientation).
+    _carve_fn_ch = let sdf=ch_sdf, bmin=ch.bbox_min, bmax=ch.bbox_max
+        function (sg, cg, xss, yss, zss)
+            carve_sdf!(sg, xss, yss, zss, sdf, bmin, bmax)
+            paint_sdf!(cg, xss, yss, zss, sdf, bmin, bmax)
+        end
+    end
+
     CoolingSolution(prob, cr, n_ch, dp_sol, Float64(h_cool_val),
-        ch.cooling_paths, cooled_sdf, ch_sdf, solid_sdf,
+        ch.cooling_paths, Frames[], cooled_sdf, ch_sdf, solid_sdf, _carve_fn_ch,
         ch.bbox_min, ch.bbox_max, ports_in, ports_out)
 end
 
@@ -1890,7 +1934,7 @@ function solve(prob::SpikeCoolingProblem; verbose::Bool=true)
         @warn "SpikeCoolingProblem NLP: $(stat_nlp) — fallback"
         n_opt = n_lo
         r_opt = (prob.r_min_mm + prob.r_max_mm) / 2.0
-        d_opt = (prob.d_min_mm + prob.d_max_mm) / 2.0
+        d_opt = prob.d_min_mm   # place channels close to surface when NLP fails
     end
 
     # ── 5. Manual overrides take priority ─────────────────────────────────────
@@ -1920,19 +1964,6 @@ function solve(prob::SpikeCoolingProblem; verbose::Bool=true)
     exit_fn  = p ->   p[3] + (Float32(L_spike) - cap_h_exit)
     res = prob.resolution
 
-    # Build rectangular cross-section profile if aspect_ratio > 1
-    # r_mm = D_h/2 → b_ch (depth) = r_mm*(AR+1)/AR, a_ch (width) = r_mm*(AR+1)
-    # Frame convention with up=(0,0,1): lp[1]=radial(depth), lp[2]=axial(width)
-    AR = prob.channel_aspect_ratio
-    cross_section = if AR > 1.01
-        b_half = Float32(r_mm * (AR + 1.0) / AR / 2.0)   # half-depth (radial)
-        a_half = Float32(r_mm * (AR + 1.0) / 2.0)         # half-width (axial)
-        rc     = min(a_half, b_half) * 0.25f0
-        profile_rounded_rect(b_half, a_half, rc)
-    else
-        nothing
-    end
-
     cool_sol = solve(CoolingProblem(
         prob.Q_flow_m3s, prob.T_cool_in_K, prob.dp_max_Pa, geo.spike_hot;
         solid            = geo.spike_sdf,
@@ -1949,7 +1980,8 @@ function solve(prob::SpikeCoolingProblem; verbose::Bool=true)
         profile_fn       = geo.profile_fn,
         z_base           = Float64(h_base - cap_h_entry),
         z_tip            = Float64(-L_spike + cap_h_exit),
-        cross_section    = cross_section);
+        spiral_strength  = abs(prob.spiral_turns),
+        spiral_dir       = prob.spiral_turns >= 0 ? 1.0 : -1.0);
         verbose=verbose)
 
     cool_sol
@@ -2053,15 +2085,11 @@ function voxelize_scene(sol::CoolingSolution, bmin::Vec3, bmax::Vec3, resolution
     grid, xs, ys, zs = voxelize(sol._solid_sdf, bmin, bmax, res)
     ch_grid = fill(1.0f0, size(grid))
 
-    if sol.problem isa ChamberCoolingProblem
-        # Analytic channel SDF — use carve_sdf! (no per-path carving needed)
-        carve_sdf!(grid, xs, ys, zs, sol._channel_sdf, bmin, bmax)
-        paint_sdf!(ch_grid, xs, ys, zs, sol._channel_sdf, bmin, bmax)
-    elseif cps
+    if cps
         carve_channels_cps!(grid, ch_grid, xs, ys, zs, sol.paths, sol.channel_radius_mm;
             wall_t=cps_wall_t)
     else
-        carve_channels!(grid, ch_grid, xs, ys, zs, sol.paths, sol.channel_radius_mm)
+        sol._carve!(grid, ch_grid, xs, ys, zs)
     end
     connectors = _free_port_connectors(sol, manifolds)
     carve_channels!(grid, ch_grid, xs, ys, zs, connectors, sol.channel_radius_mm)

@@ -1519,22 +1519,19 @@ function channels_sdf(paths::Vector{Vector{Vec3}}, profile;
         @warn "channels_sdf: $(length(paths) - length(valid)) path(s) with < 2 points dropped"
     end
     isempty(valid) && error("channels_sdf: no valid paths (all have < 2 points)")
-    fns = [(p -> sdf_sweep(p, Frames(path; up=up, fixed_up=fixed_up), profile)) for path in valid]
-    return p -> mapreduce(f -> f(p), sdf_union, fns)
+    channels_sdf([Frames(p; up=up, fixed_up=fixed_up) for p in valid], profile)
 end
 
 channels_sdf(paths::Vector{Vector{Vec3}}, radius::Real; kw...) =
     channels_sdf(paths, profile_circle(Float32(radius)); kw...)
 
-# Tapered cross-section: profile_fn(z::Float64) → profile (x,y)->Float32.
-# Builds one Frames per full path (like channels_sdf) but pre-computes a different
-# profile closure per waypoint so the cross-section varies along the path.
-function channels_sdf_tapered(paths::Vector{Vector{Vec3}}, profile_fn;
-                               up::Vec3=Vec3(0f0,0f0,1f0))
-    valid = filter(path -> length(path) >= 2, paths)
-    isempty(valid) && error("channels_sdf_tapered: no valid paths")
-    fns = map(valid) do path
-        fr    = Frames(path; up=up, fixed_up=true)
+function channels_sdf(frames::Vector{Frames}, profile)
+    fns = [let fr=fr; p -> sdf_sweep(p, fr, profile) end for fr in frames]
+    return p -> mapreduce(f -> f(p), sdf_union, fns)
+end
+
+function channels_sdf_tapered(frames::Vector{Frames}, profile_fn)
+    fns = map(frames) do fr
         profs = [profile_fn(Float64(motor_origin(M)[3])) for M in fr.motors]
         let fr=fr, profs=profs
             p -> begin

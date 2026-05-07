@@ -375,10 +375,12 @@ function demo_junction_spike(chamber_sol::ChamberSolution;
     cool_sol = solve(SpikeCoolingProblem(F_N, p_c, chamber_sol;
         cowl_factor          = ch_prob.cowl_factor,
         Q_flow_m3s           = 2e-5,
-        dp_max_Pa            = dp_max_Pa,
+        dp_max_Pa            = 10e6,
         fluid                = LOX,
         resolution           = res,
-        channel_aspect_ratio = 4.0))
+        channel_depth_mm     = 1.0,
+        path_method          = :screw,
+        spiral_turns         = 1.5))
 
     # mani_out : collecteur axial (dome) à la pointe → tube axial vers le haut
     trunk_out = Vec3(0f0, 0f0, Float32(h_base + 2f0))
@@ -418,8 +420,7 @@ function demo_junction_spike(chamber_sol::ChamberSolution;
 
     ch_grid_only = fill(1.0f0, size(grid))
     _dummy_solid = fill(-1.0f0, size(grid))
-    carve_channels!(_dummy_solid, ch_grid_only, xs, ys, zs,
-                    cool_sol.paths, cool_sol.channel_radius_mm)
+    cool_sol._carve!(_dummy_solid, ch_grid_only, xs, ys, zs)
 
     mkpath(OUTPUT_DIR)
     save_voxel_grid(joinpath(OUTPUT_DIR, "$(prefix)_solid.jls"),        grid,         xs, ys, zs)
@@ -430,7 +431,7 @@ function demo_junction_spike(chamber_sol::ChamberSolution;
 end
 
 """
-    demo_junction_chamber(; kwargs...) → (ch_sol, mani_distrib, mani_collect)
+    demo_junction_chamber(; kwargs...) → (ch_geo, ch_sol, mani_distrib, mani_collect)
 
 Voxelise la chambre (ChamberCoolingProblem NLP + manifolds) et sauvegarde les grilles.
 Doit être lancé avant `demo_junction_assemble()`.

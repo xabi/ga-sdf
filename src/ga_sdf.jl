@@ -204,13 +204,15 @@ function Motor(t::Vec3)
     Motor(1f0, 0f0, 0f0, 0f0, t[1]/2f0, t[2]/2f0, t[3]/2f0, 0f0)
 end
 
-"""Motor(R, t) : rotate-then-translate, encodes (R,t) as PGA motor."""
+"""Motor(R, t) : rotate-then-translate, encodes (R,t) as PGA motor.
+Solves 2·A·[e01,e02,e03]ᵀ = t where A = [[s,-b12,-b13],[b12,s,-b23],[b13,b23,s]], det(A)=s."""
 function Motor(R::Rotor, t::Vec3)
     s = R.s; b12 = R.xy; b13 = R.xz; b23 = R.yz
     tx = t[1]; ty = t[2]; tz = t[3]
-    e01 =  0.5f0*( tx*s  + ty*b12 + tz*b13)
-    e02 =  0.5f0*(-tx*b12 + ty*s  + tz*b23)
-    e03 =  0.5f0*(-tx*b13 - ty*b23 + tz*s )
+    inv2s = 0.5f0 / s
+    e01 = ( (s*s + b23*b23)*tx + (b12*s - b13*b23)*ty + (b13*s + b12*b23)*tz) * inv2s
+    e02 = (-(b12*s + b13*b23)*tx + (s*s + b13*b13)*ty + (s*b23 - b12*b13)*tz) * inv2s
+    e03 = ( (b12*b23 - b13*s)*tx - (s*b23 + b12*b13)*ty + (s*s + b12*b12)*tz) * inv2s
     Motor(s, b12, b13, b23, e01, e02, e03, 0f0)
 end
 
@@ -954,97 +956,75 @@ sdf_smooth_union(v::Vector{Float32}, k::Float32) = reduce((a,b) -> sdf_smooth_un
 end
 
 # ─────────────────────────────────────────────────────────────
-# PGA  (CliffordAlgebras.jl  —  R(3,0,1) dual convention)
+# PGA  R(3,0,1) — implémentation native via pga.jl
 #
-# Basis ordering (16 éléments, 1-indexé dans vector()):
-#   1:𝟏  2:e1  3:e2  4:e3  5:e0
-#   6:e1e2  7:e1e3  8:e2e3  9:e1e0  10:e0e2  11:e3e0
-#   12:e1e3e2  13:e1e2e0  14:e1e0e3  15:e2e3e0  16:e1e2e3e0
+# Basis ordering (pga.jl, 1-indexed SVector{16,Float32}):
+#   1=1    2=e0   3=e1   4=e2   5=e3
+#   6=e01  7=e02  8=e03  9=e12  10=e31  11=e23
+#   12=e021  13=e013  14=e032  15=e123  16=e0123
 #
-# Plan  : vecteur grade-1  a·e1 + b·e2 + c·e3 + d·e0  →  ax+by+cz+d=0
-# Droite : grade-2  L = Plan1 ∧ Plan2
+# Plan  ax+by+cz+d=0  → pga_plane(a,b,c,d)  [2]=d [3]=a [4]=b [5]=c
+# Droite               → L = Π_a ∧ Π_b   direction (L[11], L[10], L[9]) = (e23, e31, e12)
+# Point (x,y,z)        → pga_point(x,y,z)  [14]=x [13]=y [12]=z [15]=w
 #
-# Extraction depuis L = vector(L) :
-#   direction  d̂  =  normalize(Vec3(v[8], −v[7], v[6]))   (dual de Hodge de la partie métrique)
-#   moment     m  =  Vec3(v[9], −v[10], v[11]) / |d_raw|   (m = d×c)
-#   p_rad  =  (p − (p·d̂)d̂) + d̂×m                        (⊥ de p par rapport à la droite)
-#
-# Point PGA : (e1−x·e0) ∧ (e2−y·e0) ∧ (e3−z·e0)
-# Extract  : v=vector(pt); w=−v[12]; xyz=(−v[15]/w, −v[14]/w, −v[13]/w)
-#
-# Motor  :  exp((k·step/2) · L)  =  rotation d'angle −k·step autour de L
-# Appli  :  M ≀ pt   (sandwich product)
+# Motor  :  pga_motor_exp((k·step/2) · L)  =  rotation d'angle k·step autour de L
+# Appli  :  pga_apply(M, X) = M * X * reverse(M)   (sandwich product)
 # ─────────────────────────────────────────────────────────────
-
-const _PGA = CliffordAlgebra(:PGA3D)
-
-"""
-    PGA3D
-
-Instance de l'algèbre de Clifford PGA R(3,0,1) en convention duale.
-Accès aux vecteurs de base : `PGA3D.e0`, `PGA3D.e1`, `PGA3D.e2`, `PGA3D.e3`.
-
-Construire un plan : `a*PGA3D.e1 + b*PGA3D.e2 + c*PGA3D.e3 + d*PGA3D.e0`  →  `ax+by+cz+d=0`
-Construire une droite de rotation : `Π_a ∧ Π_b`  (wedge de deux plans)
-"""
-const PGA3D = _PGA
-
-@inline function _pga_point(p::Vec3)
-    e0, e1, e2, e3 = _PGA.e0, _PGA.e1, _PGA.e2, _PGA.e3
-    (e1 - p[1]*e0) ∧ (e2 - p[2]*e0) ∧ (e3 - p[3]*e0)
-end
-
-@inline function _pga_extract(pt)::Vec3
-    w = -pt.e1e3e2
-    Vec3(-pt.e2e3e0/w, -pt.e1e0e3/w, -pt.e1e2e0/w)
-end
 
 """
     pga_zaxis(cx=0, cy=0)  →  (Π_a, Π_b) pour axe Z à travers (cx, cy)
     pga_xaxis(cy=0, cz=0)  →  (Π_a, Π_b) pour axe X à travers (*, cy, cz)
     pga_yaxis(cx=0, cz=0)  →  (Π_a, Π_b) pour axe Y à travers (cx, *, cz)
 
-Retourne un tuple de deux plans PGA grade-1 à passer à `repeat_radial`.
+Retourne un tuple de deux plans PGA grade-1 à passer à `radial_copies`, `screw_copies`, etc.
 La droite de rotation est `Π_a ∧ Π_b`.
 
 # Exemple
 ```julia
-repeat_radial(p, 6, pga_zaxis(cx, cy)...)
-# ou directement :
-repeat_radial(p, 6, PGA3D.e1 - cx*PGA3D.e0, PGA3D.e2 - cy*PGA3D.e0)
+radial_copies(p, 6, pga_zaxis(cx, cy)...)
+screw_copies(p, n, pga_zaxis()..., dθ, dz)
 ```
 """
 pga_zaxis(cx::Real=0, cy::Real=0) =
-    (_PGA.e1 - Float32(cx)*_PGA.e0,  _PGA.e2 - Float32(cy)*_PGA.e0)
+    (PGA.pga_plane(1f0,0f0,0f0,-Float32(cx)), PGA.pga_plane(0f0,1f0,0f0,-Float32(cy)))
 
 pga_xaxis(cy::Real=0, cz::Real=0) =
-    (_PGA.e2 - Float32(cy)*_PGA.e0,  _PGA.e3 - Float32(cz)*_PGA.e0)
+    (PGA.pga_plane(0f0,1f0,0f0,-Float32(cy)), PGA.pga_plane(0f0,0f0,1f0,-Float32(cz)))
 
 pga_yaxis(cx::Real=0, cz::Real=0) =          # Π_b ∧ Π_a → direction +Y
-    (_PGA.e3 - Float32(cz)*_PGA.e0,  _PGA.e1 - Float32(cx)*_PGA.e0)
+    (PGA.pga_plane(0f0,0f0,1f0,-Float32(cz)), PGA.pga_plane(1f0,0f0,0f0,-Float32(cx)))
+
+# Ideal translation bivector along axis L :
+# direction (dx,dy,dz) = (L[11], L[10], L[9]) → e01=-dx, e02=-dy, e03=-dz
+@inline function _axis_ideal_biv(L::PGA.PGAMultivector)
+    PGA.PGAMultivector(0f0,0f0,0f0,0f0,0f0, -L[11],-L[10],-L[9], 0f0,0f0,0f0, 0f0,0f0,0f0,0f0, 0f0)
+end
+
+# Unit ideal translation bivector along a radial line L_rad
+@inline function _radial_ideal_biv(L_rad::PGA.PGAMultivector, r0::Float32)
+    PGA.PGAMultivector(0f0,0f0,0f0,0f0,0f0,
+        -L_rad[11]/r0, -L_rad[10]/r0, -L_rad[9]/r0,
+        0f0,0f0,0f0, 0f0,0f0,0f0,0f0, 0f0)
+end
 
 """
     radial_copies(p, n, Π_a, Π_b)  →  Vector{Vec3}
 
 Retourne le point `p` et ses `n` copies par rotation autour de l'axe `Π_a ∧ Π_b`,
 soit `n+1` points au total espacés de `2π/(n+1)`.
-k=0 est le point original, k=1…n sont les copies.
 
-`Π_a`, `Π_b` : plans PGA grade-1 — utiliser `pga_zaxis`, `pga_xaxis`, `pga_yaxis`
-ou construire directement : `PGA3D.e1 - cx*PGA3D.e0`, etc.
+`Π_a`, `Π_b` : plans PGA grade-1 — utiliser `pga_zaxis`, `pga_xaxis`, `pga_yaxis`.
 
 # Exemple
 ```julia
-# Répliquer un chemin de canal hélicoïdal en 6 copies autour de Z@(cx,cy)
 paths = [radial_copies(p, 6, pga_zaxis(cx, cy)...) for p in ref_path]
-# → Vector de 6 Vector{Vec3}, un par canal
 ```
 """
-function radial_copies(p::Vec3, n::Int, Π_a, Π_b)
+function radial_copies(p::Vec3, n::Int, Π_a::PGA.PGAMultivector, Π_b::PGA.PGAMultivector)
     L    = Π_a ∧ Π_b
-    P    = _pga_point(p)
-    step = Float32(2π / (n + 1))          # n copies + le point original = n+1 positions
-    Vec3[_pga_extract(exp((Float32(k) * step / 2f0) * L) ≀ P) for k in 0:n]
+    P    = PGA.pga_point(p[1], p[2], p[3])
+    step = Float32(2π / (n + 1))
+    Vec3[PGA.pga_xyz(PGA.pga_apply(PGA.pga_motor_exp((Float32(k) * step / 2f0) * L), P)) for k in 0:n]
 end
 
 """
@@ -1053,78 +1033,105 @@ end
 Génère le point `p` et ses `n` copies par mouvement hélicoïdal (rotation + translation)
 autour de l'axe `Π_a ∧ Π_b`, soit `n+1` points au total.
 
-Chaque copie k applique un motor vissé : rotation de `k*dθ` radians + translation de `k*dz`
-le long de l'axe. La ligne de translation idéale est dérivée automatiquement de la partie
-euclidienne de la ligne d'axe.
-
 # Exemple
 ```julia
-# Helix de 5 points, axe Z@(0,0), pas de 2π/5 et 10mm par tour
 pts = screw_copies(Vec3(5f0,0f0,0f0), 4, pga_zaxis()..., 2π/5, 10f0)
 ```
 """
-function screw_copies(p::Vec3, n::Int, Π_a, Π_b, dθ::Real, dz::Real)
-    e0, e1, e2, e3 = _PGA.e0, _PGA.e1, _PGA.e2, _PGA.e3
-    L = Π_a ∧ Π_b
-    # Ideal translation line derived from Euclidean part of L.
-    # Axis direction (dx,dy,dz) = (L.e2e3, -L.e1e3, L.e1e2) (3D Hodge dual of the bivector)
-    # Ideal line: dx*(e1∧e0) + dy*(e2∧e0) + dz*(e3∧e0)
-    L_i = L.e2e3*(e1∧e0) + (-L.e1e3)*(e2∧e0) + L.e1e2*(e3∧e0)
-    P   = _pga_point(p)
+function screw_copies(p::Vec3, n::Int, Π_a::PGA.PGAMultivector, Π_b::PGA.PGAMultivector,
+                      dθ::Real, dz::Real)
+    L   = Π_a ∧ Π_b
+    L_i = _axis_ideal_biv(L)
+    P   = PGA.pga_point(p[1], p[2], p[3])
     hdθ = Float32(dθ) / 2f0
     hdz = Float32(dz) / 2f0
-    Vec3[_pga_extract(exp(Float32(k) * (hdθ * L + hdz * L_i)) ≀ P) for k in 0:n]
+    Vec3[PGA.pga_xyz(PGA.pga_apply(PGA.pga_motor_exp(Float32(k) * (hdθ * L + hdz * L_i)), P))
+         for k in 0:n]
 end
 
 """
     screw_copies(p, n, Π_a, Π_b, dθ, dz, r_fn)  →  Vector{Vec3}
 
-Variante de `screw_copies` avec rayon variable : chaque copie k est placée à
-distance `r_fn(k)` de l'axe `Π_a ∧ Π_b`, au lieu du rayon constant de `p`.
-
-Stratégie PGA :
-- Pied de perpendiculaire : `Π_perp ∧ L` (plan perpendiculaire à l'axe passant par p)
-- Direction radiale initiale : point idéal `D = P - foot` (grade-3, w=0)
-- Rotation de la direction radiale à l'étape k : sandwich `M_rot ≀ L_rad`
-- Composition : moteur vissé depuis le pied + moteur de translation radiale
-
-`r_fn` : callable `k::Int → Real`, k ∈ 0..n.
+Variante avec rayon variable : chaque copie k est à distance `r_fn(k)` de l'axe.
 
 # Exemple
 ```julia
-# Hélice conique : rayon croît de 2 à 8 sur 5 copies
-pts = screw_copies(Vec3(2f0,0f0,0f0), 4, pga_zaxis()..., π/4, 5f0,
-                   k -> 2f0 + k * 1.5f0)
+pts = screw_copies(Vec3(2f0,0f0,0f0), 4, pga_zaxis()..., π/4, 5f0, k -> 2f0 + k*1.5f0)
 ```
 """
-function screw_copies(p::Vec3, n::Int, Π_a, Π_b, dθ::Real, dz::Real, r_fn)
-    e0, e1, e2, e3 = _PGA.e0, _PGA.e1, _PGA.e2, _PGA.e3
+function screw_copies(p::Vec3, n::Int, Π_a::PGA.PGAMultivector, Π_b::PGA.PGAMultivector,
+                      dθ::Real, dz::Real, r_fn)
     L    = Π_a ∧ Π_b
-    P_pt = _pga_point(p)
-    # Ideal translation line along axis (from Euclidean part of L)
-    L_i = L.e2e3*(e1∧e0) + (-L.e1e3)*(e2∧e0) + L.e1e2*(e3∧e0)
-    # Perpendicular plane through p : normal = axis direction = (L.e2e3, -L.e1e3, L.e1e2)
-    offset  = L.e2e3*p[1] + (-L.e1e3)*p[2] + L.e1e2*p[3]
-    Π_perp  = Float32(L.e2e3)*e1 + Float32(-L.e1e3)*e2 + Float32(L.e1e2)*e3 - Float32(offset)*e0
-    # Foot of perpendicular from p onto axis : meet of perpendicular plane and axis (grade-1 ∧ grade-2 = grade-3)
-    foot_pt = Π_perp ∧ L
-    # Radial line : meet of p and foot (grade-3 ∨ grade-3 = grade-2)
-    # P ∨ foot gives correct orientation (foot → p = positive direction)
-    L_rad   = P_pt ∨ foot_pt
-    # Normalize using Euclidean part of L_rad, extract unit ideal translation line
-    r0       = sqrt(Float32(L_rad.e2e3)^2 + Float32(L_rad.e1e3)^2 + Float32(L_rad.e1e2)^2)
-    L_r_unit = (Float32(L_rad.e2e3)*(e1∧e0) + Float32(-L_rad.e1e3)*(e2∧e0) + Float32(L_rad.e1e2)*(e3∧e0)) / r0
+    P_pt = PGA.pga_point(p[1], p[2], p[3])
+    L_i  = _axis_ideal_biv(L)
+    # Perpendicular plane through p : normal = axis direction (L[11], L[10], L[9])
+    offset  = L[11]*p[1] + L[10]*p[2] + L[9]*p[3]
+    Π_perp  = PGA.pga_plane(L[11], L[10], L[9], -offset)
+    foot_pt = Π_perp ∧ L                    # foot of perpendicular from p onto axis
+    L_rad   = P_pt ∨ foot_pt                # radial ideal line foot → p
+    r0      = sqrt(L_rad[11]^2 + L_rad[10]^2 + L_rad[9]^2)
+    L_r_unit = _radial_ideal_biv(L_rad, r0)
     hdθ = Float32(dθ) / 2f0
     hdz = Float32(dz) / 2f0
     pts = Vector{Vec3}(undef, n + 1)
     for k in 0:n
-        kf         = Float32(k)
-        M_rot      = exp(kf * hdθ * L)
-        L_rad_k    = M_rot ≀ L_r_unit                       # radial ideal line rotated to step k
-        foot_k     = exp(kf * (hdθ * L + hdz * L_i)) ≀ foot_pt  # foot screwed to step k
-        pts[k + 1] = _pga_extract(exp(Float32(r_fn(k)) / 2f0 * L_rad_k) ≀ foot_k)
+        kf      = Float32(k)
+        M_rot   = PGA.pga_motor_exp(kf * hdθ * L)
+        L_rad_k = PGA.pga_apply(M_rot, L_r_unit)          # radial direction at step k
+        foot_k  = PGA.pga_apply(PGA.pga_motor_exp(kf * (hdθ * L + hdz * L_i)), foot_pt)
+        pts[k+1] = PGA.pga_xyz(PGA.pga_apply(PGA.pga_motor_exp(Float32(r_fn(k)) / 2f0 * L_rad_k), foot_k))
     end
     pts
+end
+
+"""
+    screw_motors(p, n, Π_a, Π_b, dθ, dz, r_fn) → Vector{Motor}
+
+Comme `screw_copies` avec `r_fn`, mais retourne des `Motor` encodant position *et*
+orientation à chaque pas. L'orientation est dérivée du plan radial PGA `Π_k = P_k ∨ L_rad_k`.
+"""
+function screw_motors(p::Vec3, n::Int, Π_a::PGA.PGAMultivector, Π_b::PGA.PGAMultivector,
+                      dθ::Real, dz::Real, r_fn)
+    L    = Π_a ∧ Π_b
+    P_pt = PGA.pga_point(p[1], p[2], p[3])
+    L_i  = _axis_ideal_biv(L)
+    offset  = L[11]*p[1] + L[10]*p[2] + L[9]*p[3]
+    Π_perp  = PGA.pga_plane(L[11], L[10], L[9], -offset)
+    foot_pt = Π_perp ∧ L
+    L_rad   = P_pt ∨ foot_pt
+    r0      = sqrt(L_rad[11]^2 + L_rad[10]^2 + L_rad[9]^2)
+    L_r_unit = _radial_ideal_biv(L_rad, r0)
+    hdθ = Float32(dθ) / 2f0
+    hdz = Float32(dz) / 2f0
+
+    pts     = Vector{Vec3}(undef, n + 1)
+    radials = Vector{Vec3}(undef, n + 1)
+    for k in 0:n
+        kf      = Float32(k)
+        M_rot   = PGA.pga_motor_exp(kf * hdθ * L)
+        L_rad_k = PGA.pga_apply(M_rot, L_r_unit)
+        foot_k  = PGA.pga_apply(PGA.pga_motor_exp(kf * (hdθ * L + hdz * L_i)), foot_pt)
+        P_k     = PGA.pga_apply(PGA.pga_motor_exp(Float32(r_fn(k)) / 2f0 * L_rad_k), foot_k)
+        Π_k     = P_k ∨ L_rad_k          # radial plane — normal gives exact radial direction
+        pts[k+1]     = PGA.pga_xyz(P_k)
+        radials[k+1] = normalize(Vec3(Π_k[3], Π_k[4], Π_k[5]))
+    end
+    Frames(pts; up=radials, fixed_up=true).motors
+end
+
+"""
+    radial_motors(motors, n, Π_a, Π_b) → Vector{Vector{Motor}}
+
+Tourne `motors` (un canal hélicoïdal) en `n+1` copies autour de l'axe `Π_a ∧ Π_b`.
+"""
+function radial_motors(motors::Vector{Motor}, n::Int, Π_a::PGA.PGAMultivector, Π_b::PGA.PGAMultivector)
+    Lax  = Π_a ∧ Π_b
+    ax   = normalize(Vec3(Lax[11], Lax[10], Lax[9]))  # axis direction (e23, e31, e12)
+    step = Float32(2π / (n + 1))
+    map(0:n) do k
+        R = make_rotor(hodge_dual(ax), Float32(k) * step)
+        Motor[Motor(R * motor_rotor(M), apply_rotor(R, motor_origin(M))) for M in motors]
+    end
 end
 
 # ─────────────────────────────────────────────────────────────
@@ -1202,6 +1209,19 @@ struct Frames
     motors :: Vector{Motor}        # one motor per waypoint
     total  :: Float32              # total arc length
 end
+
+"""
+    Frames(motors::Vector{Motor}) → Frames
+
+Wrap pre-built motors (e.g. from `screw_motors`) directly into a Frames.
+"""
+function Frames(motors::Vector{Motor})
+    n = length(motors)
+    n < 2 && error("Frames requires at least 2 motors")
+    total = sum(norm(motor_origin(motors[i+1]) - motor_origin(motors[i])) for i in 1:n-1)
+    Frames(motors, total)
+end
+
 
 # Internal: rotor that rotates unit vector `from` onto `to`.
 function _align_rotor(from::Vec3, to::Vec3)::Rotor
@@ -1288,14 +1308,16 @@ Build a sequence of LocalFrames along polyline `pts`.
 - `fixed_up=true` : look-at at every frame — each frame is built from scratch via
   `Motor(pts[i], tangent, up)`. The cross-section never rotates relative to the
   world regardless of path curvature. Use this for helical sweeps.
-
   F = Frames(waypoints)
   F = Frames(waypoints; up=Vec3(0,1,0))
   F = Frames(waypoints; up=Vec3(0,0,1), fixed_up=true)  # helix-safe
 """
-function Frames(pts::Vector{Vec3}; up::Vec3=Vec3(0f0, 0f0, 1f0), fixed_up::Bool=false)
-    n = length(pts)
+function Frames(pts::Vector{Vec3};
+                up::Union{Vec3,Vector{Vec3}} = Vec3(0f0, 0f0, 1f0),
+                fixed_up::Bool               = false)
+    n      = length(pts)
     n < 2 && error("Frames requires at least 2 points")
+    up_vec = up isa Vec3 ? fill(up, n) : up
 
     motors = Vector{Motor}(undef, n)
 
@@ -1303,9 +1325,9 @@ function Frames(pts::Vector{Vec3}; up::Vec3=Vec3(0f0, 0f0, 1f0), fixed_up::Bool=
         # Look-at at every frame: cross-section orientation fixed relative to world.
         for i in 1:(n - 1)
             ez_i      = normalize(pts[i+1] - pts[i])
-            motors[i] = Motor(pts[i], ez_i, up)
+            motors[i] = Motor(pts[i], ez_i, up_vec[i])
         end
-        motors[n] = Motor(pts[n], normalize(pts[n] - pts[n-1]), up)
+        motors[n] = Motor(pts[n], normalize(pts[n] - pts[n-1]), up_vec[n])
     else
         # First motor: align e3 → first tangent, orient laterals with up-hint
         ez0       = normalize(pts[2] - pts[1])

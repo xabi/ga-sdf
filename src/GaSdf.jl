@@ -1,7 +1,6 @@
 module GaSdf
 
 using LinearAlgebra
-import CliffordAlgebras: CliffordAlgebra, (∧), (≀), (∨)
 @static if Sys.isapple()
     using AppleAccelerate
 end
@@ -36,8 +35,9 @@ end
 const GPU_BACKEND = HAS_CUDA ? :cuda : HAS_METAL ? :metal : :cpu
 
 # ── Includes in dependency order ──────────────────────────────
-include("ga_sdf.jl")
 include("pga.jl")
+import .PGA: (∧), (∨)
+include("ga_sdf.jl")
 include("gpu_backend.jl")
 include("voxelizer.jl")
 include("harmonic_paths.jl")
@@ -111,7 +111,7 @@ export sdf_translate, sdf_rotate, sdf_transform
 
 # SDF repetition
 export repeat_infinite, repeat_finite
-export radial_copies, screw_copies, PGA3D, pga_zaxis, pga_xaxis, pga_yaxis
+export radial_copies, screw_copies, screw_motors, radial_motors, pga_zaxis, pga_xaxis, pga_yaxis
 
 # Frames + profiles + sweep
 export in_frame, profile_circle, profile_ellipse, profile_rect, profile_rounded_rect

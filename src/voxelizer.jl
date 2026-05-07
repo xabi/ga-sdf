@@ -808,11 +808,9 @@ function carve_sdf_local!(solid_grid::Array{Float32,3}, ch_grid::Array{Float32,3
                            r_bound::Float32;
                            up::Vec3=Vec3(0f0,0f0,1f0),
                            fixed_up::Bool=true,
-                           tapered::Bool=false,
-                           max_seg::Float32=Inf32,
-                           max_angle_deg::Float32=Inf32)
+                           tapered::Bool=false)
     valid = filter(path -> length(path) >= 2, paths)
-    frames = [Frames(p; up=up, fixed_up=fixed_up, max_seg=max_seg, max_angle_deg=max_angle_deg) for p in valid]
+    frames = [Frames(p; up=up, fixed_up=fixed_up) for p in valid]
     carve_sdf_local!(solid_grid, ch_grid, xs, ys, zs, frames, profile_fn, r_bound; tapered=tapered)
 end
 
