@@ -285,8 +285,8 @@ function demo_chamber_cool(;
         F_N               = 10_000.0,
         p_c               = 5e6,
         n_channels        = nothing,
-        Q_flow_m3s        = 8e-5,
-        dp_max_Pa_ch      = 10_000.0,
+        Q_flow_m3s        = 2e-3,
+        dp_max_Pa_ch      = 500_000.0,
         channel_aspect_ratio = 4.0,
         resolution        = 0.5)
 
@@ -313,8 +313,8 @@ function demo_chamber_manifolds(;
         F_N               = 10_000.0,
         p_c               = 5e6,
         n_channels        = nothing,
-        Q_flow_m3s        = 8e-5,
-        dp_max_Pa_ch      = 10_000.0,
+        Q_flow_m3s        = 2e-3,
+        dp_max_Pa_ch      = 500_000.0,
         channel_aspect_ratio = 4.0,
         resolution        = 0.5,
         dp_max_Pa         = 20_000.0)
@@ -445,8 +445,8 @@ function demo_junction_chamber(;
         p_c               = 5e6,
         cowl_factor       = 1.5,
         n_channels        = nothing,
-        Q_flow_m3s        = 8e-5,
-        dp_max_Pa_ch      = 10_000.0,
+        Q_flow_m3s        = 2e-3,
+        dp_max_Pa_ch      = 500_000.0,
         wall_t_min_mm     = 2.0,
         z_entry_offset_mm = 15.0,
         z_exit_offset_mm  = 1.0,
@@ -477,8 +477,15 @@ function demo_junction_chamber(;
     mani_collect    = solve(ManifoldProblem(:collect, Q_flow_m3s, ch_sol;
                             topology=:annular, dp_max_Pa=dp_max_Pa, upstream=mani_distrib))
 
-    bmin, bmax = bbox(ch_sol)
     manifolds  = ManifoldSolution[mani_distrib, mani_collect]
+
+    # Extend bbox to include manifolds
+    bmin, bmax = bbox(ch_sol)
+    for m in manifolds
+        mb1, mb2 = bbox(m)
+        bmin = Vec3(min(bmin[1], mb1[1]), min(bmin[2], mb1[2]), min(bmin[3], mb1[3]))
+        bmax = Vec3(max(bmax[1], mb2[1]), max(bmax[2], mb2[2]), max(bmax[3], mb2[3]))
+    end
 
     println("\n=== voxelise chamber solid ===")
     grid, ch_grid, xs, ys, zs = voxelize_scene(ch_sol, bmin, bmax, res;

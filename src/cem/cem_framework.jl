@@ -748,7 +748,7 @@ Final wall thickness: `max(structural_t_lame, 2·e_land_min_mm + b_ch_opt)`.
 - `b_ch_min_mm`         : minimum channel height [mm] (default 0.5)
 - `b_ch_max_mm`         : maximum channel height [mm] (default 6.0)
 - `n_pts`               : path resolution (default 80)
-- `λ_wall_W_mK`         : wall thermal conductivity [W/(m·K)] (default 11.0)
+- `λ_wall_W_mK`         : wall thermal conductivity [W/(m·K)] (default 326 — GRCop-42)
 """
 struct ChamberCoolingProblem <: CEMProblem
     chamber::ChamberSolution
@@ -782,7 +782,7 @@ function ChamberCoolingProblem(chamber::ChamberSolution;
     b_ch_min_mm=0.5,
     b_ch_max_mm=6.0,
     n_pts=80,
-    λ_wall_W_mK=11.0)
+    λ_wall_W_mK=326.0)
     n_ch = n_channels !== nothing ? Int(n_channels) : 0
     ChamberCoolingProblem(chamber, combustion, fluid,
         Float64(Q_flow_m3s), Float64(dp_max_Pa_ch),
@@ -1304,7 +1304,7 @@ function solve(prob::CoolingProblem; verbose::Bool=true)
     ports_out = [path[end] for path in paths]
 
     r_bound_ch = prob.cross_section !== nothing ? Float32(d_mm) : Float32(d_mm / 2)
-    cm = 2f0 * prob.resolution
+    cm = 3f0 * prob.resolution
     _carve_fn = let ps=paths, r=Float32(d_mm / 2), cs=solid_sdf, clip_m=cm
         (sg, cg, xss, yss, zss) -> carve_channels_cps!(sg, cg, xss, yss, zss, ps, r;
                                                          wall_t=0.1, clip_sdf=cs, clip_margin=clip_m, use_gpu=false)
@@ -1697,11 +1697,11 @@ function solve(prob::ChamberCoolingProblem; verbose=true)
     _A_ch_m = b -> AR > 1.0 ? (_a_ch(b) * b * 1e-6) : (π * (b * 1e-3)^2)
     _D_h_m  = b -> AR > 1.0 ? (2.0 * _a_ch(b) * b / (_a_ch(b) + b) * 1e-3) : (2.0 * b * 1e-3)
 
-    # ── n bounds at mid-range b (conservative estimate for packing) ──────────
-    b_mid      = (prob.b_ch_min_mm + prob.b_ch_max_mm) / 2.0
-    a_ch_mid   = _a_ch(b_mid)
-    n_min_cov  = max(1, ceil(Int, 2π * Float64(params.R_c) / (prob.pitch_factor * a_ch_mid)))
-    n_max_geom = max(n_min_cov, floor(Int, 2π * Float64(params.R_c) / a_ch_mid))
+    # ── n bounds — use smallest channel for max, largest for min ────────────
+    a_ch_max   = _a_ch(prob.b_ch_max_mm)
+    a_ch_min   = _a_ch(prob.b_ch_min_mm)
+    n_min_cov  = max(1, ceil(Int, 2π * Float64(params.R_c) / (prob.pitch_factor * a_ch_max)))
+    n_max_geom = max(n_min_cov, floor(Int, 2π * Float64(params.R_c) / a_ch_min))
 
     Q         = max(prob.Q_flow_m3s, 1e-8)
     λ_w       = prob.λ_wall_W_mK
@@ -1734,8 +1734,15 @@ function solve(prob::ChamberCoolingProblem; verbose=true)
     @operator(model, op_T_wall, 3, _T_wall)
     @operator(model, op_dp,     3, _dp)
 
+    # Coverage constraint: n × a_ch(b) ≥ circumference / pitch_factor
+    # Ensures channels cover ≥ 1/pitch_factor of the circumference at any b
+    circ = 2π * Float64(params.R_c)
+    _coverage = (n_val, b_val) -> n_val * _a_ch(b_val) - circ / prob.pitch_factor
+    @operator(model, op_cov, 2, _coverage)
+
     @constraint(model, op_T_wall(n, b, st) <= prob.T_wall_max_K)
     @constraint(model, op_dp(n, b, st)     <= prob.dp_max_Pa_ch)
+    @constraint(model, op_cov(n, b)        >= 0.0)
 
     @objective(model, Min, op_T_wall(n, b, st))
 
