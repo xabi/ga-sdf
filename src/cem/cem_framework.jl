@@ -479,7 +479,7 @@ struct CoolingSolution <: CEMSolution
     dp_Pa::Float64
     h_W_m2K::Float64
     paths::Vector{Vector{Vec3}}
-    frames::Vector{Frames}  # pre-built motors; from screw_motors (:screw) or Frames() (:field)
+    frames::Vector{Vector{Motor}}  # pre-built motors; from screw_motors (:screw) or pts_to_motors (:field)
     _geometry_sdf::Function    # cooled volume (original − channels)
     _channel_sdf::Function    # channels alone
     _solid_sdf::Function    # original solid (before channel subtraction)
@@ -679,6 +679,24 @@ function ChamberProblem(F_N, p_c_Pa;
         Float64(cowl_factor), Symbol(dome_shape), Float64(L_star))
 end
 
+"""
+    _interp_linear(x, xs, ys) → Float32
+
+Piecewise-linear interpolation with clamp at both ends.
+"""
+@inline function _interp_linear(x::Float32, xs, ys)::Float32
+    n = length(xs)
+    x <= xs[1] && return ys[1]
+    x >= xs[n] && return ys[n]
+    lo, hi = 1, n
+    while lo < hi - 1
+        mid = (lo + hi) >>> 1
+        xs[mid] <= x ? (lo = mid) : (hi = mid)
+    end
+    t = (x - xs[lo]) / (xs[lo+1] - xs[lo])
+    ys[lo] + t * (ys[lo+1] - ys[lo])
+end
+
 # Inconel 718 yield strength knockdown vs temperature
 # Data points: room temp → high temp degradation
 function _inconel718_σy_knockdown(T_K::Float64)
@@ -830,7 +848,7 @@ struct SpikeCoolingProblem <: CEMProblem
     spiral_turns::Float64
 end
 
-function SpikeCoolingProblem(F_N, p_c_Pa, chamber_z_fond_mm;
+function SpikeCoolingProblem(F_N, p_c_Pa, chamber_z_fond_mm::Real;
     combustion      = LOX_RP1,
     cowl_factor     = 1.5,
     gamma_c         = combustion.gamma,
@@ -878,7 +896,7 @@ function SpikeCoolingProblem(F_N, p_c_Pa, chamber_z_fond_mm;
 end
 
 # Convenience constructor: derive chamber_z_fond_mm from a ChamberSolution
-function SpikeCoolingProblem(F_N, p_c_Pa, chamber::ChamberSolution; kwargs...)
+function SpikeCoolingProblem(F_N, p_c_Pa, chamber::CEMSolution; kwargs...)
     SpikeCoolingProblem(F_N, p_c_Pa, Float64(physics(chamber).z_fond_mm); kwargs...)
 end
 
@@ -1210,7 +1228,7 @@ function solve(prob::CoolingProblem; verbose::Bool=true)
                prob.hot_surface_sdf isa CEMSolution ? geometry_sdf(prob.hot_surface_sdf) :
                nothing
     paths      = Vector{Vec3}[]
-    all_frames = Frames[]
+    all_frames = Vector{Motor}[]
     if prob.path_method === :screw
         prob.profile_fn !== nothing ||
             error("CoolingProblem: profile_fn= required for path_method=:screw")
@@ -1231,38 +1249,16 @@ function solve(prob::CoolingProblem; verbose::Bool=true)
         dz     = (zt - zb) / Float32(n_pts - 1)
         turns  = Float64(prob.spiral_strength) * Float64(prob.spiral_dir)
         dθ     = Float32(2π * turns / (n_pts - 1))
-        # ── Build ref channel with normal-aware offset ──────────────
-        # Instead of offsetting purely radially (r_fn), we offset along
-        # the inward surface normal so the channel follows steep surfaces
-        # without clipping.
-        D_off  = Float64(depth + r_ch + 1.0f0)
+        # ── Build ref channel via screw_motors (radial offset) ──────
+        # clip_sdf in carve_sdf_local! handles surface clipping,
+        # so a simple radial offset is sufficient here.
+        D_off  = Float64(depth + r_ch)
         pf_fn  = prob.profile_fn
-        ε_fd   = Float64(dz) * 0.01          # finite-diff step for slope
-
-        ref_pts = Vector{Vec3}(undef, n_pts)
-        ref_ups = Vector{Vec3}(undef, n_pts)
-        for k in 0:(n_pts - 1)
-            z_k   = Float64(zb) + k * Float64(dz)
-            θ_k   = k * Float64(dθ)
-            R_k   = pf_fn(z_k)
-            dRdz  = (pf_fn(z_k + ε_fd) - pf_fn(z_k - ε_fd)) / (2ε_fd)
-            sn    = sqrt(1.0 + dRdz^2)       # |normal|
-
-            # channel centre = surface point − D_off · n_inward
-            r_c = Float32(R_k - D_off / sn)
-            z_c = Float32(z_k + D_off * dRdz / sn)
-
-            cθ  = Float32(cos(θ_k));  sθ = Float32(sin(θ_k))
-            ref_pts[k+1] = Vec3(r_c * cθ, r_c * sθ, z_c)
-
-            # outward surface normal (for motor "up")
-            nr = Float32(1.0 / sn);  nz = Float32(-dRdz / sn)
-            ref_ups[k+1] = Vec3(nr * cθ, nr * sθ, nz)
-        end
-
-        ref_frames = Frames(ref_pts; up=ref_ups, fixed_up=true)
-        all_motors = radial_motors(ref_frames.motors, n_ch - 1, pga_zaxis()...)
-        all_frames = Frames[Frames(ms) for ms in all_motors]
+        r_fn   = k -> Float32(pf_fn(Float64(zb) + k * Float64(dz)) - D_off)
+        p0     = Vec3(r_fn(0), 0f0, zb)
+        ref_motors = screw_motors(p0, n_pts - 1, pga_zaxis()..., dθ, dz, r_fn)
+        all_motors = radial_motors(ref_motors, n_ch - 1, pga_zaxis()...)
+        all_frames = Vector{Motor}[ms for ms in all_motors]
         paths      = [Vec3[motor_origin(M) for M in ms] for ms in all_motors]
     elseif prob.path_method === :field
         _pw_field = let D = Float32(d_mm), nc = n_ch, pf = Float32(prob.pitch_factor)
@@ -1285,8 +1281,8 @@ function solve(prob::CoolingProblem; verbose::Bool=true)
             spiral_dir=Float32(prob.spiral_dir >= 0 ? 1.0 : -1.0),
             n_steps=_n_steps)
         fixed_up_field = prob.cross_section !== nothing
-        all_frames = Frames[Frames(p; up=Vec3(0f0,0f0,1f0), fixed_up=fixed_up_field)
-                            for p in paths if length(p) >= 2]
+        all_frames = Vector{Motor}[pts_to_motors(p; up=Vec3(0f0,0f0,1f0), fixed_up=fixed_up_field)
+                                   for p in paths if length(p) >= 2]
     else
         error("CoolingProblem: unknown path_method=$(prob.path_method), use :screw or :field")
     end
@@ -1308,8 +1304,10 @@ function solve(prob::CoolingProblem; verbose::Bool=true)
     ports_out = [path[end] for path in paths]
 
     r_bound_ch = prob.cross_section !== nothing ? Float32(d_mm) : Float32(d_mm / 2)
-    _carve_fn = let fs=all_frames, pf=prof, rb=r_bound_ch
-        (sg, cg, xss, yss, zss) -> carve_sdf_local!(sg, cg, xss, yss, zss, fs, pf, rb)
+    cm = 2f0 * prob.resolution
+    _carve_fn = let ps=paths, r=Float32(d_mm / 2), cs=solid_sdf, clip_m=cm
+        (sg, cg, xss, yss, zss) -> carve_channels_cps!(sg, cg, xss, yss, zss, ps, r;
+                                                         wall_t=0.1, clip_sdf=cs, clip_margin=clip_m, use_gpu=false)
     end
 
     CoolingSolution(prob, Float32(d_mm / 2), n_ch, dp, h,
@@ -1853,7 +1851,7 @@ function solve(prob::ChamberCoolingProblem; verbose=true)
     end
 
     CoolingSolution(prob, cr, n_ch, dp_sol, Float64(h_cool_val),
-        ch.cooling_paths, Frames[], cooled_sdf, ch_sdf, solid_sdf, _carve_fn_ch,
+        ch.cooling_paths, Vector{Motor}[], cooled_sdf, ch_sdf, solid_sdf, _carve_fn_ch,
         ch.bbox_min, ch.bbox_max, ports_in, ports_out)
 end
 
@@ -1931,10 +1929,11 @@ function solve(prob::SpikeCoolingProblem; verbose::Bool=true)
         r_opt = clamp(value(r), prob.r_min_mm, prob.r_max_mm)
         d_opt = clamp(value(d), prob.d_min_mm, prob.d_max_mm)
     else
-        @warn "SpikeCoolingProblem NLP: $(stat_nlp) — fallback"
-        n_opt = n_lo
-        r_opt = (prob.r_min_mm + prob.r_max_mm) / 2.0
-        d_opt = prob.d_min_mm   # place channels close to surface when NLP fails
+        @warn "SpikeCoolingProblem NLP: $(stat_nlp) — fallback max cooling"
+        # Best-effort: max channels, min radius, min depth for maximum h_cool
+        r_opt = prob.r_min_mm
+        n_opt = min(n_hi, floor(Int, 2π * R_throat / (2.0 * r_opt)))
+        d_opt = prob.d_min_mm
     end
 
     # ── 5. Manual overrides take priority ─────────────────────────────────────

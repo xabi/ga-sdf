@@ -97,7 +97,7 @@ function scene_helix_sweep(p::Vec3)
     pts = [Vec3(R*cos(Float32(2π*turns*i/n)),
                 R*sin(Float32(2π*turns*i/n)),
                 H*(Float32(i)/n - 0.5f0)) for i in 0:n]
-    sdf_sweep(p, Frames(pts), profile_ellipse(1.5, 0.7))
+    sdf_sweep(p, pts_to_motors(pts), profile_ellipse(1.5, 0.7))
 end
 
 """
@@ -110,7 +110,7 @@ function scene_figure8_sweep(p::Vec3)
                Vec3(sc*(sin(t) + 2f0*sin(2f0*t)),
                     sc*(cos(t) - 2f0*cos(2f0*t)),
                     sc*(-sin(3f0*t))) end for i in 0:n]
-    sdf_sweep(p, Frames(pts; up=Vec3(0f0,0f0,1f0)), profile_rect(0.8, 1.4))
+    sdf_sweep(p, pts_to_motors(pts; up=Vec3(0f0,0f0,1f0)), profile_rect(0.8, 1.4))
 end
 
 """Scene 13 : superformula + polygon profiles swept along a helix."""
@@ -119,7 +119,7 @@ function scene_profiles(p::Vec3)
     pts = [Vec3(R*cos(Float32(2π*turns*i/n)),
                 R*sin(Float32(2π*turns*i/n)),
                 H*(Float32(i)/n - 0.5f0)) for i in 0:n]
-    F = Frames(pts)
+    F = pts_to_motors(pts)
     compose(
         place(q -> sdf_sweep(q, F, profile_superformula(5, 2, 7, 7, 1.2)), Vec3(-13f0,0f0,0f0)),
         place(q -> sdf_sweep(q, F, profile_polygon(6, 1.2)),                Vec3(  0f0,0f0,0f0)),
@@ -169,7 +169,7 @@ function scene_bspline_tube(p::Vec3)
             Vec3( 4f0, 4f0,  3f0), Vec3( 8f0, 0f0,  6f0),
             Vec3( 8f0, 0f0,  6f0)]
     pts = bspline_pts(ctrl, 120)
-    sdf_sweep(p, Frames(pts), profile_ellipse(1.0f0, 0.6f0))
+    sdf_sweep(p, pts_to_motors(pts), profile_ellipse(1.0f0, 0.6f0))
 end
 
 """Scene 18 : mechanical showcase — thread + knurl + coil arranged via GA."""

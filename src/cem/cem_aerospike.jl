@@ -142,24 +142,7 @@ end
 # 2. SDF PRIMITIVES
 # ─────────────────────────────────────────────────────────────
 
-"""
-    _interp_linear(x, xs, ys) → Float32
-
-Piecewise-linear interpolation with clamp at both ends.
-"""
-@inline function _interp_linear(x::Float32, xs, ys)::Float32
-    n = length(xs)
-    x <= xs[1] && return ys[1]
-    x >= xs[n] && return ys[n]
-    # binary search (GPU-safe, no Base.Sort)
-    lo, hi = 1, n
-    while lo < hi - 1
-        mid = (lo + hi) >>> 1
-        xs[mid] <= x ? (lo = mid) : (hi = mid)
-    end
-    t = (x - xs[lo]) / (xs[lo+1] - xs[lo])
-    ys[lo] + t * (ys[lo+1] - ys[lo])
-end
+# _interp_linear is defined in cem_framework.jl (included first)
 
 """
     _profile_sdf_2d(r_c, z, zs, rs) → Float32

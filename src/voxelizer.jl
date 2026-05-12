@@ -359,8 +359,8 @@ function _carve_path_cpu!(solid_grid::Array{Float32,3}, xs, ys, zs,
 
     for path in paths
         length(path) < 2 && continue
-        F = Frames(path; up=up, fixed_up=fixed_up)
-        for M in F.motors
+        ms = pts_to_motors(path; up=up, fixed_up=fixed_up)
+        for M in ms
             c = motor_origin(M)
             ci = clamp(round(Int, (c[1] - xs[1]) / dx) + 1, 1, nx)
             cj = clamp(round(Int, (c[2] - ys[1]) / dy) + 1, 1, ny)
@@ -406,8 +406,8 @@ function paint_path!(grid::Array{Float32,3}, xs, ys, zs,
 
     for path in paths
         length(path) < 2 && continue
-        F = Frames(path; up=up, fixed_up=fixed_up)
-        for M in F.motors
+        ms = pts_to_motors(path; up=up, fixed_up=fixed_up)
+        for M in ms
             c = motor_origin(M)
             ci = clamp(round(Int, (c[1] - xs[1]) / dx) + 1, 1, nx)
             cj = clamp(round(Int, (c[2] - ys[1]) / dy) + 1, 1, ny)
@@ -474,7 +474,8 @@ end
 
 function _cps_apply!(grid, dist2, xs, ys, zs, paths, profile, r_bound;
                      fixed_up::Bool=true, mode::Symbol=:carve,
-                     wall_t::Float32=0f0, r_inner::Float32=0f0)
+                     wall_t::Float32=0f0, r_inner::Float32=0f0,
+                     clip_sdf=nothing, clip_margin::Float32=0f0)
     nx, ny, nz = length(xs), length(ys), length(zs)
     dxg = xs[2]-xs[1]; dyg = ys[2]-ys[1]; dzg = zs[2]-zs[1]
     r2  = r_bound^2
@@ -525,6 +526,9 @@ function _cps_apply!(grid, dist2, xs, ys, zs, paths, profile, r_bound;
                             dz
                         end
                         sv = profile(u, v)
+                        if clip_sdf !== nothing
+                            sv = max(sv, clip_sdf(Vec3(xs[ix], ys[iy], zs[iz])) + clip_margin)
+                        end
                         if mode === :carve
                             grid[ix,iy,iz] = max(grid[ix,iy,iz], -sv)
                             # Zone paroi : forcer solide entre r_inner et r_outer
@@ -592,7 +596,8 @@ Met à jour les deux grilles :
 """
 function carve_channels_cps!(solid_grid, ch_grid, xs, ys, zs,
                               paths::Vector{Vector{Vec3}}, r_mm::Real;
-                              wall_t::Real=0f0, use_gpu::Bool=true)
+                              wall_t::Real=0f0, use_gpu::Bool=true,
+                              clip_sdf=nothing, clip_margin::Float32=0.3f0)
     r      = Float32(r_mm)
     wt     = Float32(wall_t)
     rb     = (r + wt) * 1.05f0
@@ -605,9 +610,62 @@ function carve_channels_cps!(solid_grid, ch_grid, xs, ys, zs,
     dist2 = fill(Inf32, length(xs), length(ys), length(zs))
     _cps_build_dist2!(dist2, xs, ys, zs, paths, rb)
     _cps_apply!(solid_grid, dist2, xs, ys, zs, paths, prof, rb;
-                fixed_up=false, mode=:carve, wall_t=wt, r_inner=r)
+                fixed_up=false, mode=:carve, wall_t=wt, r_inner=r,
+                clip_sdf=clip_sdf, clip_margin=clip_margin)
     _cps_apply!(ch_grid,    dist2, xs, ys, zs, paths, prof, rb;
-                fixed_up=false, mode=:paint)
+                fixed_up=false, mode=:paint,
+                clip_sdf=clip_sdf, clip_margin=clip_margin)
+
+    # Post-process: separation entre canaux adjacents
+    # Pour chaque voxel, compter combien de canaux distincts sont à portée (< r + wall_t).
+    # Si 2+, restaurer le solide → mur garanti entre canaux.
+    if wt > 0f0
+        nx, ny, nz = length(xs), length(ys), length(zs)
+        r_sep  = r + wt
+        r_sep2 = r_sep^2
+        dxg = xs[2] - xs[1]; dyg = ys[2] - ys[1]
+        n_ix = ceil(Int, r_sep / dxg) + 1
+        n_iy = ceil(Int, r_sep / dyg) + 1
+        # Compteur de canaux distincts proches par voxel
+        count = zeros(UInt8, nx, ny, nz)
+        tmp   = falses(nx, ny, nz)
+        for path in paths
+            fill!(tmp, false)
+            for p in path
+                iz0 = max(1,  searchsortedfirst(zs, p[3] - r_sep))
+                iz1 = min(nz, searchsortedlast(zs,  p[3] + r_sep))
+                for iz in iz0:iz1
+                    dz2 = (zs[iz] - p[3])^2
+                    iy0 = max(1,  clamp(searchsortedfirst(ys, p[2]) - n_iy, 1, ny))
+                    iy1 = min(ny, clamp(searchsortedfirst(ys, p[2]) + n_iy, 1, ny))
+                    for iy in iy0:iy1
+                        dy2 = dz2 + (ys[iy] - p[2])^2; dy2 > r_sep2 && continue
+                        ix0 = max(1,  clamp(searchsortedfirst(xs, p[1]) - n_ix, 1, nx))
+                        ix1 = min(nx, clamp(searchsortedfirst(xs, p[1]) + n_ix, 1, nx))
+                        for ix in ix0:ix1
+                            d2 = dy2 + (xs[ix] - p[1])^2
+                            d2 < r_sep2 && (tmp[ix, iy, iz] = true)
+                        end
+                    end
+                end
+            end
+            for i in eachindex(count)
+                tmp[i] && (count[i] += 0x01)
+            end
+        end
+        # Restaurer le solide là où 2+ canaux sont proches
+        n_restored = 0
+        for i in eachindex(ch_grid)
+            if ch_grid[i] < 0f0 && count[i] >= 0x02
+                solid_grid[i] = min(solid_grid[i], -ch_grid[i])
+                ch_grid[i] = 1f0
+                n_restored += 1
+            end
+        end
+        n_restored > 0 && println("CPS wall_t: $(n_restored) voxels restored to solid")
+    end
+
+    # clip_sdf is now applied inline in _cps_apply! (same as _carve_motor!)
 end
 
 """
@@ -808,31 +866,35 @@ function carve_sdf_local!(solid_grid::Array{Float32,3}, ch_grid::Array{Float32,3
                            r_bound::Float32;
                            up::Vec3=Vec3(0f0,0f0,1f0),
                            fixed_up::Bool=true,
-                           tapered::Bool=false)
+                           tapered::Bool=false,
+                           clip_sdf=nothing,
+                           clip_margin::Float32=0.3f0)
     valid = filter(path -> length(path) >= 2, paths)
-    frames = [Frames(p; up=up, fixed_up=fixed_up) for p in valid]
-    carve_sdf_local!(solid_grid, ch_grid, xs, ys, zs, frames, profile_fn, r_bound; tapered=tapered)
+    frames = [pts_to_motors(p; up=up, fixed_up=fixed_up) for p in valid]
+    carve_sdf_local!(solid_grid, ch_grid, xs, ys, zs, frames, profile_fn, r_bound; tapered, clip_sdf, clip_margin)
 end
 
-# Vector{Frames} — single implementation, all orientation pre-built.
+# Vector{Vector{Motor}} — single implementation, all orientation pre-built.
 function carve_sdf_local!(solid_grid::Array{Float32,3}, ch_grid::Array{Float32,3},
                            xs, ys, zs,
-                           frames::Vector{Frames},
+                           frames::Vector{Vector{Motor}},
                            profile_fn,
                            r_bound::Float32;
-                           tapered::Bool=false)
+                           tapered::Bool=false,
+                           clip_sdf=nothing,
+                           clip_margin::Float32=0.3f0)
     nx, ny, nz = size(solid_grid)
     for fr in frames
-        for M in fr.motors
+        for M in fr
             prof = tapered ? profile_fn(Float64(motor_origin(M)[3])) : profile_fn
-            _carve_motor!(solid_grid, ch_grid, xs, ys, zs, M, prof, r_bound, nx, ny, nz)
+            _carve_motor!(solid_grid, ch_grid, xs, ys, zs, M, prof, r_bound, nx, ny, nz, clip_sdf, clip_margin)
         end
     end
 end
 
 @inline function _carve_motor!(solid_grid, ch_grid, xs, ys, zs,
                                 M::Motor, profile_fn, r_bound::Float32,
-                                nx::Int, ny::Int, nz::Int)
+                                nx::Int, ny::Int, nz::Int, clip_sdf, clip_margin::Float32)
     origin = motor_origin(M)
     i0 = max(1, searchsortedfirst(xs, origin[1] - r_bound))
     i1 = min(nx, searchsortedlast(xs,  origin[1] + r_bound))
@@ -844,6 +906,9 @@ end
         p   = Vec3(xs[i], ys[j], zs[k])
         lp  = motor_to_local(M, p)
         val = profile_fn(lp[1], lp[2])
+        if clip_sdf !== nothing
+            val = max(val, clip_sdf(p) + clip_margin)
+        end
         if val < 0f0
             sval = @inbounds solid_grid[i, j, k]
             sval >= 0f0 && continue
@@ -1013,8 +1078,8 @@ if HAS_CUDA
 
             for path in paths
                 length(path) < 2 && continue
-                F_frames = Frames(path; up=up, fixed_up=fixed_up)
-                for M in F_frames.motors
+                path_motors = pts_to_motors(path; up=up, fixed_up=fixed_up)
+                for M in path_motors
                     push!(all_motors, M)
                     mi = Int32(length(all_motors))
                     c  = M.t

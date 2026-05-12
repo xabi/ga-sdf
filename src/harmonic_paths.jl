@@ -1519,24 +1519,24 @@ function channels_sdf(paths::Vector{Vector{Vec3}}, profile;
         @warn "channels_sdf: $(length(paths) - length(valid)) path(s) with < 2 points dropped"
     end
     isempty(valid) && error("channels_sdf: no valid paths (all have < 2 points)")
-    channels_sdf([Frames(p; up=up, fixed_up=fixed_up) for p in valid], profile)
+    channels_sdf([pts_to_motors(p; up=up, fixed_up=fixed_up) for p in valid], profile)
 end
 
 channels_sdf(paths::Vector{Vector{Vec3}}, radius::Real; kw...) =
     channels_sdf(paths, profile_circle(Float32(radius)); kw...)
 
-function channels_sdf(frames::Vector{Frames}, profile)
+function channels_sdf(frames::Vector{Vector{Motor}}, profile)
     fns = [let fr=fr; p -> sdf_sweep(p, fr, profile) end for fr in frames]
     return p -> mapreduce(f -> f(p), sdf_union, fns)
 end
 
-function channels_sdf_tapered(frames::Vector{Frames}, profile_fn)
+function channels_sdf_tapered(frames::Vector{Vector{Motor}}, profile_fn)
     fns = map(frames) do fr
-        profs = [profile_fn(Float64(motor_origin(M)[3])) for M in fr.motors]
+        profs = [profile_fn(Float64(motor_origin(M)[3])) for M in fr]
         let fr=fr, profs=profs
             p -> begin
-                sdfs = Vector{Float32}(undef, length(fr.motors))
-                for (i, M) in enumerate(fr.motors)
+                sdfs = Vector{Float32}(undef, length(fr))
+                for (i, M) in enumerate(fr)
                     lp      = motor_to_local(M, p)
                     sdfs[i] = profs[i](lp[1], lp[2])
                 end

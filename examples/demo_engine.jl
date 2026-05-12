@@ -358,7 +358,8 @@ Doit être lancé avant `demo_junction_assemble()`.
 """
 function demo_junction_spike(chamber_sol::ChamberSolution;
         resolution     = 0.5,
-        dp_max_Pa      = 20_000.0,
+        Q_flow_m3s     = 2e-4,
+        dp_max_Pa      = 10e6,
         with_infill    = true,
         lattice_t      = 0.3f0,
         min_volume_mm3 = 200,
@@ -374,11 +375,14 @@ function demo_junction_spike(chamber_sol::ChamberSolution;
 
     cool_sol = solve(SpikeCoolingProblem(F_N, p_c, chamber_sol;
         cowl_factor          = ch_prob.cowl_factor,
-        Q_flow_m3s           = 2e-5,
-        dp_max_Pa            = 10e6,
+        Q_flow_m3s           = Q_flow_m3s,
+        dp_max_Pa            = dp_max_Pa,
+        T_wall_max_K         = 2500.0,
         fluid                = LOX,
         resolution           = res,
         channel_depth_mm     = 1.0,
+        r_min_mm             = 0.7,
+        n_channels           = 12,
         path_method          = :screw,
         spiral_turns         = 1.5))
 

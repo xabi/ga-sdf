@@ -1116,7 +1116,7 @@ function screw_motors(p::Vec3, n::Int, Π_a::PGA.PGAMultivector, Π_b::PGA.PGAMu
         pts[k+1]     = PGA.pga_xyz(P_k)
         radials[k+1] = normalize(Vec3(Π_k[3], Π_k[4], Π_k[5]))
     end
-    Frames(pts; up=radials, fixed_up=true).motors
+    pts_to_motors(pts; up=radials, fixed_up=true)
 end
 
 """
@@ -1205,21 +1205,15 @@ end
 # No Frenet singularities at inflection points.
 # ─────────────────────────────────────────────────────────────
 
-struct Frames
-    motors :: Vector{Motor}        # one motor per waypoint
-    total  :: Float32              # total arc length
-end
-
 """
-    Frames(motors::Vector{Motor}) → Frames
+    motors_arc_length(ms::Vector{Motor}) → Float32
 
-Wrap pre-built motors (e.g. from `screw_motors`) directly into a Frames.
+Total arc length of a motor chain (sum of distances between consecutive origins).
 """
-function Frames(motors::Vector{Motor})
-    n = length(motors)
-    n < 2 && error("Frames requires at least 2 motors")
-    total = sum(norm(motor_origin(motors[i+1]) - motor_origin(motors[i])) for i in 1:n-1)
-    Frames(motors, total)
+function motors_arc_length(ms::Vector{Motor})
+    n = length(ms)
+    n < 2 && return 0f0
+    sum(norm(motor_origin(ms[i+1]) - motor_origin(ms[i])) for i in 1:n-1)
 end
 
 
@@ -1297,45 +1291,38 @@ GA-native replacement for `sdf_revolve(p, fn, f::LocalFrame)`.
     sdf_revolve(motor_to_local(M, p), fn)
 
 """
-    Frames(pts; up, fixed_up)
+    pts_to_motors(pts; up, fixed_up) → Vector{Motor}
 
-Build a sequence of LocalFrames along polyline `pts`.
+Build a sequence of Motors along polyline `pts` via parallel transport.
 
 - `up` : world up-hint vector
 - `fixed_up=false` : parallel transport — first frame uses `up`, subsequent frames
-  rotate minimally to follow the tangent (no local twist, but accumulates global
-  rotation on closed loops such as helices).
+  rotate minimally to follow the tangent.
 - `fixed_up=true` : look-at at every frame — each frame is built from scratch via
-  `Motor(pts[i], tangent, up)`. The cross-section never rotates relative to the
-  world regardless of path curvature. Use this for helical sweeps.
-  F = Frames(waypoints)
-  F = Frames(waypoints; up=Vec3(0,1,0))
-  F = Frames(waypoints; up=Vec3(0,0,1), fixed_up=true)  # helix-safe
+  `Motor(pts[i], tangent, up)`. Use this for helical sweeps.
+
+  ms = pts_to_motors(waypoints)
+  ms = pts_to_motors(waypoints; up=Vec3(0,0,1), fixed_up=true)
 """
-function Frames(pts::Vector{Vec3};
-                up::Union{Vec3,Vector{Vec3}} = Vec3(0f0, 0f0, 1f0),
-                fixed_up::Bool               = false)
+function pts_to_motors(pts::Vector{Vec3};
+                       up::Union{Vec3,Vector{Vec3}} = Vec3(0f0, 0f0, 1f0),
+                       fixed_up::Bool               = false)
     n      = length(pts)
-    n < 2 && error("Frames requires at least 2 points")
+    n < 2 && error("pts_to_motors requires at least 2 points")
     up_vec = up isa Vec3 ? fill(up, n) : up
 
     motors = Vector{Motor}(undef, n)
 
     if fixed_up
-        # Look-at at every frame: cross-section orientation fixed relative to world.
         for i in 1:(n - 1)
             ez_i      = normalize(pts[i+1] - pts[i])
             motors[i] = Motor(pts[i], ez_i, up_vec[i])
         end
         motors[n] = Motor(pts[n], normalize(pts[n] - pts[n-1]), up_vec[n])
     else
-        # First motor: align e3 → first tangent, orient laterals with up-hint
         ez0       = normalize(pts[2] - pts[1])
         motors[1] = Motor(pts[1], ez0, up)
 
-        # Parallel transport as motor composition:
-        #   R_i = R_align(prev_ez → next_ez) * R_{i-1}
-        # The lateral axes (ex, ey) are dragged automatically — no cross-product needed.
         for i in 2:(n - 1)
             ez_next   = normalize(pts[i+1] - pts[i])
             ez_prev   = apply_rotor(motor_rotor(motors[i-1]), Vec3(0f0, 0f0, 1f0))
@@ -1343,12 +1330,10 @@ function Frames(pts::Vector{Vec3};
             motors[i] = Motor(R_align * motor_rotor(motors[i-1]), pts[i])
         end
 
-        # Last motor: same rotation as second-to-last, position at end
         motors[n] = Motor(motor_rotor(motors[n-1]), pts[n])
     end
 
-    total = sum(norm(pts[i+1] - pts[i]) for i in 1:(n-1))
-    Frames(motors, total)
+    motors
 end
 
 # ─────────────────────────────────────────────────────────────
@@ -1482,16 +1467,16 @@ profile_figure8(r::Real, wall_t::Real=0.0) = profile_figure8(Float32(r), Float32
 """
     sdf_sweep(p, F, profile_fn; smooth_k)
 
-Sweep a 2D profile along the path defined by `F::Frames`.
+Sweep a 2D profile along the path defined by a `Vector{Motor}`.
 `profile_fn(x, y)` is the cross-section SDF in local XY.
 
-  sdf_sweep(p, Frames(pts), profile_circle(1.0))
-  sdf_sweep(p, Frames(pts), profile_ellipse(1.5, 0.7))
-  sdf_sweep(p, Frames(pts), profile_rect(1.0, 0.5))
+  sdf_sweep(p, pts_to_motors(pts), profile_circle(1.0))
+  sdf_sweep(p, pts_to_motors(pts), profile_ellipse(1.5, 0.7))
+  sdf_sweep(p, pts_to_motors(pts), profile_rect(1.0, 0.5))
 """
-function sdf_sweep(p::Vec3, F::Frames, profile_fn; smooth_k::Float32=0.3f0)
-    sdfs = Vector{Float32}(undef, length(F.motors))
-    for (i, M) in enumerate(F.motors)
+function sdf_sweep(p::Vec3, motors::Vector{Motor}, profile_fn; smooth_k::Float32=0.3f0)
+    sdfs = Vector{Float32}(undef, length(motors))
+    for (i, M) in enumerate(motors)
         lp      = motor_to_local(M, p)
         sdfs[i] = profile_fn(lp[1], lp[2])
     end
@@ -1514,10 +1499,10 @@ Sample `n_samples` points on a uniform cubic B-spline defined by
 control points, but starts/ends exactly at the first/last point when
 the endpoints are repeated).
 
-Use directly with `Frames` for smooth sweep paths :
+Use directly with `pts_to_motors` for smooth sweep paths :
 
-  F = Frames(bspline_pts(ctrl_pts, 200))
-  sdf_sweep(p, F, profile_circle(0.8))
+  ms = pts_to_motors(bspline_pts(ctrl_pts, 200))
+  sdf_sweep(p, ms, profile_circle(0.8))
 """
 function bspline_pts(ctrl_pts::Vector{Vec3}, n_samples::Int)
     n = length(ctrl_pts)
@@ -1540,32 +1525,32 @@ function bspline_pts(ctrl_pts::Vector{Vec3}, n_samples::Int)
 end
 
 """
-    frame_at(F, s)
+    frame_at(motors, s)
 
-Interpolated Motor at arc-length position s ∈ [0, F.total].
+Interpolated Motor at arc-length position `s` along a `Vector{Motor}`.
 Finds the two bracketing motors and SLERPs between them.
 
-    M = frame_at(F, F.total * 0.5)       # midpoint of the path
-    M = frame_at(F, 0.0)                 # start frame
-    sdf_cylinder(motor_to_local(frame_at(F, s), p), r, h)
+    M = frame_at(ms, motors_arc_length(ms) * 0.5)   # midpoint
+    M = frame_at(ms, 0.0)                            # start
 """
-function frame_at(F::Frames, s::Float32)
-    s = clamp(s, 0f0, F.total)
-    n = length(F.motors)
-    n == 1 && return F.motors[1]
+function frame_at(motors::Vector{Motor}, s::Float32)
+    total = motors_arc_length(motors)
+    s = clamp(s, 0f0, total)
+    n = length(motors)
+    n == 1 && return motors[1]
     acc = 0f0
     for i in 1:(n - 1)
-        seg = norm(motor_origin(F.motors[i+1]) - motor_origin(F.motors[i]))
+        seg = norm(motor_origin(motors[i+1]) - motor_origin(motors[i]))
         if acc + seg >= s - 1f-6
             t_local = seg < 1f-9 ? 0f0 : (s - acc) / seg
-            return slerp_se3(F.motors[i], F.motors[i+1], clamp(t_local, 0f0, 1f0))
+            return slerp_se3(motors[i], motors[i+1], clamp(t_local, 0f0, 1f0))
         end
         acc += seg
     end
-    F.motors[n]
+    motors[n]
 end
 
-frame_at(F::Frames, s::Real) = frame_at(F, Float32(s))
+frame_at(motors::Vector{Motor}, s::Real) = frame_at(motors, Float32(s))
 
 # ─────────────────────────────────────────────────────────────
 # SDF — MECHANICAL
