@@ -1134,6 +1134,104 @@ function radial_motors(motors::Vector{Motor}, n::Int, Π_a::PGA.PGAMultivector, 
     end
 end
 
+"""
+    helix_wall_motors(z_lo, z_hi, n_channels, turns, r_fn, offset; n_pts=auto)
+
+Generate motors for one layer of helical wall fins.
+
+`r_fn(z::Float32)→Float32` gives the outer envelope radius at height z.
+`offset` is the radial inset from the envelope to the helix centerline.
+`turns > 0` = right-hand helix, `turns < 0` = left-hand (counter-rotating).
+
+Returns `Vector{Vector{Motor}}` — one vector per channel.
+"""
+function helix_wall_motors(z_lo::Float32, z_hi::Float32, n_channels::Int,
+                           turns::Float64, r_fn, offset::Float32;
+                           n_pts::Int = max(820, round(Int, (z_hi - z_lo) / 0.05f0)))
+    h = z_hi - z_lo
+    Π_a, Π_b = pga_zaxis()
+    dθ      = Float32(2π * turns / n_pts)
+    dz_step = Float32(h / n_pts)
+    start_r = r_fn(z_lo) - offset
+    motors  = screw_motors(Vec3(start_r, 0f0, z_lo), n_pts, Π_a, Π_b, dθ, dz_step,
+                           k -> r_fn(z_lo + k * dz_step) - offset)
+    all = radial_motors(motors, n_channels - 1, Π_a, Π_b)
+    Vector{Motor}[ms for ms in all]
+end
+
+"""
+    helix_uturn_motors(z_lo, z_hi, n_channels, turns, r_fn, offset1, offset2; n_pts)
+
+Single continuous motor chain per channel: outer layer (z_lo→z_hi, +turns at offset1)
+then inner layer return (z_hi→z_lo, -turns at offset2). One wall traces both layers.
+
+Returns `Vector{Vector{Motor}}` — one vector per channel.
+"""
+function helix_uturn_motors(z_lo::Float32, z_hi::Float32, n_channels::Int,
+                            turns::Float64, r_fn, offset1::Float32, offset2::Float32;
+                            n_pts::Int = max(820, round(Int, (z_hi - z_lo) / 0.05f0)))
+    h = z_hi - z_lo
+    Π_a, Π_b = pga_zaxis()
+    dθ      = Float32(2π * turns / n_pts)
+    dz_step = Float32(h / n_pts)
+
+    # Layer 1: z_lo → z_hi, +turns, offset1
+    start_r1 = r_fn(z_lo) - offset1
+    m1 = screw_motors(Vec3(start_r1, 0f0, z_lo), n_pts, Π_a, Π_b, dθ, dz_step,
+                      k -> r_fn(z_lo + k * dz_step) - offset1)
+
+    # Layer 2: z_hi → z_lo, -turns, offset2 (reverse direction)
+    start_r2 = r_fn(z_hi) - offset2
+    # Start where layer 1 ended angularly: at total angle = n_pts * dθ
+    # Then go backwards with -dθ and -dz_step
+    last_m1 = m1[end]
+    last_origin = apply_motor(last_m1, Vec3(0f0, 0f0, 0f0))
+    # Restart at z_hi with offset2, same angular position
+    θ_end = Float32(2π * turns)  # total angle from layer 1
+    start2 = Vec3(start_r2 * cos(θ_end), start_r2 * sin(θ_end), z_hi)
+    m2 = screw_motors(start2, n_pts, Π_a, Π_b, -dθ, -dz_step,
+                      k -> r_fn(z_hi - k * dz_step) - offset2)
+
+    # Concatenate: single continuous path
+    combined = vcat(m1, m2)
+    all = radial_motors(combined, n_channels - 1, Π_a, Π_b)
+    Vector{Motor}[ms for ms in all]
+end
+
+"""
+    paint_helix_walls!(grid, xs, ys, zs, all_frames, profile_fn, r_bound)
+
+Paint wall fins onto a voxel grid using motor-local SDF evaluation.
+Each motor stamps a local profile (e.g. `profile_rect`) into the grid
+via `min` (union). `r_bound` is the local bounding radius for the search window.
+
+Returns a `Vector{Array{Float32,3}}` — one grid per channel.
+"""
+function paint_helix_walls!(xs, ys, zs, all_frames::Vector{Vector{Motor}},
+                            profile_fn, r_bound::Float32)
+    nx = length(xs); ny = length(ys); nz = length(zs)
+    n_channels = length(all_frames)
+    grids = [fill(1f32, nx, ny, nz) for _ in 1:n_channels]
+    for (wg, frames) in zip(grids, all_frames)
+        for M in frames
+            origin = apply_motor(M, Vec3(0f0, 0f0, 0f0))
+            i0 = max(1, searchsortedfirst(xs, origin[1] - r_bound))
+            i1 = min(nx, searchsortedlast(xs,  origin[1] + r_bound))
+            j0 = max(1, searchsortedfirst(ys, origin[2] - r_bound))
+            j1 = min(ny, searchsortedlast(ys,  origin[2] + r_bound))
+            k0 = max(1, searchsortedfirst(zs, origin[3] - r_bound))
+            k1 = min(nz, searchsortedlast(zs,  origin[3] + r_bound))
+            for k in k0:k1, j in j0:j1, i in i0:i1
+                p   = Vec3(xs[i], ys[j], zs[k])
+                lp  = motor_to_local(M, p)
+                val = profile_fn(lp[1], lp[2])
+                @inbounds wg[i, j, k] = min(wg[i, j, k], val)
+            end
+        end
+    end
+    grids
+end
+
 # ─────────────────────────────────────────────────────────────
 # LOCAL FRAME
 #

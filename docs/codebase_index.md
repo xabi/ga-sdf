@@ -57,6 +57,10 @@
 - `screw_copies(p, n, Π_a, Π_b, dθ, dz)` → `Vector{Vec3}` — point original + n copies hélicoïdales (rotation dθ + translation dz par pas) ; ligne idéale dérivée automatiquement de l'axe
 - `pga_zaxis(cx,cy)`, `pga_xaxis(cy,cz)`, `pga_yaxis(cx,cz)` — retournent `(Π_a, Π_b)`, à splatter : `radial_copies(p, n, pga_zaxis(cx,cy)...)`
 - `PGA3D` — instance `CliffordAlgebra(:PGA3D)` pour construire des plans/axes personnalisés
+- `screw_motors(start, n, Π_a, Π_b, dθ, dz, r_fn)` → `Vector{Motor}` — chaîne de motors hélicoïdaux avec rayon variable r_fn(k)
+- `radial_motors(motors, n_copies, Π_a, Π_b)` → `Vector{Vector{Motor}}` — réplique une chaîne de motors radialement
+- `helix_wall_motors(z_lo, z_hi, n_channels, turns, r_fn, offset)` → `Vector{Vector{Motor}}` — génère les motors pour une couche d'ailettes hélicoïdales sur un spike
+- `paint_helix_walls!(xs, ys, zs, all_frames, profile_fn, r_bound)` → `Vector{Array{Float32,3}}` — peint les ailettes dans des grilles de voxels (approche additive)
 
 ## src/pga.jl — Types de base PGA (SVector)
 
@@ -295,6 +299,18 @@ Utilisation : `SpikeProblem(F, p_c; combustion=LOX_CH4)` — les 6 champs gaz so
 
 - `RectDomain(bbox_min, bbox_max)` — domaine rectangulaire minimal (pour tests)
 - `TopOptProblem` / `TopOptSolution` — maillon CEM, déduit automatiquement bbox + contraintes passives depuis `upstream`
+
+---
+
+## cem/cem_helix.jl — Refroidissement hélicoïdal par ailettes (spike)
+
+- `HelixCoolingProblem` — problème CEM : refroidissement hélicoïdal double couche contre-rotatif sur spike
+  - Paramètres moteur (F_N, p_c), combustion (Bartz HTC), fluide, contraintes (dp, T_wall), épaisseurs peaux/ailettes, n_channels, turns
+- `HelixCoolingSolution` — solution CEM : motors pré-calculés + physique (dp, h_cool, T_wall)
+  - Implémente `geometry_sdf`, `remaining_solid`, `bbox`, `physics`
+- `solve(::HelixCoolingProblem)` — dimensionne les canaux (manuel ou heuristique), calcule Bartz HTC + Gnielinski, génère les chaînes de motors
+- `render_all(::HelixCoolingSolution)` — voxelise l'enveloppe, peint les ailettes, assemble solide + canaux analytiquement (peaux, mid-skin, cap U-turn)
+- Approche **additive** (construction d'ailettes entre peaux) vs approche soustractive de `CoolingSolution`
 
 ---
 

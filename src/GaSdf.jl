@@ -52,6 +52,7 @@ include(joinpath("cem", "cem_aerospike.jl"))
 include(joinpath("cem", "cem_topopt.jl"))
 include(joinpath("cem", "cem_wiring.jl"))
 include(joinpath("cem", "cem_thermal.jl"))
+include(joinpath("cem", "cem_helix.jl"))
 include(joinpath("cem", "cem_chain.jl"))
 
 # ── Exports ───────────────────────────────────────────────────
@@ -79,7 +80,7 @@ export InfillProblem, InfillSolution
 export HeatExchangerProblem, HeatExchangerSolution
 export TopOptProblem, TopOptSolution, RectDomain
 export ChamberProblem, ChamberSolution, ChamberCoolingProblem
-export SpikeCoolingProblem
+export SpikeCoolingProblem, HelixCoolingProblem, HelixCoolingSolution
 export JunctionProblem, JunctionSolution
 export ThermalProblem, ThermalSolution
 export ChainSolution, solve_chain
@@ -112,6 +113,7 @@ export sdf_translate, sdf_rotate, sdf_transform
 # SDF repetition
 export repeat_infinite, repeat_finite
 export radial_copies, screw_copies, screw_motors, radial_motors, pga_zaxis, pga_xaxis, pga_yaxis
+export helix_wall_motors, helix_uturn_motors, paint_helix_walls!
 
 # Frames + profiles + sweep
 export in_frame, profile_circle, profile_ellipse, profile_rect, profile_rounded_rect

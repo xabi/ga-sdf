@@ -213,8 +213,8 @@ function _spike_contour(params; n::Int=200)
     end
     x_pts = x_pts[keep];  r_pts = r_pts[keep]
 
-    # Truncate
-    x_trunc = x_pts[end] * params.truncation
+    # Truncate to the L_spike computed by size_aerospike
+    x_trunc = Float64(params.L_spike)
     mask = x_pts .<= x_trunc
     Float32.(x_pts[mask]), Float32.(r_pts[mask])
 end
