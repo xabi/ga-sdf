@@ -6,6 +6,7 @@
 #    demo_spike_cool()        # 2. + canaux de refroidissement
 #    demo_spike_manifolds()   # 3. + manifolds
 #    demo_spike_full()        # 4. + infill gyroïde
+#    demo_spike_helix()       # 5. hélice double couche (wall-building)
 #
 #  CHAMBRE — étape par étape :
 #    demo_chamber_raw()       # 1. géométrie seule
@@ -250,6 +251,127 @@ function demo_spike_full(;
                carved_manifolds=ManifoldSolution[mani_in, mani_out],
                infill=infill_sol, cps=cps, cps_wall_t=cps_wall_t)
     return cool_sol, mani_in, mani_out, infill_sol
+end
+
+# ============================================================
+# SPIKE — HELIX COOLING
+# ============================================================
+
+"""
+    demo_spike_helix(; kwargs...) → (sol, manifolds)
+
+Spike avec refroidissement par hélice double couche (wall-building) + manifolds.
+Output: output/spike_helix_{solid,channels}.stl
+"""
+function demo_spike_helix(;
+        F_N            = 10_000.0,
+        p_c            = 5e6,
+        h_base         = 45.0,
+        truncation     = 0.4,
+        Q_flow_m3s     = 1e-3,
+        dp_max_Pa      = 20_000.0,
+        T_cool_in_K    = 300.0,
+        gap_max_mm     = 10.0,
+        resolution     = 0.3,
+        with_manifolds = true)
+
+    sol = solve(HelixCoolingProblem(Float64(F_N), Float64(p_c), Float64(h_base);
+        fluid       = RP1,
+        Q_flow_m3s  = Q_flow_m3s,
+        dp_max_Pa   = dp_max_Pa,
+        T_cool_in_K = T_cool_in_K,
+        truncation  = truncation,
+        gap_max_mm  = gap_max_mm,
+        resolution  = Float32(resolution)))
+
+    manifolds = ManifoldSolution[]
+    if with_manifolds
+        z_hi = Float32(sol.params.h_base_mm)
+
+        # Collect: inner layer exits → axial trunk
+        trunk_out = Vec3(0f0, 0f0, z_hi + 2f0)
+        mani_out  = solve(ManifoldProblem(:collect, Q_flow_m3s, trunk_out, sol;
+                          topology=:annular, dp_max_Pa=dp_max_Pa, upstream=sol))
+
+        # Distribute: external trunk → outer layer entries
+        R_trunk  = Float32(sol.params.R_throat_mm) + 10f0
+        trunk_in = Vec3(R_trunk, 0f0, z_hi + 4f0)
+        mani_in  = solve(ManifoldProblem(:distribute, Q_flow_m3s, trunk_in, sol;
+                          topology=:annular, dp_max_Pa=dp_max_Pa, upstream=mani_out,
+                          trunk_exit=trunk_in,
+                          trunk_exit_dir=Vec3(0f0, 0f0, 1f0)))
+
+        manifolds = ManifoldSolution[mani_in, mani_out]
+    end
+
+    mkpath(OUTPUT_DIR)
+    render_all(sol; prefix="spike_helix", resolution=Float32(resolution),
+               output_dir=OUTPUT_DIR, carved_manifolds=manifolds)
+    return sol, manifolds
+end
+
+"""
+    demo_junction_spike_helix(chamber_sol; kwargs...) → (sol, mani_in, mani_out)
+
+Spike hélice pour assemblage junction avec chambre.
+Output: output/{prefix}_{solid,channels}.stl
+"""
+function demo_junction_spike_helix(chamber_sol::ChamberSolution;
+        resolution     = 0.5,
+        Q_flow_m3s     = 1e-3,
+        dp_max_Pa      = 20_000.0,
+        truncation     = 0.4,
+        gap_max_mm     = 10.0,
+        prefix         = "junction_spike_helix")
+
+    ch_prob = chamber_sol.problem
+    F_N     = ch_prob.F_N
+    p_c     = ch_prob.p_c_Pa
+    res     = Float32(resolution)
+    h_base  = Float64(physics(chamber_sol).z_fond_mm)
+
+    sol = solve(HelixCoolingProblem(F_N, p_c, h_base;
+        fluid       = RP1,
+        Q_flow_m3s  = Q_flow_m3s,
+        dp_max_Pa   = dp_max_Pa,
+        truncation  = truncation,
+        gap_max_mm  = gap_max_mm,
+        resolution  = res))
+
+    z_hi = Float32(sol.params.h_base_mm)
+
+    # Two concentric annular manifolds at z_hi (spike base).
+    # Inner ring (distribute/entry) at inner port radius,
+    # outer ring (collect/exit) at outer port radius.
+    dp_mani = 200_000.0  # high dp → thin pipes to fit in narrow sandwich
+
+    # Distribute: inner layer entries
+    R_trunk  = Float32(sol.params.R_throat_mm) + 15f0
+    trunk_in = Vec3(R_trunk, 0f0, z_hi + 5f0)
+    mani_in  = solve(ManifoldProblem(:distribute, Q_flow_m3s, trunk_in, sol;
+                      topology=:annular, dp_max_Pa=dp_mani, pipe_wall_t=0.3,
+                      trunk_exit=trunk_in,
+                      trunk_exit_dir=Vec3(0f0, 0f0, 1f0)))
+
+    # Collect: outer layer exits — same z, larger radius
+    trunk_out = Vec3(0f0, 0f0, z_hi + 5f0)
+    mani_out  = solve(ManifoldProblem(:collect, Q_flow_m3s, trunk_out, sol;
+                      topology=:annular, dp_max_Pa=dp_mani, pipe_wall_t=0.3,
+                      upstream=mani_in))
+
+    manifolds = ManifoldSolution[mani_in, mani_out]
+
+    mkpath(OUTPUT_DIR)
+    result = render_all(sol; prefix=prefix, resolution=res,
+                        output_dir=OUTPUT_DIR, carved_manifolds=manifolds)
+
+    # Save grids for junction assembly
+    save_voxel_grid(joinpath(OUTPUT_DIR, "$(prefix)_solid.jls"),         result.solid_grid, result.xs, result.ys, result.zs)
+    save_voxel_grid(joinpath(OUTPUT_DIR, "$(prefix)_channels.jls"),      result.ch_grid,    result.xs, result.ys, result.zs)
+    # Helix is additive (walls built in solid) — no subtractive channels to carve during assembly
+    save_voxel_grid(joinpath(OUTPUT_DIR, "$(prefix)_channels_only.jls"), fill(1f0, size(result.solid_grid)), result.xs, result.ys, result.zs)
+
+    return sol, mani_in, mani_out
 end
 
 # ============================================================
@@ -571,7 +693,7 @@ function demo_junction_assemble(;
 
     solid_grid = min.(g_sp_r, g_ch_r)
     ch_grid    = min.(g_ch_sp_r, g_ch_ch_r)
-    solid_grid[g_ch_sp_r .< 0] .= 1.0f0
+    solid_grid[g_ch_sp_only_r .< 0] .= 1.0f0
 
     if post_radius_mm > 0
         z_post_lo = last(zs_sp); z_post_hi = last(zs_ch)

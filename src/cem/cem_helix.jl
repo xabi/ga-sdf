@@ -152,8 +152,28 @@ end
 
 geometry_sdf(s::HelixCoolingSolution) = s._geometry_sdf
 remaining_solid(s::HelixCoolingSolution) = s._geometry_sdf
+base_solid(s::HelixCoolingSolution) = s._spike_sdf
 bbox(s::HelixCoolingSolution) = (s._bbox_min, s._bbox_max)
 physics(s::HelixCoolingSolution) = s.params
+channel_radius(s::HelixCoolingSolution) = s.params.D_h_mm / 2f0
+
+function port_positions(s::HelixCoolingSolution)
+    # Entry ports: inner channel layer at z_hi (base) — coolant enters inner, U-turns, exits outer
+    z = Float32(s.params.h_base_mm)
+    r = s._profile_fn(z) - s.params.t_outer - s.t_channel - s.params.t_mid - s.t_channel2 / 2f0
+    n = s.n_channels
+    [Vec3(r * cos(Float32(2π * k / n)), r * sin(Float32(2π * k / n)), z) for k in 0:n-1]
+end
+
+function port_exits(s::HelixCoolingSolution)
+    # Exit ports: outer channel layer at z_hi (base)
+    z = Float32(s.params.h_base_mm)
+    r = s._profile_fn(z) - s.params.t_outer - s.t_channel / 2f0
+    n = s.n_channels
+    [Vec3(r * cos(Float32(2π * k / n)), r * sin(Float32(2π * k / n)), z) for k in 0:n-1]
+end
+
+_fluid_from_sinks(s::HelixCoolingSolution) = s.problem.fluid
 
 function Base.show(io::IO, s::HelixCoolingSolution)
     @printf(io, "HelixCoolingSolution  n=%d  turns=%.1f  t_ch=%.2f/%.2fmm  T_wall=%.0fK  dp=%.0fPa",
@@ -415,6 +435,7 @@ function solve(prob::HelixCoolingProblem; verbose::Bool=true)
         T_aw_K      = T_aw,
         T_wall_K    = T_wall_final,
         R_throat_mm = R_throat,
+        D_h_mm      = Float32(D_h_mm),
         L_spike_mm  = Float64(geo.L_spike),
         h_base_mm   = Float64(h_base),
     )
@@ -436,7 +457,8 @@ end
 function render_all(sol::HelixCoolingSolution;
     prefix="helix",
     resolution::Float32=sol.problem.resolution,
-    output_dir="output")
+    output_dir="output",
+    carved_manifolds::Vector{ManifoldSolution}=ManifoldSolution[])
 
     mkpath(output_dir)
     solid_path = joinpath(output_dir, "$(prefix)_solid.stl")
@@ -444,6 +466,13 @@ function render_all(sol::HelixCoolingSolution;
 
     prob = sol.problem
     bmin, bmax = bbox(sol)
+
+    # Extend bbox to include manifolds
+    for m in carved_manifolds
+        mb1, mb2 = bbox(m)
+        bmin = Vec3(min(bmin[1], mb1[1]), min(bmin[2], mb1[2]), min(bmin[3], mb1[3]))
+        bmax = Vec3(max(bmax[1], mb2[1]), max(bmax[2], mb2[2]), max(bmax[3], mb2[3]))
+    end
 
     println("\n=== render HelixCoolingSolution → $output_dir/$prefix ===")
 
@@ -530,8 +559,13 @@ function render_all(sol::HelixCoolingSolution;
         solid_grid[i,j,k] = max(solid_grid[i,j,k], min(-s_torus_inner, w))
     end
 
+    # ── Carve manifolds ──────────────────────────────────────
+    if !isempty(carved_manifolds)
+        _apply_manifolds!(solid_grid, ch_grid, xs, ys, zs, carved_manifolds)
+    end
+
     export_stl(solid_grid, xs, ys, zs, solid_path)
     export_stl(ch_grid,    xs, ys, zs, ch_path)
 
-    return sol
+    return (sol=sol, solid_grid=solid_grid, ch_grid=ch_grid, xs=xs, ys=ys, zs=zs)
 end
