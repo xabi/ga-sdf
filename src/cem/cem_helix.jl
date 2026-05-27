@@ -476,21 +476,20 @@ function render_all(sol::HelixCoolingSolution;
 
     println("\n=== render HelixCoolingSolution → $output_dir/$prefix ===")
 
-    # ── Voxelize outer envelope ──────────────────────────────────
-    outer_grid, xs, ys, zs = voxelize(sol._spike_sdf, bmin, bmax, resolution)
-    nx, ny, nz = size(outer_grid)
+    # ── Voxelize outer envelope (sparse) ─────────────────────────
+    outer_grid, xs, ys, zs = voxelize(sol._spike_sdf, bmin, bmax, resolution; sparse=true)
+    nx, ny, nz = outer_grid.dims
+    B = outer_grid.block_size
 
-    # ── Assemble with analytical inner SDFs ──────────────────────
     t_outer  = sol.params.t_outer
     t_mid    = sol.params.t_mid
     t_inner  = sol.params.t_inner
     t_ch1    = sol.t_channel
     t_ch2    = sol.t_channel2
 
-    # ── Paint wall fins ─────────────────────────────────────────
     wall_height = t_ch1 + t_mid + t_ch2
     rb = wall_height / 2f0 + 1f0
-    wall_grids = paint_helix_walls!(xs, ys, zs, sol.motors, sol.prof_wall, rb)
+    wall_grids = paint_helix_walls_sparse(xs, ys, zs, sol.motors, sol.prof_wall, rb)
     d_layer1 = t_outer + t_ch1
     d_mid    = d_layer1 + t_mid
     d_layer2 = d_mid + t_ch2
@@ -499,70 +498,108 @@ function render_all(sol::HelixCoolingSolution;
 
     z_lo = Float32(-sol.params.L_spike_mm)
     z_hi = Float32(sol.params.h_base_mm)
-
     r_wall = sol._profile_fn
 
-    # ── U-turn torus at spike tip ──────────────────────────────
-    # Outer torus (solid): covers entire wall sandwich at spike tip
+    # U-turn torus at spike tip
     z_torus = z_lo
     R_tip_at_torus = r_wall(z_torus)
-    r_minor_outer = (t_outer + t_ch1 + t_mid + t_ch2 + t_inner) / 2f0  # half sandwich
-    R_major_outer = R_tip_at_torus - r_minor_outer                                     # full spike radius
-    # Inner torus (carved): channel space for U-turn
-    r_center = R_major_outer      # between layers
-    r_minor_inner = (t_ch1 + t_mid + t_ch2) / 2f0                      # channel void
+    r_minor_outer = (t_outer + t_ch1 + t_mid + t_ch2 + t_inner) / 2f0
+    R_major_outer = R_tip_at_torus - r_minor_outer
+    r_center      = R_major_outer
+    r_minor_inner = (t_ch1 + t_mid + t_ch2) / 2f0
 
-    solid_grid = fill(1f0, nx, ny, nz)
-    ch_grid    = fill(1f0, nx, ny, nz)
+    solid_grid = SparseGrid((nx, ny, nz), xs, ys, zs; bg_value=1f0, block_size=B)
+    ch_grid    = SparseGrid((nx, ny, nz), xs, ys, zs; bg_value=1f0, block_size=B)
 
-    for k in 1:nz, j in 1:ny, i in 1:nx
-        s_out = outer_grid[i,j,k]
-        r_xy  = sqrt(xs[i]^2 + ys[j]^2)
-        z     = clamp(zs[k], z_lo, z_hi)
-        rw    = r_wall(z)
-        z_cap_lo = -(zs[k] - z_lo)
-        z_cap_hi = zs[k] - z_hi
+    # Union of active blocks across outer + all wall_grids
+    active_keys = Set{NTuple{3,Int}}()
+    union!(active_keys, keys(outer_grid.blocks))
+    for wg in wall_grids
+        union!(active_keys, keys(wg.blocks))
+    end
+    println("Sparse render  : $(length(active_keys)) active blocks (spike helix)")
 
-        # SDF intermediate surfaces
-        s_skin   = max(r_xy - (rw - t_outer),  z_cap_lo, z_cap_hi)
-        s_layer1 = max(r_xy - (rw - d_layer1), z_cap_lo, z_cap_hi)
-        s_mid_lo = max(r_xy - (rw - d_mid),    z_cap_lo, z_cap_hi)
-        s_layer2 = max(r_xy - (rw - d_layer2), z_cap_lo, z_cap_hi)
-        s_voi    = max(r_xy - (rw - d_void),   z_cap_lo, z_cap_hi)
+    bg = outer_grid.bg_value
 
-        skin_outer = max(s_out, -s_skin)
-        skin_mid   = max(s_layer1, -s_mid_lo)
-        skin_inner = max(s_layer2, -s_voi)
+    for key in active_keys
+        bi, bj, bk = key
+        i_lo = bi * B + 1; i_hi = min(i_lo + B - 1, nx)
+        j_lo = bj * B + 1; j_hi = min(j_lo + B - 1, ny)
+        k_lo = bk * B + 1; k_hi = min(k_lo + B - 1, nz)
+        di = i_hi - i_lo + 1
+        dj = j_hi - j_lo + 1
+        dk = k_hi - k_lo + 1
 
-        # Union wall fins across all channels
-        w = wall_grids[1][i,j,k]
-        for c in 2:n_ch
-            w = min(w, wall_grids[c][i,j,k])
+        outer_blk = get(outer_grid.blocks, key, nothing)
+        wall_blks = [get(wg.blocks, key, nothing) for wg in wall_grids]
+
+        solid_blk = fill(1f0, B, B, B)
+        ch_blk    = fill(1f0, B, B, B)
+        any_solid = false
+        any_ch    = false
+
+        @inbounds for lk in 1:dk, lj in 1:dj, li in 1:di
+            i = i_lo + li - 1
+            j = j_lo + lj - 1
+            k = k_lo + lk - 1
+            s_out = outer_blk === nothing ? bg : outer_blk[li, lj, lk]
+            r_xy  = sqrt(xs[i]^2 + ys[j]^2)
+            z     = clamp(zs[k], z_lo, z_hi)
+            rw    = r_wall(z)
+            z_cap_lo = -(zs[k] - z_lo)
+            z_cap_hi = zs[k] - z_hi
+
+            s_skin   = max(r_xy - (rw - t_outer),  z_cap_lo, z_cap_hi)
+            s_layer1 = max(r_xy - (rw - d_layer1), z_cap_lo, z_cap_hi)
+            s_mid_lo = max(r_xy - (rw - d_mid),    z_cap_lo, z_cap_hi)
+            s_layer2 = max(r_xy - (rw - d_layer2), z_cap_lo, z_cap_hi)
+            s_voi    = max(r_xy - (rw - d_void),   z_cap_lo, z_cap_hi)
+
+            skin_outer = max(s_out, -s_skin)
+            skin_mid   = max(s_layer1, -s_mid_lo)
+            skin_inner = max(s_layer2, -s_voi)
+
+            w = 1f0
+            for c in 1:n_ch
+                wblk = wall_blks[c]
+                wv = wblk === nothing ? 1f0 : wblk[li, lj, lk]
+                if wv < w
+                    w = wv
+                end
+            end
+
+            z_cut = zs[k] - z_torus
+            s_torus_outer = max(sqrt((r_xy - R_major_outer)^2 + (zs[k] - z_torus)^2) - r_minor_outer, z_cut)
+            s_torus_inner = max(sqrt((r_xy - r_center)^2      + (zs[k] - z_torus)^2) - r_minor_inner, z_cut)
+
+            w_clipped = max(w, s_skin, -s_layer2)
+            sv = min(skin_outer, skin_mid, skin_inner, w_clipped)
+            if s_torus_outer < 0f0
+                sv = min(sv, s_torus_outer)
+            end
+            sv = max(sv, min(-s_torus_inner, w))
+
+            if sv < 1f0
+                solid_blk[li, lj, lk] = sv
+                any_solid = true
+            end
+            if w < 1f0
+                ch_blk[li, lj, lk] = w
+                any_ch = true
+            end
         end
 
-        # Half-torus SDFs at tip (keep only z ≤ z_torus half = tip cap)
-        z_cut = zs[k] - z_torus   # negative when z < z_torus
-        s_torus_outer = max(sqrt((r_xy - R_major_outer)^2 + (zs[k] - z_torus)^2) - r_minor_outer, z_cut)
-        s_torus_inner = max(sqrt((r_xy - r_center)^2 + (zs[k] - z_torus)^2) - r_minor_inner, z_cut)
-
-        # Walls span both channels: clip between outer skin and inner skin boundary
-        w_clipped = max(w, s_skin, -s_layer2)
-        solid_grid[i,j,k] = min(skin_outer, skin_mid, skin_inner, w_clipped)
-        ch_grid[i,j,k]    = w
-
-        # Outer torus: paint as solid at tip
-        if s_torus_outer < 0f0
-            solid_grid[i,j,k] = min(solid_grid[i,j,k], s_torus_outer)
-        end
-        # Inner torus: carve channel void but preserve walls inside
-        # CSG: solid - (torus_inner \ walls) → max(solid, min(-s_torus_inner, w))
-        solid_grid[i,j,k] = max(solid_grid[i,j,k], min(-s_torus_inner, w))
+        any_solid && (solid_grid.blocks[key] = solid_blk)
+        any_ch    && (ch_grid.blocks[key]    = ch_blk)
     end
 
-    # ── Carve manifolds ──────────────────────────────────────
+    println("After helix    : solid $(n_active(solid_grid)) blocks  ch $(n_active(ch_grid)) blocks")
+
     if !isempty(carved_manifolds)
         _apply_manifolds!(solid_grid, ch_grid, xs, ys, zs, carved_manifolds)
     end
+
+    println("Final          : solid $(round(memory_bytes(solid_grid)/1024^2, digits=1)) MB  ch $(round(memory_bytes(ch_grid)/1024^2, digits=1)) MB  (dense=$(round(nx*ny*nz*4/1024^2, digits=1)) MB each)")
 
     export_stl(solid_grid, xs, ys, zs, solid_path)
     export_stl(ch_grid,    xs, ys, zs, ch_path)

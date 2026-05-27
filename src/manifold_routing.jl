@@ -195,7 +195,9 @@ function manifold_annular(trunk::Vec3, sinks::Vector{Vec3}, r_tube::Float32;
                           solid_sdf=nothing, wall_margin::Float32=1.0f0,
                           z_ring_offset::Float32=0.0f0,
                           trunk_exit::Union{Vec3,Nothing}=nothing,
-                          trunk_exit_dir::Union{Vec3,Nothing}=nothing)
+                          trunk_exit_dir::Union{Vec3,Nothing}=nothing,
+                          wall_t::Float32=0.0f0,
+                          coaxial_inner_r::Float32=0.0f0)
     isempty(sinks) && error("manifold_annular: no sinks")
 
     # Ring center: on axis at mean z of ports + optional offset
@@ -234,19 +236,52 @@ function manifold_annular(trunk::Vec3, sinks::Vector{Vec3}, r_tube::Float32;
     tangent_dir = Vec3(-entry_dir[2], entry_dir[1], 0f0)
 
     # ── Trunk SDF: IK chain or straight capsule ────────────────────────────────
+    # Coaxial mode: trunk fluid is an annulus [coaxial_inner_r, coaxial_inner_r + r_tube]
+    # and its solid jacket is an annulus [coaxial_inner_r + r_tube, coaxial_inner_r + r_tube + wall_t].
+    coax = coaxial_inner_r > 0f0
+    r_fluid_in  = coax ? coaxial_inner_r           : 0f0
+    r_fluid_out = coax ? coaxial_inner_r + r_tube  : r_tube
+    r_solid_out = r_fluid_out + wall_t
+
     if trunk_exit !== nothing
         ik_pts          = ik_fabrik(ring_entry, tangent_dir, trunk_exit;
                                     exit_dir=trunk_exit_dir)
         trunk_end       = ik_pts[end]
-        trunk_sdf_inner = ik_trunk_sdf(ik_pts, r_tube)
-        elbow_outer     = (p::Vec3, r_o::Float32) -> ik_trunk_sdf(ik_pts, r_o)(p)
+        pipe_fn         = (r::Float32) -> ik_trunk_sdf(ik_pts, r)
+        trunk_sdf_inner = if coax
+            let f_out=pipe_fn(r_fluid_out), f_in=pipe_fn(r_fluid_in)
+                p::Vec3 -> max(f_out(p), -f_in(p))
+            end
+        else
+            pipe_fn(r_fluid_out)
+        end
+        elbow_outer     = if coax
+            let f_out=pipe_fn(r_solid_out), f_in=pipe_fn(r_fluid_out)
+                p::Vec3 -> max(f_out(p), -f_in(p))
+            end
+        else
+            pipe_fn(r_solid_out)
+        end
     else
         L_trunk         = R_ring * 0.5f0 + 4f0 * r_tube
         trunk_end       = ring_entry + L_trunk * tangent_dir
-        trunk_sdf_inner = let re=ring_entry, te=trunk_end, r=r_tube
-            p::Vec3 -> sdf_capsule(p, re, te, r)
+        cap_fn          = (r::Float32) -> let A=ring_entry, B=trunk_end, rr=r
+            p::Vec3 -> sdf_capsule(p, A, B, rr)
         end
-        elbow_outer     = nothing
+        trunk_sdf_inner = if coax
+            let f_out=cap_fn(r_fluid_out), f_in=cap_fn(r_fluid_in)
+                p::Vec3 -> max(f_out(p), -f_in(p))
+            end
+        else
+            cap_fn(r_fluid_out)
+        end
+        elbow_outer     = if coax
+            let f_out=cap_fn(r_solid_out), f_in=cap_fn(r_fluid_out)
+                p::Vec3 -> max(f_out(p), -f_in(p))
+            end
+        else
+            nothing
+        end
     end
 
     # ── Torus + trunk union (identical structure in both cases) ────────────────

@@ -39,6 +39,7 @@ include("pga.jl")
 import .PGA: (∧), (∨)
 include("ga_sdf.jl")
 include("gpu_backend.jl")
+include("sparse_grid.jl")
 include("voxelizer.jl")
 include("harmonic_paths.jl")
 include("surface_paths.jl")
@@ -53,6 +54,7 @@ include(joinpath("cem", "cem_topopt.jl"))
 include(joinpath("cem", "cem_wiring.jl"))
 include(joinpath("cem", "cem_thermal.jl"))
 include(joinpath("cem", "cem_helix.jl"))
+include(joinpath("cem", "cem_helix_chamber.jl"))
 include(joinpath("cem", "cem_chain.jl"))
 
 # ── Exports ───────────────────────────────────────────────────
@@ -81,12 +83,16 @@ export HeatExchangerProblem, HeatExchangerSolution
 export TopOptProblem, TopOptSolution, RectDomain
 export ChamberProblem, ChamberSolution, ChamberCoolingProblem
 export SpikeCoolingProblem, HelixCoolingProblem, HelixCoolingSolution
+export ChamberHelixCoolingProblem, ChamberHelixCoolingSolution
 export JunctionProblem, JunctionSolution
 export ThermalProblem, ThermalSolution
 export ChainSolution, solve_chain
 
 # GPU
 export HAS_CUDA, HAS_METAL, GPU_BACKEND, gpu_info
+
+# Sparse voxel storage
+export SparseGrid, densify, sparsify, active_blocks, n_active, occupancy, memory_bytes
 
 # GA primitives
 export hodge_dual, make_rotor, make_rotor_from_axis, rotor_reverse, apply_rotor
@@ -113,7 +119,7 @@ export sdf_translate, sdf_rotate, sdf_transform
 # SDF repetition
 export repeat_infinite, repeat_finite
 export radial_copies, screw_copies, screw_motors, radial_motors, pga_zaxis, pga_xaxis, pga_yaxis
-export helix_wall_motors, helix_uturn_motors, paint_helix_walls!
+export helix_wall_motors, helix_uturn_motors, paint_helix_walls!, paint_helix_walls_sparse
 
 # Frames + profiles + sweep
 export in_frame, profile_circle, profile_ellipse, profile_rect, profile_rounded_rect

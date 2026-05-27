@@ -1,0 +1,200 @@
+# ============================================================
+#  sparse_grid.jl — Block-sparse 3D voxel grid (VDB-style)
+# ============================================================
+#
+#  Stores Float32 values in chunks of size B³ (default B=16).
+#  Chunks are allocated only when at least one voxel deviates
+#  significantly from the background value — typically only
+#  the chunks near the SDF zero-surface.
+#
+#  Memory: O(N_active_chunks × B³) instead of O(nx*ny*nz).
+#  Typical reduction: 5-10× on aerospike junction geometries.
+#
+#  This type is intentionally minimal: getindex/setindex! +
+#  densify/sparsify for interop with existing dense-grid code.
+#  Carving/painting operations should densify() first; the
+#  benefit is at the storage end (voxelize output, .jls files,
+#  marching cubes input) rather than during compute.
+
+const SPARSE_BLOCK_SIZE = 16
+
+"""
+    SparseGrid(dims, xs, ys, zs; bg_value=1f0, block_size=16)
+
+Block-sparse 3D scalar grid. Logical dimensions are `dims=(nx,ny,nz)`;
+only chunks `block_size³` containing values that differ from `bg_value`
+are physically allocated.
+
+Indexing is 1-based and dense-compatible: `g[i,j,k]` returns `bg_value`
+when the containing chunk is not allocated. Writes auto-allocate.
+"""
+mutable struct SparseGrid
+    block_size::Int
+    dims::NTuple{3,Int}
+    blocks::Dict{NTuple{3,Int}, Array{Float32,3}}
+    bg_value::Float32
+    xs::Vector{Float32}
+    ys::Vector{Float32}
+    zs::Vector{Float32}
+end
+
+function SparseGrid(dims::NTuple{3,Int}, xs, ys, zs;
+                    bg_value::Real = 1f0,
+                    block_size::Int = SPARSE_BLOCK_SIZE)
+    SparseGrid(block_size, dims,
+               Dict{NTuple{3,Int}, Array{Float32,3}}(),
+               Float32(bg_value),
+               collect(Float32, xs), collect(Float32, ys), collect(Float32, zs))
+end
+
+# ── Array-like API ────────────────────────────────────────────────────────────
+
+Base.size(g::SparseGrid) = g.dims
+Base.size(g::SparseGrid, d::Int) = g.dims[d]
+Base.length(g::SparseGrid) = prod(g.dims)
+Base.axes(g::SparseGrid) = (Base.OneTo(g.dims[1]), Base.OneTo(g.dims[2]), Base.OneTo(g.dims[3]))
+Base.eltype(::SparseGrid) = Float32
+Base.eltype(::Type{SparseGrid}) = Float32
+
+@inline function _block_key(g::SparseGrid, i::Int, j::Int, k::Int)
+    B = g.block_size
+    ((i - 1) ÷ B, (j - 1) ÷ B, (k - 1) ÷ B)
+end
+
+@inline function _local_idx(g::SparseGrid, i::Int, j::Int, k::Int)
+    B = g.block_size
+    ((i - 1) % B + 1, (j - 1) % B + 1, (k - 1) % B + 1)
+end
+
+@inline function Base.getindex(g::SparseGrid, i::Int, j::Int, k::Int)
+    @boundscheck (1 <= i <= g.dims[1] && 1 <= j <= g.dims[2] && 1 <= k <= g.dims[3]) ||
+        throw(BoundsError(g, (i, j, k)))
+    key = _block_key(g, i, j, k)
+    blk = get(g.blocks, key, nothing)
+    blk === nothing && return g.bg_value
+    li, lj, lk = _local_idx(g, i, j, k)
+    @inbounds blk[li, lj, lk]
+end
+
+@inline function Base.setindex!(g::SparseGrid, val::Real, i::Int, j::Int, k::Int)
+    @boundscheck (1 <= i <= g.dims[1] && 1 <= j <= g.dims[2] && 1 <= k <= g.dims[3]) ||
+        throw(BoundsError(g, (i, j, k)))
+    key = _block_key(g, i, j, k)
+    blk = get(g.blocks, key, nothing)
+    if blk === nothing
+        blk = fill(g.bg_value, g.block_size, g.block_size, g.block_size)
+        g.blocks[key] = blk
+    end
+    li, lj, lk = _local_idx(g, i, j, k)
+    @inbounds blk[li, lj, lk] = Float32(val)
+    val
+end
+
+# ── Stats / introspection ────────────────────────────────────────────────────
+
+"""
+    active_blocks(g::SparseGrid) → iterator of (key, block_array) pairs
+"""
+active_blocks(g::SparseGrid) = pairs(g.blocks)
+
+"""
+    n_active(g::SparseGrid) → Int
+
+Number of allocated chunks.
+"""
+n_active(g::SparseGrid) = length(g.blocks)
+
+"""
+    occupancy(g::SparseGrid) → Float64
+
+Fraction of total chunks that are allocated. 1.0 = fully dense.
+"""
+function occupancy(g::SparseGrid)
+    B = g.block_size
+    n_total = cld(g.dims[1], B) * cld(g.dims[2], B) * cld(g.dims[3], B)
+    n_total == 0 ? 0.0 : Float64(n_active(g)) / Float64(n_total)
+end
+
+"""
+    memory_bytes(g::SparseGrid) → Int
+
+Approximate bytes used by the sparse storage (block data + Dict overhead).
+"""
+function memory_bytes(g::SparseGrid)
+    block_bytes = sizeof(Float32) * g.block_size^3
+    # Dict overhead: roughly key + value pointer + hash slot, ~50 bytes per entry
+    block_bytes * n_active(g) + 50 * n_active(g)
+end
+
+function Base.show(io::IO, g::SparseGrid)
+    B = g.block_size
+    n_total = cld(g.dims[1], B) * cld(g.dims[2], B) * cld(g.dims[3], B)
+    occ_pct = round(100 * occupancy(g), digits=1)
+    mb = memory_bytes(g) / 1024^2
+    dense_mb = (prod(g.dims) * sizeof(Float32)) / 1024^2
+    @printf(io, "SparseGrid %d×%d×%d  chunks %d/%d (%.1f%%)  %.1f MB (dense=%.1f MB)",
+        g.dims[1], g.dims[2], g.dims[3],
+        n_active(g), n_total, occ_pct, mb, dense_mb)
+end
+
+# ── Conversion ────────────────────────────────────────────────────────────────
+
+"""
+    densify(g::SparseGrid) → Array{Float32,3}
+
+Materialise a full dense array. Empty regions are filled with `bg_value`.
+"""
+function densify(g::SparseGrid)
+    arr = fill(g.bg_value, g.dims...)
+    B = g.block_size
+    for (key, blk) in g.blocks
+        bi, bj, bk = key
+        i0 = bi * B + 1; i1 = min(i0 + B - 1, g.dims[1])
+        j0 = bj * B + 1; j1 = min(j0 + B - 1, g.dims[2])
+        k0 = bk * B + 1; k1 = min(k0 + B - 1, g.dims[3])
+        li_max = i1 - i0 + 1
+        lj_max = j1 - j0 + 1
+        lk_max = k1 - k0 + 1
+        @inbounds arr[i0:i1, j0:j1, k0:k1] .= @view blk[1:li_max, 1:lj_max, 1:lk_max]
+    end
+    arr
+end
+
+"""
+    sparsify(arr::Array{Float32,3}, xs, ys, zs; bg_value=1f0, threshold=1f-4, block_size=16)
+        → SparseGrid
+
+Convert a dense grid to sparse storage. A block is allocated iff any voxel
+within it differs from `bg_value` by more than `threshold`.
+"""
+function sparsify(arr::Array{Float32,3}, xs, ys, zs;
+                  bg_value::Real = 1f0,
+                  threshold::Real = 1f-4,
+                  block_size::Int = SPARSE_BLOCK_SIZE)
+    bg = Float32(bg_value)
+    th = Float32(threshold)
+    nx, ny, nz = size(arr)
+    g = SparseGrid((nx, ny, nz), xs, ys, zs; bg_value=bg, block_size=block_size)
+    B = block_size
+    for bk in 0:cld(nz, B)-1, bj in 0:cld(ny, B)-1, bi in 0:cld(nx, B)-1
+        i0 = bi * B + 1; i1 = min(i0 + B - 1, nx)
+        j0 = bj * B + 1; j1 = min(j0 + B - 1, ny)
+        k0 = bk * B + 1; k1 = min(k0 + B - 1, nz)
+        # Check if any voxel in block differs from bg
+        active = false
+        @inbounds for k in k0:k1, j in j0:j1, i in i0:i1
+            if abs(arr[i,j,k] - bg) > th
+                active = true; break
+            end
+        end
+        if active
+            blk = fill(bg, B, B, B)
+            li_max = i1 - i0 + 1
+            lj_max = j1 - j0 + 1
+            lk_max = k1 - k0 + 1
+            @inbounds blk[1:li_max, 1:lj_max, 1:lk_max] .= @view arr[i0:i1, j0:j1, k0:k1]
+            g.blocks[(bi, bj, bk)] = blk
+        end
+    end
+    g
+end

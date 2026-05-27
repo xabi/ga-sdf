@@ -340,24 +340,28 @@ function demo_junction_spike_helix(chamber_sol::ChamberSolution;
 
     z_hi = Float32(sol.params.h_base_mm)
 
-    # Two concentric annular manifolds at z_hi (spike base).
-    # Inner ring (distribute/entry) at inner port radius,
-    # outer ring (collect/exit) at outer port radius.
-    dp_mani = 200_000.0  # high dp → thin pipes to fit in narrow sandwich
+    # Coaxial trunks: both fluid ports exit at the same point on the axis (z_hi + 30).
+    # mani_in  = inner pipe (circular), feeds the inner channel ring.
+    # mani_out = outer pipe (annular jacket wrapping mani_in), drains the outer channel ring.
+    dp_mani  = 200_000.0
+    wall_t   = 0.3
+    z_top    = z_hi + 30f0
+    trunk_pt = Vec3(0f0, 0f0, z_top)
 
-    # Distribute: inner layer entries
-    R_trunk  = Float32(sol.params.R_throat_mm) + 15f0
-    trunk_in = Vec3(R_trunk, 0f0, z_hi + 5f0)
-    mani_in  = solve(ManifoldProblem(:distribute, Q_flow_m3s, trunk_in, sol;
-                      topology=:annular, dp_max_Pa=dp_mani, pipe_wall_t=0.3,
-                      trunk_exit=trunk_in,
+    # Distribute (inner): straight axial pipe from inner ring up to trunk_pt
+    mani_in  = solve(ManifoldProblem(:distribute, Q_flow_m3s, trunk_pt, sol;
+                      topology=:annular, dp_max_Pa=dp_mani, pipe_wall_t=wall_t,
+                      trunk_exit=trunk_pt,
                       trunk_exit_dir=Vec3(0f0, 0f0, 1f0)))
 
-    # Collect: outer layer exits — same z, larger radius
-    trunk_out = Vec3(0f0, 0f0, z_hi + 5f0)
-    mani_out  = solve(ManifoldProblem(:collect, Q_flow_m3s, trunk_out, sol;
-                      topology=:annular, dp_max_Pa=dp_mani, pipe_wall_t=0.3,
-                      upstream=mani_in))
+    # Collect (outer): annular jacket around mani_in
+    r_coax   = mani_in.pipe_radius_mm + Float32(wall_t)
+    mani_out = solve(ManifoldProblem(:collect, Q_flow_m3s, trunk_pt, sol;
+                      topology=:annular, dp_max_Pa=dp_mani, pipe_wall_t=wall_t,
+                      upstream=mani_in,
+                      coaxial_inner_r=Float64(r_coax),
+                      trunk_exit=trunk_pt,
+                      trunk_exit_dir=Vec3(0f0, 0f0, 1f0)))
 
     manifolds = ManifoldSolution[mani_in, mani_out]
 
@@ -372,6 +376,141 @@ function demo_junction_spike_helix(chamber_sol::ChamberSolution;
     save_voxel_grid(joinpath(OUTPUT_DIR, "$(prefix)_channels_only.jls"), fill(1f0, size(result.solid_grid)), result.xs, result.ys, result.zs)
 
     return sol, mani_in, mani_out
+end
+
+"""
+    demo_junction_chamber_helix(; kwargs...) → (sol, mani_in, mani_out)
+
+Chambre hélice (wall-building) pour assemblage junction.
+Manifolds coaxiaux radiaux côté bec.
+Output: output/{prefix}_{solid,channels}.{stl,jls}
+"""
+function demo_junction_chamber_helix(;
+        F_N            = 10_000.0,
+        p_c            = 5e6,
+        dome_shape     = :hemisphere,
+        L_star         = 1.2,
+        resolution     = 0.5,
+        Q_flow_m3s     = 2e-3,
+        dp_max_Pa      = 20_000.0,
+        T_cool_in_K    = 300.0,
+        gap_max_mm     = 10.0,
+        prefix         = "junction_chamber_helix")
+
+    res = Float32(resolution)
+
+    sol = solve(ChamberHelixCoolingProblem(Float64(F_N), Float64(p_c);
+        fluid       = RP1,
+        Q_flow_m3s  = Q_flow_m3s,
+        dp_max_Pa   = dp_max_Pa,
+        T_cool_in_K = T_cool_in_K,
+        dome_shape  = dome_shape,
+        L_star      = L_star,
+        gap_max_mm  = gap_max_mm,
+        resolution  = res))
+
+    # Coaxial trunks exit radially from the bec (outside cowl, just below throat).
+    R_cowl_t = Float32(sol.params.R_throat_mm)
+    wall_t   = Float32(sol.params.wall_t_mm)
+    R_trunk  = R_cowl_t + wall_t + 12f0
+    z_trunk  = Float32(sol.params.z_throat_mm) - 4f0
+    trunk_pt = Vec3(R_trunk, 0f0, z_trunk)
+
+    dp_mani = 200_000.0
+    pipe_w  = 0.3
+
+    # Distribute (inner channel layer)
+    mani_in  = solve(ManifoldProblem(:distribute, Q_flow_m3s, trunk_pt, sol;
+                      topology=:annular, dp_max_Pa=dp_mani, pipe_wall_t=pipe_w,
+                      trunk_exit=trunk_pt,
+                      trunk_exit_dir=Vec3(1f0, 0f0, 0f0)))
+
+    # Collect (outer channel layer) — coaxial annulus wrapping mani_in
+    r_coax   = mani_in.pipe_radius_mm + Float32(pipe_w)
+    mani_out = solve(ManifoldProblem(:collect, Q_flow_m3s, trunk_pt, sol;
+                      topology=:annular, dp_max_Pa=dp_mani, pipe_wall_t=pipe_w,
+                      upstream=mani_in,
+                      coaxial_inner_r=Float64(r_coax),
+                      trunk_exit=trunk_pt,
+                      trunk_exit_dir=Vec3(1f0, 0f0, 0f0)))
+
+    manifolds = ManifoldSolution[mani_in, mani_out]
+
+    mkpath(OUTPUT_DIR)
+    result = render_all(sol; prefix=prefix, resolution=res,
+                        output_dir=OUTPUT_DIR, carved_manifolds=manifolds)
+
+    save_voxel_grid(joinpath(OUTPUT_DIR, "$(prefix)_solid.jls"),    result.solid_grid, result.xs, result.ys, result.zs)
+    save_voxel_grid(joinpath(OUTPUT_DIR, "$(prefix)_channels.jls"), result.ch_grid,    result.xs, result.ys, result.zs)
+
+    return sol, mani_in, mani_out
+end
+
+"""
+    demo_junction_helix_all(; kwargs...)
+
+Pipeline complet : spike helix + chamber helix + assemblage final.
+Output: output/junction_helix_all_{solid,channels}.stl
+"""
+function demo_junction_helix_all(;
+        F_N             = 10_000.0,
+        p_c             = 5e6,
+        dome_shape      = :hemisphere,
+        L_star          = 1.2,
+        resolution      = 0.3,
+        Q_chamber_m3s   = 2e-3,
+        Q_spike_m3s     = 1e-3,
+        dp_max_Pa       = 20_000.0,
+        truncation      = 0.4)
+
+    # 1. Chamber helix (computes z_fond which the spike needs as h_base)
+    ch_sol, _, _ = demo_junction_chamber_helix(;
+        F_N=F_N, p_c=p_c, dome_shape=dome_shape, L_star=L_star,
+        resolution=resolution, Q_flow_m3s=Q_chamber_m3s, dp_max_Pa=dp_max_Pa)
+
+    # 2. Spike helix — anchored to chamber's z_fond
+    # demo_junction_spike_helix expects a ChamberSolution but ChamberHelixCoolingSolution
+    # exposes physics(...).z_fond_mm the same way, so we use a duck-typed variant inline.
+    res = Float32(resolution)
+    h_base = Float64(physics(ch_sol).z_fond_mm)
+    sp_sol = solve(HelixCoolingProblem(F_N, p_c, h_base;
+        fluid       = RP1,
+        Q_flow_m3s  = Q_spike_m3s,
+        dp_max_Pa   = dp_max_Pa,
+        truncation  = truncation,
+        resolution  = res))
+
+    z_hi     = Float32(sp_sol.params.h_base_mm)
+    trunk_pt = Vec3(0f0, 0f0, z_hi + 30f0)
+    dp_mani  = 200_000.0
+    pipe_w   = 0.3
+
+    mani_in  = solve(ManifoldProblem(:distribute, Q_spike_m3s, trunk_pt, sp_sol;
+                      topology=:annular, dp_max_Pa=dp_mani, pipe_wall_t=pipe_w,
+                      trunk_exit=trunk_pt,
+                      trunk_exit_dir=Vec3(0f0, 0f0, 1f0)))
+    r_coax   = mani_in.pipe_radius_mm + Float32(pipe_w)
+    mani_out = solve(ManifoldProblem(:collect, Q_spike_m3s, trunk_pt, sp_sol;
+                      topology=:annular, dp_max_Pa=dp_mani, pipe_wall_t=pipe_w,
+                      upstream=mani_in,
+                      coaxial_inner_r=Float64(r_coax),
+                      trunk_exit=trunk_pt,
+                      trunk_exit_dir=Vec3(0f0, 0f0, 1f0)))
+
+    sp_manifolds = ManifoldSolution[mani_in, mani_out]
+    sp_prefix    = "junction_spike_helix"
+
+    result_sp = render_all(sp_sol; prefix=sp_prefix, resolution=res,
+                            output_dir=OUTPUT_DIR, carved_manifolds=sp_manifolds)
+    save_voxel_grid(joinpath(OUTPUT_DIR, "$(sp_prefix)_solid.jls"),         result_sp.solid_grid, result_sp.xs, result_sp.ys, result_sp.zs)
+    save_voxel_grid(joinpath(OUTPUT_DIR, "$(sp_prefix)_channels.jls"),      result_sp.ch_grid,    result_sp.xs, result_sp.ys, result_sp.zs)
+    save_voxel_grid(joinpath(OUTPUT_DIR, "$(sp_prefix)_channels_only.jls"), fill(1f0, size(result_sp.solid_grid)), result_sp.xs, result_sp.ys, result_sp.zs)
+
+    # 3. Assemble
+    demo_junction_assemble(;
+        spike_prefix   = sp_prefix,
+        chamber_prefix = "junction_chamber_helix",
+        output_prefix  = "junction_helix_all")
 end
 
 # ============================================================
@@ -423,6 +562,39 @@ function demo_chamber_cool(;
     render_all(ch_sol; prefix="chamber", resolution=Float32(resolution),
                output_dir=OUTPUT_DIR)
     return ch_sol
+end
+
+"""
+    demo_chamber_helix(; kwargs...) → ChamberHelixCoolingSolution
+
+Chambre avec refroidissement par hélice double couche (wall-building) — comme le spike helix.
+Output: output/chamber_helix_{solid,channels}.stl
+"""
+function demo_chamber_helix(;
+        F_N            = 10_000.0,
+        p_c            = 5e6,
+        dome_shape     = :hemisphere,
+        L_star         = 1.2,
+        Q_flow_m3s     = 1e-3,
+        dp_max_Pa      = 20_000.0,
+        T_cool_in_K    = 300.0,
+        gap_max_mm     = 10.0,
+        resolution     = 0.3)
+
+    sol = solve(ChamberHelixCoolingProblem(Float64(F_N), Float64(p_c);
+        fluid       = RP1,
+        Q_flow_m3s  = Q_flow_m3s,
+        dp_max_Pa   = dp_max_Pa,
+        T_cool_in_K = T_cool_in_K,
+        dome_shape  = dome_shape,
+        L_star      = L_star,
+        gap_max_mm  = gap_max_mm,
+        resolution  = Float32(resolution)))
+
+    mkpath(OUTPUT_DIR)
+    render_all(sol; prefix="chamber_helix", resolution=Float32(resolution),
+               output_dir=OUTPUT_DIR)
+    return sol
 end
 
 """

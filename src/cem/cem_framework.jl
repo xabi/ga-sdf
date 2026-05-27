@@ -321,12 +321,14 @@ struct ManifoldProblem <: CEMProblem
     z_ring_offset::Float32                     # décalage z du ring annulaire vs z_mean des ports [mm]
     trunk_exit::Union{Vec3,Nothing}          # IK exit point for trunk (nothing = straight stub)
     trunk_exit_dir::Union{Vec3,Nothing}      # exit direction of IK trunk
+    coaxial_inner_r::Float32                 # >0 → annular trunk wrapping a coaxial inner pipe [mm]
 end
 
 function ManifoldProblem(direction, flow_rate_m3s, trunk_pos, sinks;
     pipe_wall_t=0.5, dp_max_Pa=50_000.0, topology=:mst,
     upstream=nothing, wall_margin=1.0, z_ring_offset_mm=0.0,
-    trunk_exit=nothing, trunk_exit_dir=nothing)
+    trunk_exit=nothing, trunk_exit_dir=nothing,
+    coaxial_inner_r=0.0)
     direction ∈ (:distribute, :collect) ||
         error("ManifoldProblem direction must be :distribute or :collect")
     topology ∈ (:star, :mst, :steiner, :annular, :plenum, :dome, :auto) ||
@@ -337,7 +339,8 @@ function ManifoldProblem(direction, flow_rate_m3s, trunk_pos, sinks;
         sinks, Float64(pipe_wall_t), Float64(dp_max_Pa), topology, up, Float32(wall_margin),
         Float32(z_ring_offset_mm),
         trunk_exit     !== nothing ? Vec3(trunk_exit)     : nothing,
-        trunk_exit_dir !== nothing ? Vec3(trunk_exit_dir) : nothing)
+        trunk_exit_dir !== nothing ? Vec3(trunk_exit_dir) : nothing,
+        Float32(coaxial_inner_r))
 end
 
 """
@@ -411,7 +414,8 @@ function ManifoldProblem(direction, flow_rate_m3s, sinks;
     topology=:auto,
     upstream=nothing,
     wall_margin=1.0,
-    z_ring_offset_mm=0.0)
+    z_ring_offset_mm=0.0,
+    coaxial_inner_r=0.0)
     pts = sinks isa CEMSolution ?
           (direction == :collect ? port_exits(sinks) : port_positions(sinks)) :
           (sinks isa Vector{Vec3} ? sinks : Vec3[])
@@ -426,7 +430,7 @@ function ManifoldProblem(direction, flow_rate_m3s, sinks;
     ManifoldProblem(direction, flow_rate_m3s, trunk_pos, sinks;
         pipe_wall_t=pipe_wall_t, dp_max_Pa=dp_max_Pa,
         topology=topo, upstream=upstream, wall_margin=wall_margin,
-        z_ring_offset_mm=z_ring_offset_mm)
+        z_ring_offset_mm=z_ring_offset_mm, coaxial_inner_r=coaxial_inner_r)
 end
 
 # ─────────────────────────────────────────────────────────────
@@ -1384,13 +1388,15 @@ function solve(prob::ManifoldProblem; verbose=true)
                     wall_margin=prob.wall_margin,
                     z_ring_offset=prob.z_ring_offset,
                     trunk_exit=prob.trunk_exit,
-                    trunk_exit_dir=prob.trunk_exit_dir)
+                    trunk_exit_dir=prob.trunk_exit_dir,
+                    wall_t=r_wall,
+                    coaxial_inner_r=prob.coaxial_inner_r)
             # cavity_sdf = fluid channel (torus inner + trunk inner, already unioned)
             cavity_sdf = torus_inner_sdf
             branches = [trunk_seg_ann]
             trunk_seg = trunk_seg_ann
             all_pts = vcat([prob.trunk_pos, ring_center], raw_sinks)
-            pad = R_ring + Float32(r_in) + r_wall + 4.0f0
+            pad = R_ring + Float32(r_in) + r_wall + prob.coaxial_inner_r + 4.0f0
         else  # :dome
             cavity_sdf, branches, dcenter, R_dome = manifold_dome(prob.trunk_pos, raw_sinks, Float32(r_in);
                 solid_sdf=up_base,
@@ -1410,11 +1416,11 @@ function solve(prob::ManifoldProblem; verbose=true)
                 A = trunk_seg[1], B = trunk_seg[2], bs = up_base, eo = elbow_outer
 
                 function (p::Vec3)
-                    # Torus outer shell (r = r_in + wall_t)
+                    # Torus outer shell (r = r_in + wall_t) — always circular at the ring
                     q = p - rc
                     d_tor = sqrt((sqrt(q[1]^2 + q[2]^2) - R)^2 + q[3]^2) - r_o
-                    # Trunk exit: bent elbow or straight capsule
-                    d_cap = eo !== nothing ? eo(p, r_o) : sdf_capsule(p, A, B, r_o)
+                    # Trunk exit: elbow_outer (circular or coaxial annular) or straight capsule
+                    d_cap = eo !== nothing ? eo(p) : sdf_capsule(p, A, B, r_o)
                     # Union, clipped to exterior
                     d_pipe = min(d_tor, d_cap)
                     bs !== nothing ? max(d_pipe, -bs(p)) : d_pipe
@@ -2005,6 +2011,90 @@ function export_stl(grid, xs, ys, zs, filename::String)
     )
     save(filename, mesh)
     println("STL : $filename  ($(length(coordinates(mesh))) vertices, $(length(faces(mesh))) faces)")
+end
+
+# ── Sparse marching cubes ─────────────────────────────────────
+# Iterate over active blocks only. For each block we extract a (B+1)³ tile
+# (the +1 voxel halo on the high side gives full MC cells; cross-block reads
+# go through SparseGrid getindex which returns bg_value when absent).
+#
+# Cell ownership: each block produces cells whose LOW corner lies inside the
+# block, so cells are never double-processed. Vertices on shared block faces
+# can be produced by both neighbors, but STL doesn't index vertices so this
+# is harmless. Peak RAM = O(threads × B³) for the tiles, not O(nx·ny·nz).
+
+function _isosurface_sparse(g::SparseGrid; iso::Float32 = 0f0)
+    B = g.block_size
+    nx, ny, nz = g.dims
+
+    keys_vec = collect(keys(g.blocks))
+    nthreads = Threads.maxthreadid()
+    tl_verts = [Point3f[] for _ in 1:nthreads]
+    tl_tris  = [TriangleFace{Int}[] for _ in 1:nthreads]
+
+    Threads.@threads :static for idx in eachindex(keys_vec)
+        tid = Threads.threadid()
+        bi, bj, bk = keys_vec[idx]
+        i0 = bi * B + 1
+        j0 = bj * B + 1
+        k0 = bk * B + 1
+        i1 = min(i0 + B, nx)
+        j1 = min(j0 + B, ny)
+        k1 = min(k0 + B, nz)
+        (i1 < i0 + 1 || j1 < j0 + 1 || k1 < k0 + 1) && continue
+
+        ni = i1 - i0 + 1
+        nj = j1 - j0 + 1
+        nk = k1 - k0 + 1
+        tile = Array{Float32, 3}(undef, ni, nj, nk)
+        all_pos = true; all_neg = true
+        @inbounds for kk in 1:nk, jj in 1:nj, ii in 1:ni
+            v = g[i0 + ii - 1, j0 + jj - 1, k0 + kk - 1]
+            tile[ii, jj, kk] = v
+            v > iso || (all_pos = false)
+            v < iso || (all_neg = false)
+        end
+        # No zero-crossing inside this tile → MC would produce nothing.
+        (all_pos || all_neg) && continue
+
+        xs_slice = @view g.xs[i0:i1]
+        ys_slice = @view g.ys[j0:j1]
+        zs_slice = @view g.zs[k0:k1]
+        verts, tris = isosurface(tile, MarchingCubes(iso=iso), xs_slice, ys_slice, zs_slice)
+        offset_v = length(tl_verts[tid])
+        for v in verts
+            push!(tl_verts[tid], Point3f(v[1], v[2], v[3]))
+        end
+        for t in tris
+            push!(tl_tris[tid], TriangleFace{Int}(t[1] + offset_v, t[2] + offset_v, t[3] + offset_v))
+        end
+    end
+
+    # Merge thread-local buffers
+    total_v = sum(length, tl_verts)
+    total_t = sum(length, tl_tris)
+    all_verts = Vector{Point3f}(undef, total_v)
+    all_tris  = Vector{TriangleFace{Int}}(undef, total_t)
+    vo = 0; to = 0
+    for tid in 1:nthreads
+        nv = length(tl_verts[tid])
+        nt = length(tl_tris[tid])
+        @inbounds copyto!(all_verts, vo + 1, tl_verts[tid], 1, nv)
+        @inbounds for i in 1:nt
+            t = tl_tris[tid][i]
+            all_tris[to + i] = TriangleFace{Int}(t[1] + vo, t[2] + vo, t[3] + vo)
+        end
+        vo += nv; to += nt
+    end
+    all_verts, all_tris
+end
+
+# SparseGrid path: native block-by-block MC. No full densification.
+function export_stl(grid::SparseGrid, xs, ys, zs, filename::String)
+    verts, tris = _isosurface_sparse(grid; iso=0f0)
+    mesh = GeometryBasics.Mesh(verts, tris)
+    save(filename, mesh)
+    println("STL : $filename  ($(length(coordinates(mesh))) vertices, $(length(faces(mesh))) faces) [sparse MC: $(n_active(grid)) blocks]")
 end
 
 """

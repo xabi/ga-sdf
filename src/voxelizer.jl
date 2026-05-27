@@ -197,21 +197,29 @@ end
 # ─────────────────────────────────────────────────────────────
 
 """
-    voxelize(scene_fn, bbox_min, bbox_max, resolution; use_gpu=true)
+    voxelize(scene_fn, bbox_min, bbox_max, resolution; use_gpu=true, sparse=false)
 
 Evaluates `scene_fn(p::Vec3)::Float32` on a regular 3D grid.
-Returns `(grid::Array{Float32,3}, xs, ys, zs)`.
+Returns `(grid, xs, ys, zs)` where `grid` is:
+- `Array{Float32,3}` if `sparse=false` (default, GPU-compatible)
+- `SparseGrid`       if `sparse=true`  (CPU only — block-sparse storage, ~5-10× less memory)
 
 Backend priority : CUDA > Metal > CPU.
 `use_gpu=false` forces CPU regardless of available hardware.
+`sparse=true` always falls back to CPU (GPU path remains dense).
 """
 function voxelize(scene_fn, bbox_min::Vec3, bbox_max::Vec3, resolution::Float32;
-                  use_gpu::Bool=true)
+                  use_gpu::Bool=true, sparse::Bool=false)
     xs = Float32.(range(bbox_min[1], bbox_max[1], step=resolution))
     ys = Float32.(range(bbox_min[2], bbox_max[2], step=resolution))
     zs = Float32.(range(bbox_min[3], bbox_max[3], step=resolution))
     nx, ny, nz = length(xs), length(ys), length(zs)
     println("Grid       : $(nx) × $(ny) × $(nz) = $(nx*ny*nz) voxels")
+
+    if sparse
+        println("Backend    : CPU sparse ($(Threads.nthreads()) threads)")
+        return _voxelize_cpu_sparse(scene_fn, xs, ys, zs, nx, ny, nz)
+    end
 
     # Auto-fallback: closures capturing Vector/non-isbits data can't run on GPU
     gpu_ok = use_gpu && isbitstype(typeof(scene_fn))
@@ -306,6 +314,140 @@ function paint_sdf!(grid::Array{Float32,3}, xs, ys, zs,
             val = Float32(sdf_fn(p))
             if val < 0f0
                 @inbounds grid[i, j, k] = min(grid[i, j, k], val)
+            end
+        end
+    end
+end
+
+# Sparse variants — iterate block-by-block intersecting the bbox.
+# carve only touches existing blocks (no allocation), paint may allocate new blocks.
+
+function carve_sdf!(grid::SparseGrid, xs, ys, zs,
+                    sdf_fn, bbox_min::Vec3, bbox_max::Vec3)
+    nx, ny, nz = grid.dims
+    B = grid.block_size
+    i0 = max(1, searchsortedfirst(xs, bbox_min[1]))
+    i1 = min(nx, searchsortedlast(xs,  bbox_max[1]))
+    j0 = max(1, searchsortedfirst(ys, bbox_min[2]))
+    j1 = min(ny, searchsortedlast(ys,  bbox_max[2]))
+    k0 = max(1, searchsortedfirst(zs, bbox_min[3]))
+    k1 = min(nz, searchsortedlast(zs,  bbox_max[3]))
+    (i0 > i1 || j0 > j1 || k0 > k1) && return
+
+    bi_lo = (i0 - 1) ÷ B; bi_hi = (i1 - 1) ÷ B
+    bj_lo = (j0 - 1) ÷ B; bj_hi = (j1 - 1) ÷ B
+    bk_lo = (k0 - 1) ÷ B; bk_hi = (k1 - 1) ÷ B
+
+    dx = length(xs) > 1 ? xs[2] - xs[1] : 1f0
+    # 2× safety: matches voxelize narrow-band convention for non-Lipschitz SDFs.
+    block_diag = Float32(B) * dx * Float32(sqrt(3.0)) * 2f0
+
+    # Gather active block keys touched by the bbox (avoids per-thread Dict races).
+    keys_list = NTuple{3,Int}[]
+    for bk in bk_lo:bk_hi, bj in bj_lo:bj_hi, bi in bi_lo:bi_hi
+        haskey(grid.blocks, (bi, bj, bk)) && push!(keys_list, (bi, bj, bk))
+    end
+
+    Threads.@threads for ki in eachindex(keys_list)
+        key = keys_list[ki]
+        bi, bj, bk = key
+        blk = grid.blocks[key]
+        b_i_lo = bi * B + 1; b_i_hi = min(b_i_lo + B - 1, nx)
+        b_j_lo = bj * B + 1; b_j_hi = min(b_j_lo + B - 1, ny)
+        b_k_lo = bk * B + 1; b_k_hi = min(b_k_lo + B - 1, nz)
+        ii_lo = max(i0, b_i_lo); ii_hi = min(i1, b_i_hi)
+        jj_lo = max(j0, b_j_lo); jj_hi = min(j1, b_j_hi)
+        kk_lo = max(k0, b_k_lo); kk_hi = min(k1, b_k_hi)
+
+        # Block center sentinel: if the SDF center is far from the surface
+        # (further than block diagonal), no voxel in this block can be inside.
+        c = Vec3(xs[(ii_lo + ii_hi) ÷ 2],
+                 ys[(jj_lo + jj_hi) ÷ 2],
+                 zs[(kk_lo + kk_hi) ÷ 2])
+        center_d = Float32(sdf_fn(c))
+        center_d > block_diag && continue
+
+        @inbounds for k in kk_lo:kk_hi, j in jj_lo:jj_hi, i in ii_lo:ii_hi
+            li = i - b_i_lo + 1
+            lj = j - b_j_lo + 1
+            lk = k - b_k_lo + 1
+            sval = blk[li, lj, lk]
+            sval >= 0f0 && continue
+            p = Vec3(xs[i], ys[j], zs[k])
+            val = Float32(sdf_fn(p))
+            if val < 0f0
+                blk[li, lj, lk] = max(sval, -val)
+            end
+        end
+    end
+end
+
+function paint_sdf!(grid::SparseGrid, xs, ys, zs,
+                    sdf_fn, bbox_min::Vec3, bbox_max::Vec3)
+    nx, ny, nz = grid.dims
+    B = grid.block_size
+    i0 = max(1, searchsortedfirst(xs, bbox_min[1]))
+    i1 = min(nx, searchsortedlast(xs,  bbox_max[1]))
+    j0 = max(1, searchsortedfirst(ys, bbox_min[2]))
+    j1 = min(ny, searchsortedlast(ys,  bbox_max[2]))
+    k0 = max(1, searchsortedfirst(zs, bbox_min[3]))
+    k1 = min(nz, searchsortedlast(zs,  bbox_max[3]))
+    (i0 > i1 || j0 > j1 || k0 > k1) && return
+
+    bi_lo = (i0 - 1) ÷ B; bi_hi = (i1 - 1) ÷ B
+    bj_lo = (j0 - 1) ÷ B; bj_hi = (j1 - 1) ÷ B
+    bk_lo = (k0 - 1) ÷ B; bk_hi = (k1 - 1) ÷ B
+
+    dx = length(xs) > 1 ? xs[2] - xs[1] : 1f0
+    # 2× safety: matches voxelize narrow-band convention for non-Lipschitz SDFs.
+    block_diag = Float32(B) * dx * Float32(sqrt(3.0)) * 2f0
+
+    # Step 1: filter candidate blocks. For each block in bbox, sample sdf at center.
+    # If center is further than block_diag from the surface, no voxel can be inside.
+    candidates = NTuple{3,Int}[]
+    for bk in bk_lo:bk_hi, bj in bj_lo:bj_hi, bi in bi_lo:bi_hi
+        b_i_lo = bi * B + 1; b_i_hi = min(b_i_lo + B - 1, nx)
+        b_j_lo = bj * B + 1; b_j_hi = min(b_j_lo + B - 1, ny)
+        b_k_lo = bk * B + 1; b_k_hi = min(b_k_lo + B - 1, nz)
+        ii_lo = max(i0, b_i_lo); ii_hi = min(i1, b_i_hi)
+        jj_lo = max(j0, b_j_lo); jj_hi = min(j1, b_j_hi)
+        kk_lo = max(k0, b_k_lo); kk_hi = min(k1, b_k_hi)
+        c = Vec3(xs[(ii_lo + ii_hi) ÷ 2],
+                 ys[(jj_lo + jj_hi) ÷ 2],
+                 zs[(kk_lo + kk_hi) ÷ 2])
+        Float32(sdf_fn(c)) > block_diag && continue
+        push!(candidates, (bi, bj, bk))
+    end
+
+    # Step 2: pre-allocate missing blocks single-threaded (Dict not thread-safe).
+    for key in candidates
+        if !haskey(grid.blocks, key)
+            grid.blocks[key] = fill(grid.bg_value, B, B, B)
+        end
+    end
+
+    # Step 3: parallel inner loops on per-block local arrays.
+    Threads.@threads for ki in eachindex(candidates)
+        key = candidates[ki]
+        bi, bj, bk = key
+        blk = grid.blocks[key]
+        b_i_lo = bi * B + 1; b_i_hi = min(b_i_lo + B - 1, nx)
+        b_j_lo = bj * B + 1; b_j_hi = min(b_j_lo + B - 1, ny)
+        b_k_lo = bk * B + 1; b_k_hi = min(b_k_lo + B - 1, nz)
+        ii_lo = max(i0, b_i_lo); ii_hi = min(i1, b_i_hi)
+        jj_lo = max(j0, b_j_lo); jj_hi = min(j1, b_j_hi)
+        kk_lo = max(k0, b_k_lo); kk_hi = min(k1, b_k_hi)
+        @inbounds for k in kk_lo:kk_hi, j in jj_lo:jj_hi, i in ii_lo:ii_hi
+            p = Vec3(xs[i], ys[j], zs[k])
+            val = Float32(sdf_fn(p))
+            if val < 0f0
+                li = i - b_i_lo + 1
+                lj = j - b_j_lo + 1
+                lk = k - b_k_lo + 1
+                cur = blk[li, lj, lk]
+                if val < cur
+                    blk[li, lj, lk] = val
+                end
             end
         end
     end
@@ -1021,6 +1163,112 @@ function _voxelize_cpu(scene_fn, xs, ys, zs, nx, ny, nz)
     pct = round(100.0 * count(active) / (nx * ny * nz), digits=1)
     println("Narrow-band    : $(pct)% of voxels evaluated (coarse ×$(F))")
     return grid, xs, ys, zs
+end
+
+# ─────────────────────────────────────────────────────────────
+# Sparse CPU voxelization (block-allocated, VDB-style)
+# ─────────────────────────────────────────────────────────────
+function _voxelize_cpu_sparse(scene_fn, xs, ys, zs, nx, ny, nz)
+    resolution = length(xs) > 1 ? xs[2] - xs[1] : 1f0
+    F    = 4
+    band = Float32(F) * resolution * Float32(sqrt(3.0)) * 2f0
+
+    # ── Pass 1 (coarse): sample at stride F, mark "active" blocks ────────────
+    # Background value per coarse block (used when no fine pass needed).
+    # We compact this into the SparseGrid's bg_value via the sign convention:
+    # the SDF far from the surface has |d| > band; we just need ONE sentinel
+    # for "outside surface" and one for "inside" — Marching Cubes only cares
+    # about same-sign-or-not for far-from-surface cells. Use the per-block
+    # sample value directly by allocating a "bg map" coarse grid.
+    cnx = cld(nx, F); cny = cld(ny, F); cnz = cld(nz, F)
+    coarse_d   = Array{Float32}(undef, cnx, cny, cnz)   # per-block coarse SDF
+    coarse_act = falses(cnx, cny, cnz)                  # active flag
+
+    Threads.@threads for ck in 1:cnz
+        for cj in 1:cny, ci in 1:cnx
+            i = (ci - 1) * F + 1
+            j = (cj - 1) * F + 1
+            k = (ck - 1) * F + 1
+            d = scene_fn(Vec3(xs[i], ys[j], zs[k]))
+            @inbounds coarse_d[ci, cj, ck] = d
+            if abs(d) <= band
+                @inbounds coarse_act[ci, cj, ck] = true
+            end
+        end
+    end
+
+    # ── Build sparse grid: allocate chunks B³ where any coarse cell is active.
+    # We use block_size B = SPARSE_BLOCK_SIZE (16). Each B-block covers ⌈B/F⌉²
+    # coarse cells.  Initialize each newly allocated block from coarse_d so
+    # marching cubes sees consistent values at chunk boundaries.
+    B   = SPARSE_BLOCK_SIZE
+    g   = SparseGrid((nx, ny, nz), xs, ys, zs; bg_value=0f0, block_size=B)
+    nbx = cld(nx, B); nby = cld(ny, B); nbz = cld(nz, B)
+
+    # A B-block is active if it covers at least one active coarse cell.
+    # B-block (bi,bj,bk) covers fine voxels i∈[bi*B+1, (bi+1)*B], i.e.
+    # coarse cells ⌈(bi*B+1)/F⌉ .. ⌈((bi+1)*B)/F⌉ — but since B is multiple
+    # of F (16 / 4 = 4), it's exactly 4 coarse cells per B-side.
+    cF = B ÷ F   # coarse cells per B side (= 4 with B=16, F=4)
+
+    for bk in 0:nbz-1, bj in 0:nby-1, bi in 0:nbx-1
+        # Check if any coarse cell within this B-block is active
+        ci0 = bi * cF + 1; ci1 = min(ci0 + cF - 1, cnx)
+        cj0 = bj * cF + 1; cj1 = min(cj0 + cF - 1, cny)
+        ck0 = bk * cF + 1; ck1 = min(ck0 + cF - 1, cnz)
+
+        any_active = false
+        @inbounds for ck in ck0:ck1, cj in cj0:cj1, ci in ci0:ci1
+            if coarse_act[ci, cj, ck]
+                any_active = true; break
+            end
+        end
+
+        if any_active
+            # Allocate block, will be filled during fine pass below
+            g.blocks[(bi, bj, bk)] = Array{Float32}(undef, B, B, B)
+            # Initialize with coarse SDF values (one per cF×cF×cF sub-region)
+            blk = g.blocks[(bi, bj, bk)]
+            @inbounds for lk in 1:B, lj in 1:B, li in 1:B
+                # Map local index to coarse cell index
+                ci = clamp((bi * B + li - 1) ÷ F + 1, 1, cnx)
+                cj = clamp((bj * B + lj - 1) ÷ F + 1, 1, cny)
+                ck = clamp((bk * B + lk - 1) ÷ F + 1, 1, cnz)
+                blk[li, lj, lk] = coarse_d[ci, cj, ck]
+            end
+        end
+    end
+
+    # ── Pass 2 (fine): evaluate scene_fn at every voxel in active blocks ─────
+    block_keys = collect(keys(g.blocks))
+    Threads.@threads for kk in eachindex(block_keys)
+        key = block_keys[kk]
+        bi, bj, bk = key
+        blk = g.blocks[key]
+        i_lo = bi * B + 1; i_hi = min(i_lo + B - 1, nx)
+        j_lo = bj * B + 1; j_hi = min(j_lo + B - 1, ny)
+        k_lo = bk * B + 1; k_hi = min(k_lo + B - 1, nz)
+        # Only refine cells flagged as active in the coarse pass.
+        for k in k_lo:k_hi, j in j_lo:j_hi, i in i_lo:i_hi
+            ci = (i - 1) ÷ F + 1
+            cj = (j - 1) ÷ F + 1
+            ck_ = (k - 1) ÷ F + 1
+            @inbounds if coarse_act[ci, cj, ck_]
+                d = scene_fn(Vec3(xs[i], ys[j], zs[k]))
+                li = i - i_lo + 1
+                lj = j - j_lo + 1
+                lk = k - k_lo + 1
+                @inbounds blk[li, lj, lk] = d
+            end
+        end
+    end
+
+    n_total = nbx * nby * nbz
+    occ_pct = round(100 * n_active(g) / n_total, digits=1)
+    mb = memory_bytes(g) / 1024^2
+    dense_mb = (nx * ny * nz * sizeof(Float32)) / 1024^2
+    println("Sparse blocks  : $(n_active(g))/$(n_total) ($(occ_pct)%)  $(round(mb, digits=1)) MB (dense=$(round(dense_mb, digits=1)) MB)")
+    return g, xs, ys, zs
 end
 
 if HAS_CUDA
