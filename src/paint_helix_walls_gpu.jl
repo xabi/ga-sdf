@@ -182,8 +182,9 @@ function paint_helix_walls_sparse_gpu(xs, ys, zs,
         work_d     = _upload(backend, work_packed)
         bk_orig_d  = _upload(backend, block_origins)
 
-        # ── 4. Launch kernel
-        kernel = _paint_helix_walls_kernel!(backend, (B, B, B))
+        # ── 4. Launch kernel — workgroup 8×8×4 = 256 threads (CUDA-safe).
+        # ndrange = (B, B, B*n_work) — KA tiles workgroups to cover it.
+        kernel = _paint_helix_walls_kernel!(backend, (8, 8, 4))
         kernel(blocks_d, motors_d, work_d, bk_orig_d,
                xs_d, ys_d, zs_d, profile_fn,
                r_bound, Int32(nx), Int32(ny), Int32(nz), Int32(B);
