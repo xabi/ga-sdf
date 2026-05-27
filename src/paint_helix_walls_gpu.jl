@@ -53,36 +53,48 @@ end
         B::Int32)
 
     li_, lj_, lk_combined = @index(Global, NTuple)
-    li = Int32(li_); lj = Int32(lj_); lkc = Int32(lk_combined)
+    @inbounds begin
+        li = Int32(li_); lj = Int32(lj_); lkc = Int32(lk_combined)
 
-    n_work = Int32(size(work_items, 2))
-    work_idx = ((lkc - Int32(1)) ÷ B) + Int32(1)
-    lk       = ((lkc - Int32(1)) % B) + Int32(1)
+        n_work = Int32(size(work_items, 2))
+        work_idx = ((lkc - Int32(1)) ÷ B) + Int32(1)
+        lk       = ((lkc - Int32(1)) % B) + Int32(1)
 
-    if work_idx <= n_work
-        motor_idx = work_items[Int32(1), work_idx]
-        block_idx = work_items[Int32(2), work_idx]
+        if work_idx <= n_work && li <= B && lj <= B
+            motor_idx = work_items[Int32(1), work_idx]
+            block_idx = work_items[Int32(2), work_idx]
 
-        i0 = block_origins[Int32(1), block_idx]
-        j0 = block_origins[Int32(2), block_idx]
-        k0 = block_origins[Int32(3), block_idx]
+            i0 = block_origins[Int32(1), block_idx]
+            j0 = block_origins[Int32(2), block_idx]
+            k0 = block_origins[Int32(3), block_idx]
 
-        gi = i0 + li - Int32(1)
-        gj = j0 + lj - Int32(1)
-        gk = k0 + lk - Int32(1)
+            gi = i0 + li - Int32(1)
+            gj = j0 + lj - Int32(1)
+            gk = k0 + lk - Int32(1)
 
-        if gi <= nx && gj <= ny && gk <= nz
-            M = motors[motor_idx]
-            p = Vec3(xs[gi], ys[gj], zs[gk])
-            origin = apply_motor(M, Vec3(0f0, 0f0, 0f0))
+            if gi >= Int32(1) && gj >= Int32(1) && gk >= Int32(1) &&
+               gi <= nx && gj <= ny && gk <= nz
+                M = motors[motor_idx]
+                p = Vec3(xs[gi], ys[gj], zs[gk])
+                origin = apply_motor(M, Vec3(0f0, 0f0, 0f0))
 
-            if abs(p[1] - origin[1]) <= r_bound &&
-               abs(p[2] - origin[2]) <= r_bound &&
-               abs(p[3] - origin[3]) <= r_bound
-                lp  = motor_to_local(M, p)
-                val = profile_fn(lp[1], lp[2])
-                Atomix.@atomic blocks[li, lj, lk, block_idx] =
-                    min(blocks[li, lj, lk, block_idx], val)
+                if abs(p[1] - origin[1]) <= r_bound &&
+                   abs(p[2] - origin[2]) <= r_bound &&
+                   abs(p[3] - origin[3]) <= r_bound
+                    lp  = motor_to_local(M, p)
+                    val = profile_fn(lp[1], lp[2])
+                    # CAS-based atomic min (Float32 atomic_min isn't a native op).
+                    ref = Atomix.IndexableRef(blocks,
+                        (Int64(li), Int64(lj), Int64(lk), Int64(block_idx)))
+                    old = blocks[li, lj, lk, block_idx]
+                    while val < old
+                        result = Atomix.replace!(ref, old, val)
+                        if result.success
+                            break
+                        end
+                        old = result.old
+                    end
+                end
             end
         end
     end
