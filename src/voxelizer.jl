@@ -993,6 +993,85 @@ function carve_channels!(solid_grid::Array{Float32,3},
     end
 end
 
+# ── Sparse variants ───────────────────────────────────────────────────────────
+# Per-segment AABB → block-batched. carve only touches existing blocks; ch_grid
+# auto-allocates blocks where channels appear.
+
+function carve_channels!(solid_grid::SparseGrid, ch_grid::SparseGrid,
+                         xs, ys, zs, paths::Vector{Vector{Vec3}}, r_mm::Float32)
+    nx, ny, nz = solid_grid.dims
+    B = solid_grid.block_size
+    for path in paths
+        for seg in 1:(length(path) - 1)
+            a = path[seg]; b = path[seg + 1]
+            ab = b - a; ab2 = dot(ab, ab)
+
+            lo = Vec3(min(a[1], b[1]) - r_mm, min(a[2], b[2]) - r_mm, min(a[3], b[3]) - r_mm)
+            hi = Vec3(max(a[1], b[1]) + r_mm, max(a[2], b[2]) + r_mm, max(a[3], b[3]) + r_mm)
+            i0 = max(1, searchsortedfirst(xs, lo[1])); i1 = min(nx, searchsortedlast(xs, hi[1]))
+            j0 = max(1, searchsortedfirst(ys, lo[2])); j1 = min(ny, searchsortedlast(ys, hi[2]))
+            k0 = max(1, searchsortedfirst(zs, lo[3])); k1 = min(nz, searchsortedlast(zs, hi[3]))
+            (i0 > i1 || j0 > j1 || k0 > k1) && continue
+
+            for k in k0:k1, j in j0:j1, i in i0:i1
+                p = Vec3(xs[i], ys[j], zs[k])
+                t = ab2 > 1f-12 ? clamp(dot(p - a, ab) / ab2, 0f0, 1f0) : 0f0
+                dist = norm(p - a - t * ab)
+                if dist < r_mm
+                    sval = solid_grid[i, j, k]
+                    sval >= 0f0 && continue
+                    solid_grid[i, j, k] = max(sval, r_mm - dist)
+                    ch_grid[i, j, k]    = min(ch_grid[i, j, k], dist - r_mm)
+                end
+            end
+        end
+    end
+end
+
+function carve_channels!(solid_grid::SparseGrid, ch_grid::SparseGrid,
+                         xs, ys, zs, paths::Vector{Vector{Vec3}},
+                         hw::Float32, hh::Float32)
+    nx, ny, nz = solid_grid.dims
+    r_bound = sqrt(hw^2 + hh^2)
+    z_up = Vec3(0f0, 0f0, 1f0)
+    for path in paths
+        for seg in 1:(length(path) - 1)
+            a = path[seg]; b = path[seg + 1]
+            ab = b - a; ab2 = dot(ab, ab)
+            ab2 < 1f-12 && continue
+            tang = ab / sqrt(ab2)
+            up_raw = z_up - dot(z_up, tang) * tang
+            up_n = norm(up_raw)
+            up    = up_n > 1f-6 ? up_raw / up_n : Vec3(1f0, 0f0, 0f0)
+            right = Vec3(tang[2]*up[3] - tang[3]*up[2],
+                         tang[3]*up[1] - tang[1]*up[3],
+                         tang[1]*up[2] - tang[2]*up[1])
+
+            lo = Vec3(min(a[1], b[1]) - r_bound, min(a[2], b[2]) - r_bound, min(a[3], b[3]) - r_bound)
+            hi = Vec3(max(a[1], b[1]) + r_bound, max(a[2], b[2]) + r_bound, max(a[3], b[3]) + r_bound)
+            i0 = max(1, searchsortedfirst(xs, lo[1])); i1 = min(nx, searchsortedlast(xs, hi[1]))
+            j0 = max(1, searchsortedfirst(ys, lo[2])); j1 = min(ny, searchsortedlast(ys, hi[2]))
+            k0 = max(1, searchsortedfirst(zs, lo[3])); k1 = min(nz, searchsortedlast(zs, hi[3]))
+            (i0 > i1 || j0 > j1 || k0 > k1) && continue
+
+            for k in k0:k1, j in j0:j1, i in i0:i1
+                p  = Vec3(xs[i], ys[j], zs[k])
+                t  = clamp(dot(p - a, ab) / ab2, 0f0, 1f0)
+                q  = p - a - t * ab
+                qr = abs(dot(q, right))
+                qu = abs(dot(q, up))
+                if qr < hw && qu < hh
+                    d_box = max(qr - hw, qu - hh)
+                    sval  = solid_grid[i, j, k]
+                    sval >= 0f0 && continue
+                    solid_grid[i, j, k] = max(sval, -d_box)
+                    ch_grid[i, j, k]    = min(ch_grid[i, j, k], d_box)
+                end
+            end
+        end
+    end
+end
+
 """
     carve_sdf_local!(solid_grid, ch_grid, xs, ys, zs, paths, profile_fn, r_bound; up, fixed_up, tapered)
 
