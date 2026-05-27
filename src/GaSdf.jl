@@ -122,7 +122,7 @@ export sdf_translate, sdf_rotate, sdf_transform
 export repeat_infinite, repeat_finite
 export radial_copies, screw_copies, screw_motors, radial_motors, pga_zaxis, pga_xaxis, pga_yaxis
 export helix_wall_motors, helix_uturn_motors, paint_helix_walls!, paint_helix_walls_sparse
-export paint_helix_walls_sparse_gpu
+export paint_helix_walls_sparse_gpu, voxelize_sparse_gpu
 
 # Frames + profiles + sweep
 export in_frame, profile_circle, profile_ellipse, profile_rect, profile_rounded_rect

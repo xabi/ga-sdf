@@ -216,3 +216,159 @@ function paint_helix_walls_sparse_gpu(xs, ys, zs,
 
     grids
 end
+
+# ============================================================
+#  voxelize_sparse_gpu — KA port of _voxelize_cpu_sparse fine pass.
+#  Coarse pass + block allocation stay on CPU (Dict ops, cheap).
+#  Fine pass = one thread per voxel, no atomics, no race.
+# ============================================================
+
+@kernel function _voxelize_fine_kernel!(
+        blocks,                     # (B, B, B, n_blocks) ← writable, no race
+        @Const(block_origins),      # (3, n_blocks) — global voxel low corners [i0; j0; k0]
+        @Const(coarse_act),         # (cnx, cny, cnz) UInt8 — 1 = active coarse cell
+        @Const(xs), @Const(ys), @Const(zs),
+        scene_fn,
+        F::Int32, nx::Int32, ny::Int32, nz::Int32,
+        cnx::Int32, cny::Int32, cnz::Int32, B::Int32)
+
+    li_, lj_, lk_combined = @index(Global, NTuple)
+    @inbounds begin
+        li = Int32(li_); lj = Int32(lj_); lkc = Int32(lk_combined)
+        n_blocks = Int32(size(blocks, 4))
+        block_idx = ((lkc - Int32(1)) ÷ B) + Int32(1)
+        lk        = ((lkc - Int32(1)) % B) + Int32(1)
+
+        if block_idx <= n_blocks && li <= B && lj <= B
+            i0 = block_origins[Int32(1), block_idx]
+            j0 = block_origins[Int32(2), block_idx]
+            k0 = block_origins[Int32(3), block_idx]
+
+            gi = i0 + li - Int32(1)
+            gj = j0 + lj - Int32(1)
+            gk = k0 + lk - Int32(1)
+
+            if gi <= nx && gj <= ny && gk <= nz
+                ci = ((gi - Int32(1)) ÷ F) + Int32(1)
+                cj = ((gj - Int32(1)) ÷ F) + Int32(1)
+                ck = ((gk - Int32(1)) ÷ F) + Int32(1)
+                if ci <= cnx && cj <= cny && ck <= cnz &&
+                   coarse_act[ci, cj, ck] != UInt8(0)
+                    p = Vec3(xs[gi], ys[gj], zs[gk])
+                    blocks[li, lj, lk, block_idx] = scene_fn(p)
+                end
+            end
+        end
+    end
+end
+
+"""
+    voxelize_sparse_gpu(scene_fn, bbox_min, bbox_max, resolution; backend=KA.CPU())
+        → (SparseGrid, xs, ys, zs)
+
+Same semantics as `voxelize(...; sparse=true)` but the per-voxel fine pass
+runs on `backend` (CUDA / Metal / KA-CPU). Coarse pass + block allocation
+stay on CPU.
+"""
+function voxelize_sparse_gpu(scene_fn, bbox_min::Vec3, bbox_max::Vec3,
+                              resolution::Float32;
+                              backend::KA.Backend = KA.CPU())
+    xs = Float32.(range(bbox_min[1], bbox_max[1], step=resolution))
+    ys = Float32.(range(bbox_min[2], bbox_max[2], step=resolution))
+    zs = Float32.(range(bbox_min[3], bbox_max[3], step=resolution))
+    nx, ny, nz = length(xs), length(ys), length(zs)
+    println("Grid       : $nx × $ny × $nz = $(nx*ny*nz) voxels")
+    println("Backend    : $(typeof(backend)) (fine pass)")
+
+    F = 4
+    band = Float32(F) * resolution * Float32(sqrt(3.0)) * 2f0
+    cnx = cld(nx, F); cny = cld(ny, F); cnz = cld(nz, F)
+    coarse_d   = Array{Float32}(undef, cnx, cny, cnz)
+    coarse_act = zeros(UInt8, cnx, cny, cnz)
+
+    # ── Coarse pass (CPU, threaded) ─────────────────────────────────────────
+    Threads.@threads for ck in 1:cnz
+        for cj in 1:cny, ci in 1:cnx
+            i = (ci - 1) * F + 1
+            j = (cj - 1) * F + 1
+            k = (ck - 1) * F + 1
+            d = scene_fn(Vec3(xs[i], ys[j], zs[k]))
+            @inbounds coarse_d[ci, cj, ck] = d
+            abs(d) <= band && (@inbounds coarse_act[ci, cj, ck] = UInt8(1))
+        end
+    end
+
+    # ── Allocate sparse grid + identify active blocks (CPU, single thread) ──
+    B  = SPARSE_BLOCK_SIZE
+    g  = SparseGrid((nx, ny, nz), xs, ys, zs; bg_value=0f0, block_size=B)
+    nbx = cld(nx, B); nby = cld(ny, B); nbz = cld(nz, B)
+    cF  = B ÷ F
+    block_keys = NTuple{3,Int}[]
+    for bk in 0:nbz-1, bj in 0:nby-1, bi in 0:nbx-1
+        ci0 = bi*cF + 1; ci1 = min(ci0 + cF - 1, cnx)
+        cj0 = bj*cF + 1; cj1 = min(cj0 + cF - 1, cny)
+        ck0 = bk*cF + 1; ck1 = min(ck0 + cF - 1, cnz)
+        any_active = false
+        @inbounds for ck in ck0:ck1, cj in cj0:cj1, ci in ci0:ci1
+            coarse_act[ci, cj, ck] != UInt8(0) && (any_active = true; break)
+        end
+        if any_active
+            blk = Array{Float32}(undef, B, B, B)
+            @inbounds for lk in 1:B, lj in 1:B, li in 1:B
+                ci = clamp((bi*B + li - 1) ÷ F + 1, 1, cnx)
+                cj = clamp((bj*B + lj - 1) ÷ F + 1, 1, cny)
+                ck = clamp((bk*B + lk - 1) ÷ F + 1, 1, cnz)
+                blk[li, lj, lk] = coarse_d[ci, cj, ck]
+            end
+            g.blocks[(bi, bj, bk)] = blk
+            push!(block_keys, (bi, bj, bk))
+        else
+            @inbounds g.bg_blocks[(bi, bj, bk)] = coarse_d[ci0, cj0, ck0]
+        end
+    end
+
+    n_blocks = length(block_keys)
+    n_total  = nbx * nby * nbz
+    occ_pct  = round(100 * n_blocks / n_total, digits=1)
+    println("Sparse blocks  : $n_blocks/$n_total ($occ_pct%)")
+
+    if n_blocks == 0
+        return g, xs, ys, zs
+    end
+
+    # ── Pack flat arrays for GPU fine pass ──────────────────────────────────
+    blocks_flat   = Array{Float32, 4}(undef, B, B, B, n_blocks)
+    block_origins = Matrix{Int32}(undef, 3, n_blocks)
+    for (idx, key) in enumerate(block_keys)
+        bi, bj, bk = key
+        block_origins[1, idx] = Int32(bi * B + 1)
+        block_origins[2, idx] = Int32(bj * B + 1)
+        block_origins[3, idx] = Int32(bk * B + 1)
+        @inbounds copyto!(view(blocks_flat, :, :, :, idx), g.blocks[key])
+    end
+
+    # ── Upload + launch ─────────────────────────────────────────────────────
+    blocks_d     = _upload(backend, blocks_flat)
+    origins_d    = _upload(backend, block_origins)
+    coarse_act_d = _upload(backend, coarse_act)
+    xs_d         = _upload(backend, xs)
+    ys_d         = _upload(backend, ys)
+    zs_d         = _upload(backend, zs)
+
+    kernel = _voxelize_fine_kernel!(backend, (8, 8, 4))
+    kernel(blocks_d, origins_d, coarse_act_d, xs_d, ys_d, zs_d, scene_fn,
+           Int32(F), Int32(nx), Int32(ny), Int32(nz),
+           Int32(cnx), Int32(cny), Int32(cnz), Int32(B);
+           ndrange = (B, B, B * n_blocks))
+    KA.synchronize(backend)
+
+    # ── Download blocks back into SparseGrid ────────────────────────────────
+    blocks_host = backend isa KA.CPU ? blocks_d : Array(blocks_d)
+    for (idx, key) in enumerate(block_keys)
+        @inbounds copyto!(g.blocks[key], view(blocks_host, :, :, :, idx))
+    end
+    g, xs, ys, zs
+end
+
+voxelize_sparse_gpu(scene_fn, bmin::Vec3, bmax::Vec3, res::Float64; kw...) =
+    voxelize_sparse_gpu(scene_fn, bmin, bmax, Float32(res); kw...)
