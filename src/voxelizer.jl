@@ -1238,6 +1238,11 @@ function _voxelize_cpu_sparse(scene_fn, xs, ys, zs, nx, ny, nz)
                 ck = clamp((bk * B + lk - 1) ÷ F + 1, 1, cnz)
                 blk[li, lj, lk] = coarse_d[ci, cj, ck]
             end
+        else
+            # Non-allocated block — record sign-correct bg so neighbour MC
+            # reads return a value consistent with the coarse SDF (far from
+            # surface, all voxels in the block share one sign).
+            @inbounds g.bg_blocks[(bi, bj, bk)] = coarse_d[ci0, cj0, ck0]
         end
     end
 

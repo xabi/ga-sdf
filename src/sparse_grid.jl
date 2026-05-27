@@ -32,6 +32,11 @@ mutable struct SparseGrid
     block_size::Int
     dims::NTuple{3,Int}
     blocks::Dict{NTuple{3,Int}, Array{Float32,3}}
+    # Per-block background value for non-allocated blocks. Lets us distinguish
+    # "deep inside" (large negative) from "far outside" (large positive) when
+    # neighbour MC reads cross a block boundary — without it, a global
+    # bg_value=0 creates phantom zero-crossings at active/inactive interfaces.
+    bg_blocks::Dict{NTuple{3,Int}, Float32}
     bg_value::Float32
     xs::Vector{Float32}
     ys::Vector{Float32}
@@ -43,9 +48,13 @@ function SparseGrid(dims::NTuple{3,Int}, xs, ys, zs;
                     block_size::Int = SPARSE_BLOCK_SIZE)
     SparseGrid(block_size, dims,
                Dict{NTuple{3,Int}, Array{Float32,3}}(),
+               Dict{NTuple{3,Int}, Float32}(),
                Float32(bg_value),
                collect(Float32, xs), collect(Float32, ys), collect(Float32, zs))
 end
+
+@inline _bg_for_key(g::SparseGrid, key::NTuple{3,Int}) =
+    get(g.bg_blocks, key, g.bg_value)
 
 # ── Array-like API ────────────────────────────────────────────────────────────
 
@@ -71,7 +80,7 @@ end
         throw(BoundsError(g, (i, j, k)))
     key = _block_key(g, i, j, k)
     blk = get(g.blocks, key, nothing)
-    blk === nothing && return g.bg_value
+    blk === nothing && return _bg_for_key(g, key)
     li, lj, lk = _local_idx(g, i, j, k)
     @inbounds blk[li, lj, lk]
 end
@@ -82,7 +91,7 @@ end
     key = _block_key(g, i, j, k)
     blk = get(g.blocks, key, nothing)
     if blk === nothing
-        blk = fill(g.bg_value, g.block_size, g.block_size, g.block_size)
+        blk = fill(_bg_for_key(g, key), g.block_size, g.block_size, g.block_size)
         g.blocks[key] = blk
     end
     li, lj, lk = _local_idx(g, i, j, k)
@@ -123,7 +132,9 @@ Approximate bytes used by the sparse storage (block data + Dict overhead).
 function memory_bytes(g::SparseGrid)
     block_bytes = sizeof(Float32) * g.block_size^3
     # Dict overhead: roughly key + value pointer + hash slot, ~50 bytes per entry
-    block_bytes * n_active(g) + 50 * n_active(g)
+    active_bytes = block_bytes * n_active(g) + 50 * n_active(g)
+    bg_bytes     = (sizeof(Float32) + 50) * length(g.bg_blocks)
+    active_bytes + bg_bytes
 end
 
 function Base.show(io::IO, g::SparseGrid)
@@ -147,6 +158,16 @@ Materialise a full dense array. Empty regions are filled with `bg_value`.
 function densify(g::SparseGrid)
     arr = fill(g.bg_value, g.dims...)
     B = g.block_size
+    # First fill non-allocated blocks with their per-block bg
+    for (key, bg) in g.bg_blocks
+        haskey(g.blocks, key) && continue
+        bi, bj, bk = key
+        i0 = bi * B + 1; i1 = min(i0 + B - 1, g.dims[1])
+        j0 = bj * B + 1; j1 = min(j0 + B - 1, g.dims[2])
+        k0 = bk * B + 1; k1 = min(k0 + B - 1, g.dims[3])
+        @inbounds arr[i0:i1, j0:j1, k0:k1] .= bg
+    end
+    # Then overlay allocated blocks
     for (key, blk) in g.blocks
         bi, bj, bk = key
         i0 = bi * B + 1; i1 = min(i0 + B - 1, g.dims[1])
