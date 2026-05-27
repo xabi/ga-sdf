@@ -995,7 +995,7 @@ function render_all(sol::JunctionSolution;
     bmin, bmax = bbox(sol)
 
     println("\n=== render JunctionSolution → $solid_path ===")
-    grid, xs, ys, zs = voxelize(sol._remaining_sdf, bmin, bmax, Float32(resolution))
+    grid, xs, ys, zs = voxelize(sol._remaining_sdf, bmin, bmax, Float32(resolution); sparse=false)
     ch_grid = fill(1.0f0, size(grid))
 
     for mani in carved_manifolds
@@ -2178,7 +2178,7 @@ function voxelize_scene(sol::CoolingSolution, bmin::Vec3, bmax::Vec3, resolution
     cps::Bool=false, cps_wall_t::Real=0.0)
 
     res = Float32(resolution)
-    grid, xs, ys, zs = voxelize(sol._solid_sdf, bmin, bmax, res)
+    grid, xs, ys, zs = voxelize(sol._solid_sdf, bmin, bmax, res; sparse=false)
     ch_grid = fill(1.0f0, size(grid))
 
     if cps
@@ -2210,7 +2210,7 @@ function voxelize_scene(sol::ChamberSolution, bmin::Vec3, bmax::Vec3, resolution
     infill::Union{InfillSolution,Nothing}=nothing)
 
     res = Float32(resolution)
-    grid, xs, ys, zs = voxelize(sol._geometry_sdf, bmin, bmax, res)
+    grid, xs, ys, zs = voxelize(sol._geometry_sdf, bmin, bmax, res; sparse=false)
     ch_grid = fill(1.0f0, size(grid))
 
     _apply_manifolds!(grid, ch_grid, xs, ys, zs, manifolds)

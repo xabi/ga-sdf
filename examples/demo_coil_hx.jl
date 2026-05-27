@@ -367,7 +367,7 @@ function render_coil(Q_W, flow_m3s, dp_max_Pa;
     @printf("  Volume     : %s → %s mm\n", bmin, bmax)
     @printf("  Resolution : %.2f mm\n", resolution)
     t0 = time()
-    grid, xs, ys, zs = voxelize(fn, bmin, bmax, Float32(resolution); use_gpu=use_gpu)
+    grid, xs, ys, zs = voxelize(fn, bmin, bmax, Float32(resolution); use_gpu=use_gpu, sparse=false)
     tolerance_mm != 0.0 && (grid = offset(grid, Float32(tolerance_mm)))
     @printf("  Voxelization : %.2fs\n", time()-t0)
     t1 = time()

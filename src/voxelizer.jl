@@ -197,19 +197,21 @@ end
 # ─────────────────────────────────────────────────────────────
 
 """
-    voxelize(scene_fn, bbox_min, bbox_max, resolution; use_gpu=true, sparse=false)
+    voxelize(scene_fn, bbox_min, bbox_max, resolution; use_gpu=true, sparse=true)
 
 Evaluates `scene_fn(p::Vec3)::Float32` on a regular 3D grid.
 Returns `(grid, xs, ys, zs)` where `grid` is:
-- `Array{Float32,3}` if `sparse=false` (default, GPU-compatible)
-- `SparseGrid`       if `sparse=true`  (CPU only — block-sparse storage, ~5-10× less memory)
+- `SparseGrid`       if `sparse=true`  (default — block-sparse, CPU, ~5-10× less memory)
+- `Array{Float32,3}` if `sparse=false` (dense, GPU-compatible)
 
-Backend priority : CUDA > Metal > CPU.
+Backend priority when `sparse=false` : CUDA > Metal > CPU.
 `use_gpu=false` forces CPU regardless of available hardware.
-`sparse=true` always falls back to CPU (GPU path remains dense).
+`sparse=true` always uses CPU sparse path (use_gpu is ignored).
+Pass `sparse=false` when downstream code requires a dense `Array{Float32,3}`
+(Laplace solvers, direct Meshing.jl calls, GPU pipelines).
 """
 function voxelize(scene_fn, bbox_min::Vec3, bbox_max::Vec3, resolution::Float32;
-                  use_gpu::Bool=true, sparse::Bool=false)
+                  use_gpu::Bool=true, sparse::Bool=true)
     xs = Float32.(range(bbox_min[1], bbox_max[1], step=resolution))
     ys = Float32.(range(bbox_min[2], bbox_max[2], step=resolution))
     zs = Float32.(range(bbox_min[3], bbox_max[3], step=resolution))

@@ -95,7 +95,7 @@ function demo_hx_cylinder(;
 
     println("\n=== render combiné HX → hx_cyl_full.stl ===")
     solid_fn   = p -> sdf_cylinder(p, R, Lh)
-    grid, xs, ys, zs = voxelize(solid_fn, sol.bbox_min, sol.bbox_max, render_res)
+    grid, xs, ys, zs = voxelize(solid_fn, sol.bbox_min, sol.bbox_max, render_res; sparse=false)
     carve_path_cps!(grid, xs, ys, zs, sol.paths, _prof_hx, _rbound_hx; fixed_up=true)
     verts, tris = isosurface(grid, MarchingCubes(iso=0.0f0), xs, ys, zs)
     mesh = Mesh([Point3f(v...) for v in verts], [TriangleFace{Int}(t...) for t in tris])

@@ -247,7 +247,7 @@ function render_wire(sol::WiringSolution;
     r_bound  = p.r_bound
 
     if p.solid !== nothing
-        grid, xs, ys, zs = voxelize(p.solid, sol.bbox_min, sol.bbox_max, resolution)
+        grid, xs, ys, zs = voxelize(p.solid, sol.bbox_min, sol.bbox_max, resolution; sparse=false)
         carve_path!(grid, xs, ys, zs, [sol.path], p.profile, r_bound)
     else
         dx = resolution

@@ -37,7 +37,7 @@ function demo_helix(; resolution=0.3f0, wall_mm=0.2f0,
     prof_wall2 = profile_rect(t_channel2, wall_mm)
 
     # ── Voxeliser l'enveloppe ────────────────────────────────────
-    outer_grid, xs, ys, zs = voxelize(solid_outer, geo.bbox_min, geo.bbox_max, resolution)
+    outer_grid, xs, ys, zs = voxelize(solid_outer, geo.bbox_min, geo.bbox_max, resolution; sparse=false)
     nx, ny, nz = size(outer_grid)
 
     # ── Peindre les murs via paint_helix_walls! ──────────────────

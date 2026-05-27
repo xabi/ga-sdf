@@ -445,7 +445,7 @@ function render_hx(sol::HeatExchangerSolution;
 
     t0 = time()
 
-    grid, xs, ys, zs = voxelize(p.solid, sol.bbox_min, sol.bbox_max, resolution)
+    grid, xs, ys, zs = voxelize(p.solid, sol.bbox_min, sol.bbox_max, resolution; sparse=false)
     carve_path_cps!(grid, xs, ys, zs, sol.paths, _profile, _r_bound; fixed_up=true)
 
     t_vox = round(time()-t0, digits=2)

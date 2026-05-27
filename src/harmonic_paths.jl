@@ -600,9 +600,9 @@ function _solve_harmonic_field(volume_sdf, entry_sdf, exit_sdf;
         bbox_min::Vec3, bbox_max::Vec3, resolution::Float32,
         entry_dilate::Int=1, exit_dilate::Int=1)
     println("Voxelizing...")
-    gv, xs, ys, zs = voxelize(volume_sdf, bbox_min, bbox_max, resolution, use_gpu=false)
-    ge, _,  _,  _  = voxelize(entry_sdf,  bbox_min, bbox_max, resolution, use_gpu=false)
-    gx, _,  _,  _  = voxelize(exit_sdf,   bbox_min, bbox_max, resolution, use_gpu=false)
+    gv, xs, ys, zs = voxelize(volume_sdf, bbox_min, bbox_max, resolution, use_gpu=false, sparse=false)
+    ge, _,  _,  _  = voxelize(entry_sdf,  bbox_min, bbox_max, resolution, use_gpu=false, sparse=false)
+    gx, _,  _,  _  = voxelize(exit_sdf,   bbox_min, bbox_max, resolution, use_gpu=false, sparse=false)
 
     mask       = BitArray(gv .< 0)
     entry_mask = BitArray((ge .< 0) .& mask)
@@ -782,9 +782,9 @@ function recursive_coverage_paths(
 
     # ── Voxelise once ────────────────────────────────────────────────────────
     println("=== Recursive coverage paths — voxelising ===")
-    gv, xs, ys, zs = voxelize(volume_sdf, bbox_min, bbox_max, resolution, use_gpu=false)
-    ge, _,  _,  _  = voxelize(entry_sdf,  bbox_min, bbox_max, resolution, use_gpu=false)
-    gx, _,  _,  _  = voxelize(exit_sdf,   bbox_min, bbox_max, resolution, use_gpu=false)
+    gv, xs, ys, zs = voxelize(volume_sdf, bbox_min, bbox_max, resolution, use_gpu=false, sparse=false)
+    ge, _,  _,  _  = voxelize(entry_sdf,  bbox_min, bbox_max, resolution, use_gpu=false, sparse=false)
+    gx, _,  _,  _  = voxelize(exit_sdf,   bbox_min, bbox_max, resolution, use_gpu=false, sparse=false)
 
     mask        = BitArray(gv .< 0)
     entry_mask0 = BitArray((ge .< 0) .& mask)
@@ -1024,9 +1024,9 @@ function field_coverage_paths(
     end
 
     println("Voxelizing shell...")
-    gv, xs, ys, zs = voxelize(shell_sdf, bbox_min, bbox_max, resolution, use_gpu=false)
-    ge, _,  _,  _  = voxelize(entry_sdf, bbox_min, bbox_max, resolution, use_gpu=false)
-    gx, _,  _,  _  = voxelize(exit_sdf,  bbox_min, bbox_max, resolution, use_gpu=false)
+    gv, xs, ys, zs = voxelize(shell_sdf, bbox_min, bbox_max, resolution, use_gpu=false, sparse=false)
+    ge, _,  _,  _  = voxelize(entry_sdf, bbox_min, bbox_max, resolution, use_gpu=false, sparse=false)
+    gx, _,  _,  _  = voxelize(exit_sdf,  bbox_min, bbox_max, resolution, use_gpu=false, sparse=false)
 
     mask       = BitArray(gv .< 0)
     entry_mask = BitArray((ge .< 0) .& mask)
@@ -1230,9 +1230,9 @@ function voronoi_coverage_paths(
     end
 
     println("Voxelizing shell...")
-    gv, xs, ys, zs = voxelize(shell_sdf, bbox_min, bbox_max, resolution, use_gpu=false)
-    ge, _,  _,  _  = voxelize(entry_sdf, bbox_min, bbox_max, resolution, use_gpu=false)
-    gx, _,  _,  _  = voxelize(exit_sdf,  bbox_min, bbox_max, resolution, use_gpu=false)
+    gv, xs, ys, zs = voxelize(shell_sdf, bbox_min, bbox_max, resolution, use_gpu=false, sparse=false)
+    ge, _,  _,  _  = voxelize(entry_sdf, bbox_min, bbox_max, resolution, use_gpu=false, sparse=false)
+    gx, _,  _,  _  = voxelize(exit_sdf,  bbox_min, bbox_max, resolution, use_gpu=false, sparse=false)
 
     nx, ny, nz = size(gv)
     mask       = BitArray(gv .< 0)
