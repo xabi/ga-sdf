@@ -241,11 +241,11 @@ function demo_cone(;
     # ── Render ────────────────────────────────────────────────
     println("\nRendering combined solid...")
     mkpath(OUTPUT_DIR)
-    grid, xs, ys, zs = voxelize(combined_sdf, bbox_min, bbox_max, resolution; use_gpu=false)
+    grid, xs, ys, zs = voxelize(combined_sdf, bbox_min, bbox_max, resolution)
     export_stl(grid, xs, ys, zs, joinpath(OUTPUT_DIR, "cone_cooling_solid.stl"))
 
     all_ch_sdf = p -> sdf_union(surface_sol._channel_sdf(p), tube_ch(p))
-    grid2, xs2, ys2, zs2 = voxelize(all_ch_sdf, bbox_min, bbox_max, resolution; use_gpu=false)
+    grid2, xs2, ys2, zs2 = voxelize(all_ch_sdf, bbox_min, bbox_max, resolution)
     export_stl(grid2, xs2, ys2, zs2, joinpath(OUTPUT_DIR, "cone_cooling_channels.stl"))
 
     return surface_sol
@@ -438,7 +438,7 @@ function demo_bicone_full(;
 
     # ── 4. Render ────────────────────────────────────────────
     # Bicone brut (sans canaux) pour référence
-    grid0, xs0, ys0, zs0 = voxelize(bicone_solid, bbox_min, bbox_max, resolution; use_gpu=false)
+    grid0, xs0, ys0, zs0 = voxelize(bicone_solid, bbox_min, bbox_max, resolution)
     export_stl(grid0, xs0, ys0, zs0, joinpath(OUTPUT_DIR, "bicone_full_raw.stl"))
 
     # Infill — gyroid dans les zones profondes
@@ -458,7 +458,7 @@ function demo_bicone_full(;
     for (mani, name) in [(mani_in, "manifold_in"), (mani_out, "manifold_out")]
         mani.carved && continue   # plenum : pas de pièce séparée
         (mbmin, mbmax) = bbox(mani)
-        grid, xs, ys, zs = voxelize(mani._geometry_sdf, mbmin, mbmax, resolution; use_gpu=false)
+        grid, xs, ys, zs = voxelize(mani._geometry_sdf, mbmin, mbmax, resolution)
         export_stl(grid, xs, ys, zs, joinpath(OUTPUT_DIR, "bicone_full_$(name).stl"))
     end
 

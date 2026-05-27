@@ -65,7 +65,7 @@ function demo_spike_raw(;
     @printf("  h_base   = %.1f mm\n", geo.h_base)
     mkpath(OUTPUT_DIR)
     grid, xs, ys, zs = voxelize(geo.spike_sdf, geo.bbox_min, geo.bbox_max,
-                                Float32(resolution); use_gpu=false)
+                                Float32(resolution))
     export_stl(grid, xs, ys, zs, joinpath(OUTPUT_DIR, "spike_raw.stl"))
 end
 

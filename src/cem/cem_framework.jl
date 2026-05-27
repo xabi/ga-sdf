@@ -1311,7 +1311,7 @@ function solve(prob::CoolingProblem; verbose::Bool=true)
     cm = 3f0 * prob.resolution
     _carve_fn = let ps=paths, r=Float32(d_mm / 2), cs=solid_sdf, clip_m=cm
         (sg, cg, xss, yss, zss) -> carve_channels_cps!(sg, cg, xss, yss, zss, ps, r;
-                                                         wall_t=0.1, clip_sdf=cs, clip_margin=clip_m, use_gpu=false)
+                                                         wall_t=0.1, clip_sdf=cs, clip_margin=clip_m)
     end
 
     CoolingSolution(prob, Float32(d_mm / 2), n_ch, dp, h,
@@ -2098,14 +2098,13 @@ function export_stl(grid::SparseGrid, xs, ys, zs, filename::String)
 end
 
 """
-    render(sol; output, resolution, use_gpu)
+    render(sol; output, resolution, tolerance)
 
 Voxelize a `CEMSolution` and export to STL.
 """
 function render(sol::CEMSolution;
     output::String="output.stl",
     resolution::Float32=0.5f0,
-    use_gpu::Bool=true,
     tolerance::Float32=0.0f0)
     (bmin, bmax) = bbox(sol)
     sdf = geometry_sdf(sol)
@@ -2113,7 +2112,7 @@ function render(sol::CEMSolution;
     println("Volume     : $bmin → $bmax mm")
     println("Resolution : $resolution mm")
     t0 = time()
-    grid, xs, ys, zs = voxelize(sdf, bmin, bmax, resolution; use_gpu=use_gpu)
+    grid, xs, ys, zs = voxelize(sdf, bmin, bmax, resolution)
     println("Voxelization   : $(round(time()-t0, digits=2))s")
     tolerance != 0.0f0 && (grid = offset(grid, tolerance))
     t1 = time()

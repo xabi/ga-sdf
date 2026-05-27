@@ -132,7 +132,7 @@ function demo_topopt_spike(;
     bmin, bmax = bbox(topopt_sol)
     res_stl    = Float32(resolution_mm * 0.5)
 
-    grid_out, xs, ys, zs = voxelize(sdf_fn, bmin, bmax, res_stl; use_gpu=false)
+    grid_out, xs, ys, zs = voxelize(sdf_fn, bmin, bmax, res_stl)
     out_path = joinpath(OUTPUT_DIR, "topopt_spike.stl")
     export_stl(grid_out, xs, ys, zs, out_path)
     println("STL : $out_path")

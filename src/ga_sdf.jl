@@ -1251,7 +1251,10 @@ function paint_helix_walls_sparse(xs, ys, zs, all_frames::Vector{Vector{Motor}},
     grids = [SparseGrid((nx, ny, nz), xs, ys, zs; bg_value=1f0, block_size=B)
              for _ in 1:n_channels]
 
-    for (wg, frames) in zip(grids, all_frames)
+    # Channels are independent (each writes to its own grid → no race).
+    Threads.@threads for ch in 1:n_channels
+        wg     = grids[ch]
+        frames = all_frames[ch]
         for M in frames
             origin = apply_motor(M, Vec3(0f0, 0f0, 0f0))
             i0 = max(1, searchsortedfirst(xs, origin[1] - r_bound))
@@ -1261,23 +1264,19 @@ function paint_helix_walls_sparse(xs, ys, zs, all_frames::Vector{Vector{Motor}},
             k0 = max(1, searchsortedfirst(zs, origin[3] - r_bound))
             k1 = min(nz, searchsortedlast(zs,  origin[3] + r_bound))
 
-            # Iterate block-by-block intersecting the motor window
             bi_lo = (i0 - 1) ÷ B; bi_hi = (i1 - 1) ÷ B
             bj_lo = (j0 - 1) ÷ B; bj_hi = (j1 - 1) ÷ B
             bk_lo = (k0 - 1) ÷ B; bk_hi = (k1 - 1) ÷ B
 
             for bk in bk_lo:bk_hi, bj in bj_lo:bj_hi, bi in bi_lo:bi_hi
-                # Block global voxel range
                 b_i_lo = bi * B + 1; b_i_hi = min(b_i_lo + B - 1, nx)
                 b_j_lo = bj * B + 1; b_j_hi = min(b_j_lo + B - 1, ny)
                 b_k_lo = bk * B + 1; b_k_hi = min(b_k_lo + B - 1, nz)
-                # Intersection of motor window and block
                 ii_lo = max(i0, b_i_lo); ii_hi = min(i1, b_i_hi)
                 jj_lo = max(j0, b_j_lo); jj_hi = min(j1, b_j_hi)
                 kk_lo = max(k0, b_k_lo); kk_hi = min(k1, b_k_hi)
                 (ii_lo > ii_hi || jj_lo > jj_hi || kk_lo > kk_hi) && continue
 
-                # Fetch or allocate the block (one Dict op per block, not per voxel)
                 key = (bi, bj, bk)
                 blk = get(wg.blocks, key, nothing)
                 if blk === nothing
@@ -1285,7 +1284,6 @@ function paint_helix_walls_sparse(xs, ys, zs, all_frames::Vector{Vector{Motor}},
                     wg.blocks[key] = blk
                 end
 
-                # Inner loop: direct array indexing on the block
                 @inbounds for k in kk_lo:kk_hi, j in jj_lo:jj_hi, i in ii_lo:ii_hi
                     li = i - b_i_lo + 1
                     lj = j - b_j_lo + 1

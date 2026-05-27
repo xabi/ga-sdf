@@ -296,7 +296,6 @@ Full CEM pipeline: functional requirements → thermal sizing → SDF → STL.
 - `dT_lm`      : log-mean ΔT [K]                 (default 40)
 - `resolution`  : voxel step [mm]                (default 0.5)
 - `output`      : STL filename                   (default "coil.stl")
-- `use_gpu`     : GPU acceleration               (default true)
 
 **Example:**
 ```julia
@@ -310,7 +309,6 @@ function render_coil(Q_W, flow_m3s, dp_max_Pa;
                      dT_lm        = 40.0,
                      resolution   = 0.5,
                      output       = "coil.stl",
-                     use_gpu      = true,
                      tolerance_mm = 0.0)
 
     params = size_coil(Float64(Q_W), Float64(flow_m3s), Float64(dp_max_Pa);
@@ -367,7 +365,7 @@ function render_coil(Q_W, flow_m3s, dp_max_Pa;
     @printf("  Volume     : %s → %s mm\n", bmin, bmax)
     @printf("  Resolution : %.2f mm\n", resolution)
     t0 = time()
-    grid, xs, ys, zs = voxelize(fn, bmin, bmax, Float32(resolution); use_gpu=use_gpu, sparse=false)
+    grid, xs, ys, zs = voxelize(fn, bmin, bmax, Float32(resolution); sparse=false)
     tolerance_mm != 0.0 && (grid = offset(grid, Float32(tolerance_mm)))
     @printf("  Voxelization : %.2fs\n", time()-t0)
     t1 = time()

@@ -8,7 +8,7 @@
 #  Interactive use :
 #    julia> include("ga-sdf-3d.jl")
 #    julia> render("trefoil")
-#    julia> render("gyroid"; resolution=0.15, use_gpu=false)
+#    julia> render("gyroid"; resolution=0.15)
 # ============================================================
 
 using GaSdf
@@ -212,7 +212,7 @@ end
 # ─────────────────────────────────────────────────────────────
 
 """
-    run_pipeline(scene_fn, output; bbox_min, bbox_max, resolution, use_gpu)
+    run_pipeline(scene_fn, output; bbox_min, bbox_max, resolution)
 
 Full pipeline : SDF → voxels → Marching Cubes → STL.
 """
@@ -222,13 +222,12 @@ function run_pipeline(
     bbox_min::Vec3      = Vec3(-15f0, -15f0, -15f0),
     bbox_max::Vec3      = Vec3( 15f0,  15f0,  15f0),
     resolution::Float32 = 0.5f0,
-    use_gpu::Bool       = true
 )
     println("\n=== SDF + GA R³ → STL Pipeline ===")
     println("Volume     : $bbox_min → $bbox_max mm")
     println("Resolution : $resolution mm")
     t0 = time()
-    grid, xs, ys, zs = voxelize(scene_fn, bbox_min, bbox_max, resolution; use_gpu=use_gpu)
+    grid, xs, ys, zs = voxelize(scene_fn, bbox_min, bbox_max, resolution)
     println("Voxelization   : $(round(time()-t0, digits=2))s")
     t1 = time()
     export_stl(grid, xs, ys, zs, output)
@@ -266,19 +265,18 @@ const SCENES = Dict(
 )
 
 """
-    render(scene; resolution, output, use_gpu)
+    render(scene; resolution, output)
 
 Available scenes : $(join(sort(collect(keys(SCENES))), ", "))
 
   render("trefoil")
   render("gyroid";  resolution=0.15)
-  render("rings";   output="rings.stl", use_gpu=false)
+  render("rings";   output="rings.stl")
 """
 function render(scene::String = "trefoil";
                 resolution::Real = 0.25,
-                output::String   = "output.stl",
-                use_gpu::Bool    = true)
+                output::String   = "output.stl")
     haskey(SCENES, scene) || error("Unknown scene \"$scene\". Available: $(join(sort(collect(keys(SCENES))), ", "))")
     fn, bmin, bmax = SCENES[scene]
-    run_pipeline(fn, output; bbox_min=bmin, bbox_max=bmax, resolution=Float32(resolution), use_gpu=use_gpu)
+    run_pipeline(fn, output; bbox_min=bmin, bbox_max=bmax, resolution=Float32(resolution))
 end
