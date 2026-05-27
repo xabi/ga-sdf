@@ -93,6 +93,7 @@ export HAS_CUDA, HAS_METAL, GPU_BACKEND, gpu_info
 
 # Sparse voxel storage
 export SparseGrid, densify, sparsify, active_blocks, n_active, occupancy, memory_bytes
+export sparse_min!, sparse_erase_where_negative!
 
 # GA primitives
 export hodge_dual, make_rotor, make_rotor_from_axis, rotor_reverse, apply_rotor

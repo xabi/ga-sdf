@@ -461,56 +461,89 @@ function demo_junction_helix_all(;
         Q_chamber_m3s   = 2e-3,
         Q_spike_m3s     = 1e-3,
         dp_max_Pa       = 20_000.0,
-        truncation      = 0.4)
+        truncation      = 0.4,
+        output_prefix   = "junction_helix_all")
 
-    # 1. Chamber helix (computes z_fond which the spike needs as h_base)
-    ch_sol, _, _ = demo_junction_chamber_helix(;
-        F_N=F_N, p_c=p_c, dome_shape=dome_shape, L_star=L_star,
-        resolution=resolution, Q_flow_m3s=Q_chamber_m3s, dp_max_Pa=dp_max_Pa)
-
-    # 2. Spike helix — anchored to chamber's z_fond
-    # demo_junction_spike_helix expects a ChamberSolution but ChamberHelixCoolingSolution
-    # exposes physics(...).z_fond_mm the same way, so we use a duck-typed variant inline.
     res = Float32(resolution)
-    h_base = Float64(physics(ch_sol).z_fond_mm)
-    sp_sol = solve(HelixCoolingProblem(F_N, p_c, h_base;
+    mkpath(OUTPUT_DIR)
+
+    # ── 1. Solve chamber + its manifolds ─────────────────────────────────────
+    ch_sol = solve(ChamberHelixCoolingProblem(Float64(F_N), Float64(p_c);
         fluid       = RP1,
-        Q_flow_m3s  = Q_spike_m3s,
+        Q_flow_m3s  = Q_chamber_m3s,
         dp_max_Pa   = dp_max_Pa,
-        truncation  = truncation,
+        dome_shape  = dome_shape,
+        L_star      = L_star,
         resolution  = res))
 
+    R_cowl_t = Float32(ch_sol.params.R_throat_mm)
+    ch_wall_t = Float32(ch_sol.params.wall_t_mm)
+    R_trunk  = R_cowl_t + ch_wall_t + 12f0
+    z_trunk  = Float32(ch_sol.params.z_throat_mm) - 4f0
+    ch_trunk_pt = Vec3(R_trunk, 0f0, z_trunk)
+    dp_mani = 200_000.0
+    pipe_w  = 0.3
+
+    ch_mani_in  = solve(ManifoldProblem(:distribute, Q_chamber_m3s, ch_trunk_pt, ch_sol;
+                          topology=:annular, dp_max_Pa=dp_mani, pipe_wall_t=pipe_w,
+                          trunk_exit=ch_trunk_pt, trunk_exit_dir=Vec3(1f0, 0f0, 0f0)))
+    r_coax_ch   = ch_mani_in.pipe_radius_mm + Float32(pipe_w)
+    ch_mani_out = solve(ManifoldProblem(:collect, Q_chamber_m3s, ch_trunk_pt, ch_sol;
+                          topology=:annular, dp_max_Pa=dp_mani, pipe_wall_t=pipe_w,
+                          upstream=ch_mani_in, coaxial_inner_r=Float64(r_coax_ch),
+                          trunk_exit=ch_trunk_pt, trunk_exit_dir=Vec3(1f0, 0f0, 0f0)))
+    ch_manifolds = ManifoldSolution[ch_mani_in, ch_mani_out]
+
+    # ── 2. Solve spike + its manifolds (depends on chamber z_fond) ──────────
+    h_base = Float64(physics(ch_sol).z_fond_mm)
+    sp_sol = solve(HelixCoolingProblem(F_N, p_c, h_base;
+        fluid=RP1, Q_flow_m3s=Q_spike_m3s, dp_max_Pa=dp_max_Pa,
+        truncation=truncation, resolution=res))
+
     z_hi     = Float32(sp_sol.params.h_base_mm)
-    trunk_pt = Vec3(0f0, 0f0, z_hi + 30f0)
-    dp_mani  = 200_000.0
-    pipe_w   = 0.3
+    sp_trunk_pt = Vec3(0f0, 0f0, z_hi + 30f0)
+    sp_mani_in  = solve(ManifoldProblem(:distribute, Q_spike_m3s, sp_trunk_pt, sp_sol;
+                          topology=:annular, dp_max_Pa=dp_mani, pipe_wall_t=pipe_w,
+                          trunk_exit=sp_trunk_pt, trunk_exit_dir=Vec3(0f0, 0f0, 1f0)))
+    r_coax_sp   = sp_mani_in.pipe_radius_mm + Float32(pipe_w)
+    sp_mani_out = solve(ManifoldProblem(:collect, Q_spike_m3s, sp_trunk_pt, sp_sol;
+                          topology=:annular, dp_max_Pa=dp_mani, pipe_wall_t=pipe_w,
+                          upstream=sp_mani_in, coaxial_inner_r=Float64(r_coax_sp),
+                          trunk_exit=sp_trunk_pt, trunk_exit_dir=Vec3(0f0, 0f0, 1f0)))
+    sp_manifolds = ManifoldSolution[sp_mani_in, sp_mani_out]
 
-    mani_in  = solve(ManifoldProblem(:distribute, Q_spike_m3s, trunk_pt, sp_sol;
-                      topology=:annular, dp_max_Pa=dp_mani, pipe_wall_t=pipe_w,
-                      trunk_exit=trunk_pt,
-                      trunk_exit_dir=Vec3(0f0, 0f0, 1f0)))
-    r_coax   = mani_in.pipe_radius_mm + Float32(pipe_w)
-    mani_out = solve(ManifoldProblem(:collect, Q_spike_m3s, trunk_pt, sp_sol;
-                      topology=:annular, dp_max_Pa=dp_mani, pipe_wall_t=pipe_w,
-                      upstream=mani_in,
-                      coaxial_inner_r=Float64(r_coax),
-                      trunk_exit=trunk_pt,
-                      trunk_exit_dir=Vec3(0f0, 0f0, 1f0)))
+    # ── 3. Compute union bbox (chamber + spike + all manifolds) ──────────────
+    function _expand(bmin, bmax, b1, b2)
+        Vec3(min(bmin[1], b1[1]), min(bmin[2], b1[2]), min(bmin[3], b1[3])),
+        Vec3(max(bmax[1], b2[1]), max(bmax[2], b2[2]), max(bmax[3], b2[3]))
+    end
+    ubmin, ubmax = bbox(ch_sol)
+    for m in ch_manifolds; (b1, b2) = bbox(m); ubmin, ubmax = _expand(ubmin, ubmax, b1, b2); end
+    let (b1, b2) = bbox(sp_sol); ubmin, ubmax = _expand(ubmin, ubmax, b1, b2); end
+    for m in sp_manifolds; (b1, b2) = bbox(m); ubmin, ubmax = _expand(ubmin, ubmax, b1, b2); end
+    println("\nUnion bbox: $(ubmin) → $(ubmax)")
 
-    sp_manifolds = ManifoldSolution[mani_in, mani_out]
-    sp_prefix    = "junction_spike_helix"
+    # ── 4. Render both on the SAME union bbox (sparse, grids share dims) ────
+    result_ch = render_all(ch_sol; prefix="junction_chamber_helix", resolution=res,
+                            output_dir=OUTPUT_DIR, carved_manifolds=ch_manifolds,
+                            bbox_override=(ubmin, ubmax))
+    result_sp = render_all(sp_sol; prefix="junction_spike_helix", resolution=res,
+                            output_dir=OUTPUT_DIR, carved_manifolds=sp_manifolds,
+                            bbox_override=(ubmin, ubmax))
 
-    result_sp = render_all(sp_sol; prefix=sp_prefix, resolution=res,
-                            output_dir=OUTPUT_DIR, carved_manifolds=sp_manifolds)
-    save_voxel_grid(joinpath(OUTPUT_DIR, "$(sp_prefix)_solid.jls"),         result_sp.solid_grid, result_sp.xs, result_sp.ys, result_sp.zs)
-    save_voxel_grid(joinpath(OUTPUT_DIR, "$(sp_prefix)_channels.jls"),      result_sp.ch_grid,    result_sp.xs, result_sp.ys, result_sp.zs)
-    save_voxel_grid(joinpath(OUTPUT_DIR, "$(sp_prefix)_channels_only.jls"), fill(1f0, size(result_sp.solid_grid)), result_sp.xs, result_sp.ys, result_sp.zs)
+    # ── 5. Sparse merge: min-fuse chamber and spike (in place into chamber) ──
+    println("\nMerge sparse — chamber+spike → solid+channels")
+    sparse_min!(result_ch.solid_grid, result_sp.solid_grid)
+    sparse_min!(result_ch.ch_grid,    result_sp.ch_grid)
+    println("Merged solid: $(round(memory_bytes(result_ch.solid_grid)/1024^2, digits=1)) MB  " *
+            "ch: $(round(memory_bytes(result_ch.ch_grid)/1024^2, digits=1)) MB")
 
-    # 3. Assemble
-    demo_junction_assemble(;
-        spike_prefix   = sp_prefix,
-        chamber_prefix = "junction_chamber_helix",
-        output_prefix  = "junction_helix_all")
+    # ── 6. Export final STLs ─────────────────────────────────────────────────
+    solid_path = joinpath(OUTPUT_DIR, "$(output_prefix)_solid.stl")
+    ch_path    = joinpath(OUTPUT_DIR, "$(output_prefix)_channels.stl")
+    println("\nExport STL assemblé...")
+    export_stl(result_ch.solid_grid, result_ch.xs, result_ch.ys, result_ch.zs, solid_path)
+    export_stl(result_ch.ch_grid,    result_ch.xs, result_ch.ys, result_ch.zs, ch_path)
 end
 
 # ============================================================

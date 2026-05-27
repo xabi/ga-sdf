@@ -422,17 +422,22 @@ function render_all(sol::ChamberHelixCoolingSolution;
     prefix="chamber_helix",
     resolution::Float32=sol.problem.resolution,
     output_dir="output",
-    carved_manifolds::Vector{ManifoldSolution}=ManifoldSolution[])
+    carved_manifolds::Vector{ManifoldSolution}=ManifoldSolution[],
+    bbox_override::Union{Nothing,Tuple{Vec3,Vec3}}=nothing)
 
     mkpath(output_dir)
     solid_path = joinpath(output_dir, "$(prefix)_solid.stl")
     ch_path    = joinpath(output_dir, "$(prefix)_channels.stl")
 
-    bmin, bmax = bbox(sol)
-    for m in carved_manifolds
-        mb1, mb2 = bbox(m)
-        bmin = Vec3(min(bmin[1], mb1[1]), min(bmin[2], mb1[2]), min(bmin[3], mb1[3]))
-        bmax = Vec3(max(bmax[1], mb2[1]), max(bmax[2], mb2[2]), max(bmax[3], mb2[3]))
+    if bbox_override !== nothing
+        bmin, bmax = bbox_override
+    else
+        bmin, bmax = bbox(sol)
+        for m in carved_manifolds
+            mb1, mb2 = bbox(m)
+            bmin = Vec3(min(bmin[1], mb1[1]), min(bmin[2], mb1[2]), min(bmin[3], mb1[3]))
+            bmax = Vec3(max(bmax[1], mb2[1]), max(bmax[2], mb2[2]), max(bmax[3], mb2[3]))
+        end
     end
 
     println("\n=== render ChamberHelixCoolingSolution → $output_dir/$prefix ===")

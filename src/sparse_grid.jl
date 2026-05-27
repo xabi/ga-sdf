@@ -219,3 +219,98 @@ function sparsify(arr::Array{Float32,3}, xs, ys, zs;
     end
     g
 end
+
+# ── Block-wise merge ─────────────────────────────────────────────────────────
+
+"""
+    sparse_min!(dst::SparseGrid, src::SparseGrid)
+
+In-place element-wise min: `dst[i,j,k] = min(dst[i,j,k], src[i,j,k])`.
+Requires both grids to share dims and block_size. Iterates blocks of `src`:
+allocates dst blocks where src is active but dst is not. bg_blocks are
+honoured for the unallocated side.
+"""
+function sparse_min!(dst::SparseGrid, src::SparseGrid)
+    dst.dims == src.dims || error("sparse_min! dim mismatch: $(dst.dims) vs $(src.dims)")
+    dst.block_size == src.block_size || error("sparse_min! block_size mismatch")
+    B = dst.block_size
+
+    # Visit every block touched by src (both active and bg_blocks).
+    keys_seen = Set{NTuple{3,Int}}()
+    for key in keys(src.blocks); push!(keys_seen, key); end
+    for key in keys(src.bg_blocks); push!(keys_seen, key); end
+
+    for key in keys_seen
+        src_blk = get(src.blocks, key, nothing)
+        src_bg  = get(src.bg_blocks, key, src.bg_value)
+        dst_blk = get(dst.blocks, key, nothing)
+        dst_bg  = get(dst.bg_blocks, key, dst.bg_value)
+
+        if src_blk === nothing
+            # src is uniform src_bg at this block — only update dst if src_bg < dst's value somewhere.
+            if dst_blk === nothing
+                # Both uniform: take min of bg values; only store if it changes dst.
+                new_bg = min(dst_bg, src_bg)
+                new_bg < dst_bg && (dst.bg_blocks[key] = new_bg)
+            else
+                # dst has data, src uniform: per-voxel min with the constant.
+                @inbounds for i in eachindex(dst_blk)
+                    v = dst_blk[i]
+                    if src_bg < v
+                        dst_blk[i] = src_bg
+                    end
+                end
+            end
+        else
+            # src has data.
+            if dst_blk === nothing
+                # Allocate dst block initialized to dst_bg, then take min with src.
+                new_blk = fill(dst_bg, B, B, B)
+                @inbounds for i in eachindex(new_blk)
+                    new_blk[i] = min(new_blk[i], src_blk[i])
+                end
+                dst.blocks[key] = new_blk
+            else
+                @inbounds for i in eachindex(dst_blk)
+                    v = src_blk[i]
+                    if v < dst_blk[i]
+                        dst_blk[i] = v
+                    end
+                end
+            end
+        end
+    end
+    dst
+end
+
+"""
+    sparse_erase_where_negative!(dst::SparseGrid, mask::SparseGrid, fill_val::Real)
+
+For each voxel of `mask` whose value is < 0, set `dst[i,j,k] = fill_val`.
+Used to "punch out" channel paths from a solid grid during assembly.
+"""
+function sparse_erase_where_negative!(dst::SparseGrid, mask::SparseGrid, fill_val::Real)
+    dst.dims == mask.dims || error("sparse_erase_where_negative! dim mismatch")
+    dst.block_size == mask.block_size || error("block_size mismatch")
+    fv = Float32(fill_val)
+
+    for (key, mblk) in mask.blocks
+        # Skip blocks that have no negative voxel
+        any_neg = false
+        @inbounds for v in mblk
+            if v < 0f0; any_neg = true; break; end
+        end
+        any_neg || continue
+
+        dst_blk = get(dst.blocks, key, nothing)
+        if dst_blk === nothing
+            # Need to materialise dst block at its current bg, then punch.
+            dst_blk = fill(get(dst.bg_blocks, key, dst.bg_value), dst.block_size, dst.block_size, dst.block_size)
+            dst.blocks[key] = dst_blk
+        end
+        @inbounds for i in eachindex(mblk)
+            mblk[i] < 0f0 && (dst_blk[i] = fv)
+        end
+    end
+    dst
+end
