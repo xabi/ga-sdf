@@ -459,11 +459,12 @@ function render_all(sol::HelixCoolingSolution;
     resolution::Float32=sol.problem.resolution,
     output_dir="output",
     carved_manifolds::Vector{ManifoldSolution}=ManifoldSolution[],
-    bbox_override::Union{Nothing,Tuple{Vec3,Vec3}}=nothing)
+    bbox_override::Union{Nothing,Tuple{Vec3,Vec3}}=nothing,
+    formats=(:vtk,))
 
     mkpath(output_dir)
-    solid_path = joinpath(output_dir, "$(prefix)_solid.stl")
-    ch_path    = joinpath(output_dir, "$(prefix)_channels.stl")
+    solid_path = joinpath(output_dir, "$(prefix)_solid")
+    ch_path    = joinpath(output_dir, "$(prefix)_channels")
 
     prob = sol.problem
     if bbox_override !== nothing
@@ -605,8 +606,8 @@ function render_all(sol::HelixCoolingSolution;
 
     println("Final          : solid $(round(memory_bytes(solid_grid)/1024^2, digits=1)) MB  ch $(round(memory_bytes(ch_grid)/1024^2, digits=1)) MB  (dense=$(round(nx*ny*nz*4/1024^2, digits=1)) MB each)")
 
-    export_stl(solid_grid, xs, ys, zs, solid_path)
-    export_stl(ch_grid,    xs, ys, zs, ch_path)
+    export_mesh(solid_grid, xs, ys, zs, solid_path; formats=formats)
+    export_mesh(ch_grid,    xs, ys, zs, ch_path;    formats=formats)
 
     return (sol=sol, solid_grid=solid_grid, ch_grid=ch_grid, xs=xs, ys=ys, zs=zs)
 end

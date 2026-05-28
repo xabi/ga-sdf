@@ -1,8 +1,8 @@
 # This file is machine-generated - editing it directly is not advised
 
-julia_version = "1.12.5"
+julia_version = "1.12.6"
 manifest_format = "2.0"
-project_hash = "dd4a4dfe4d5ed6dc46493749ccd80a603cae31ae"
+project_hash = "46b31d0dc4cd45d04e505cf0603655b962f8fc96"
 
 [[deps.ADTypes]]
 git-tree-sha1 = "bbc22a9a08a0ef6460041086d8a7b27940ed4ffd"
@@ -564,7 +564,7 @@ uuid = "096a3bc2-3ced-46d0-87f4-dd12716f4bfc"
 version = "0.3.0"
 
 [[deps.GaSdf]]
-deps = ["AlgebraicMultigrid", "BenchmarkTools", "CUDA", "Ferrite", "FileIO", "GeometryBasics", "Ipopt", "JuMP", "LanguageServer", "LinearAlgebra", "LinearSolve", "MeshIO", "Meshing", "Metal", "Preconditioners", "Printf", "Random", "Revise", "SparseArrays", "StaticArrays", "Statistics"]
+deps = ["AlgebraicMultigrid", "BenchmarkTools", "CUDA", "Ferrite", "FileIO", "GeometryBasics", "Ipopt", "JuMP", "LanguageServer", "LinearAlgebra", "LinearSolve", "MeshIO", "Meshing", "Metal", "Preconditioners", "Printf", "Random", "Revise", "SparseArrays", "StaticArrays", "Statistics", "WriteVTK"]
 path = "."
 uuid = "00754fff-64be-4ca6-8037-da085f949a5c"
 version = "0.1.0"

@@ -462,6 +462,8 @@ function demo_junction_helix_all(;
         Q_spike_m3s     = 1e-3,
         dp_max_Pa       = 20_000.0,
         truncation      = 0.4,
+        dome_uturn_r_min_mm = 0.0,   # >0 = chamber helix ends earlier (larger U-turn radius near dome)
+        formats         = (:vtk,),   # final output formats — (:vtk,), (:stl,), or (:stl, :vtk)
         output_prefix   = "junction_helix_all")
 
     res = Float32(resolution)
@@ -474,6 +476,7 @@ function demo_junction_helix_all(;
         dp_max_Pa   = dp_max_Pa,
         dome_shape  = dome_shape,
         L_star      = L_star,
+        dome_uturn_r_min_mm = dome_uturn_r_min_mm,
         resolution  = res))
 
     R_cowl_t = Float32(ch_sol.params.R_throat_mm)
@@ -524,12 +527,13 @@ function demo_junction_helix_all(;
     println("\nUnion bbox: $(ubmin) → $(ubmax)")
 
     # ── 4. Render both on the SAME union bbox (sparse, grids share dims) ────
+    # Intermediates: skip disk writes (formats=()), we only need the grids.
     result_ch = render_all(ch_sol; prefix="junction_chamber_helix", resolution=res,
                             output_dir=OUTPUT_DIR, carved_manifolds=ch_manifolds,
-                            bbox_override=(ubmin, ubmax))
+                            bbox_override=(ubmin, ubmax), formats=())
     result_sp = render_all(sp_sol; prefix="junction_spike_helix", resolution=res,
                             output_dir=OUTPUT_DIR, carved_manifolds=sp_manifolds,
-                            bbox_override=(ubmin, ubmax))
+                            bbox_override=(ubmin, ubmax), formats=())
 
     # ── 5. Sparse merge: min-fuse chamber and spike (in place into chamber) ──
     println("\nMerge sparse — chamber+spike → solid+channels")
@@ -538,12 +542,12 @@ function demo_junction_helix_all(;
     println("Merged solid: $(round(memory_bytes(result_ch.solid_grid)/1024^2, digits=1)) MB  " *
             "ch: $(round(memory_bytes(result_ch.ch_grid)/1024^2, digits=1)) MB")
 
-    # ── 6. Export final STLs ─────────────────────────────────────────────────
-    solid_path = joinpath(OUTPUT_DIR, "$(output_prefix)_solid.stl")
-    ch_path    = joinpath(OUTPUT_DIR, "$(output_prefix)_channels.stl")
-    println("\nExport STL assemblé...")
-    export_stl(result_ch.solid_grid, result_ch.xs, result_ch.ys, result_ch.zs, solid_path)
-    export_stl(result_ch.ch_grid,    result_ch.xs, result_ch.ys, result_ch.zs, ch_path)
+    # ── 6. Export final mesh (format(s) per `formats` kwarg) ────────────────
+    solid_path = joinpath(OUTPUT_DIR, "$(output_prefix)_solid")
+    ch_path    = joinpath(OUTPUT_DIR, "$(output_prefix)_channels")
+    println("\nExport assemblé ($(join(formats, ", ")))...")
+    export_mesh(result_ch.solid_grid, result_ch.xs, result_ch.ys, result_ch.zs, solid_path; formats=formats)
+    export_mesh(result_ch.ch_grid,    result_ch.xs, result_ch.ys, result_ch.zs, ch_path;    formats=formats)
 end
 
 # ============================================================
@@ -612,6 +616,8 @@ function demo_chamber_helix(;
         dp_max_Pa      = 20_000.0,
         T_cool_in_K    = 300.0,
         gap_max_mm     = 10.0,
+        dome_uturn_r_min_mm = 0.0,   # >0 = helix ends earlier (larger U-turn radius near dome)
+        formats        = (:vtk,),
         resolution     = 0.3)
 
     sol = solve(ChamberHelixCoolingProblem(Float64(F_N), Float64(p_c);
@@ -622,11 +628,12 @@ function demo_chamber_helix(;
         dome_shape  = dome_shape,
         L_star      = L_star,
         gap_max_mm  = gap_max_mm,
+        dome_uturn_r_min_mm = dome_uturn_r_min_mm,
         resolution  = Float32(resolution)))
 
     mkpath(OUTPUT_DIR)
     render_all(sol; prefix="chamber_helix", resolution=Float32(resolution),
-               output_dir=OUTPUT_DIR)
+               output_dir=OUTPUT_DIR, formats=formats)
     return sol
 end
 

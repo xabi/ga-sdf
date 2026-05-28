@@ -2003,14 +2003,61 @@ end
 # RENDERING
 # ─────────────────────────────────────────────────────────────
 
-function export_stl(grid, xs, ys, zs, filename::String)
+# ── Mesh extraction (shared by STL / VTK writers) ─────────────
+# Returns (verts::Vector{Point3f}, tris::Vector{TriangleFace{Int}}).
+_grid_to_mesh(grid::SparseGrid, xs, ys, zs) = _isosurface_sparse(grid; iso=0f0)
+function _grid_to_mesh(grid, xs, ys, zs)
     verts, tris = isosurface(grid, MarchingCubes(iso=0.0f0), xs, ys, zs)
-    mesh = GeometryBasics.Mesh(
-        [Point3f(v...) for v in verts],
-        [TriangleFace{Int}(t...) for t in tris]
-    )
+    ([Point3f(v...) for v in verts], [TriangleFace{Int}(t...) for t in tris])
+end
+
+# ── Format writers ────────────────────────────────────────────
+function _write_stl(verts, tris, filename::String)
+    mesh = GeometryBasics.Mesh(verts, tris)
     save(filename, mesh)
-    println("STL : $filename  ($(length(coordinates(mesh))) vertices, $(length(faces(mesh))) faces)")
+    println("STL : $filename  ($(length(verts)) vertices, $(length(tris)) faces)")
+end
+
+# VTK UnstructuredGrid (.vtu): indexed vertices + zlib compression, ParaView-native.
+function _write_vtk(verts, tris, filename::String)
+    npts = length(verts)
+    pts  = Matrix{Float32}(undef, 3, npts)
+    @inbounds for (i, v) in enumerate(verts)
+        pts[1, i] = v[1]; pts[2, i] = v[2]; pts[3, i] = v[3]
+    end
+    cells = [MeshCell(VTKCellTypes.VTK_TRIANGLE, (Int(t[1]), Int(t[2]), Int(t[3]))) for t in tris]
+    base  = endswith(filename, ".vtu") ? filename[1:end-4] : filename
+    vtk_grid(base, pts, cells) do vtk
+    end
+    println("VTK : $base.vtu  ($npts vertices, $(length(cells)) faces)")
+end
+
+"""
+    export_mesh(grid, xs, ys, zs, path_base; formats=(:vtk,))
+
+Marching-cubes once, then write each requested format.
+`path_base` has no extension; writers append `.stl` / `.vtu`.
+`formats` ⊆ (:stl, :vtk).
+"""
+function export_mesh(grid, xs, ys, zs, path_base::String; formats=(:vtk,))
+    verts, tris = _grid_to_mesh(grid, xs, ys, zs)
+    grid isa SparseGrid &&
+        println("  [sparse MC: $(n_active(grid)) blocks]")
+    (:stl in formats) && _write_stl(verts, tris, path_base * ".stl")
+    (:vtk in formats) && _write_vtk(verts, tris, path_base * ".vtu")
+    nothing
+end
+
+# Back-compat: export_stl(grid, xs, ys, zs, "file.stl")
+function export_stl(grid, xs, ys, zs, filename::String)
+    verts, tris = _grid_to_mesh(grid, xs, ys, zs)
+    _write_stl(verts, tris, filename)
+end
+
+# Convenience: export_vtk(grid, xs, ys, zs, "file.vtu")
+function export_vtk(grid, xs, ys, zs, filename::String)
+    verts, tris = _grid_to_mesh(grid, xs, ys, zs)
+    _write_vtk(verts, tris, filename)
 end
 
 # ── Sparse marching cubes ─────────────────────────────────────
@@ -2087,14 +2134,6 @@ function _isosurface_sparse(g::SparseGrid; iso::Float32 = 0f0)
         vo += nv; to += nt
     end
     all_verts, all_tris
-end
-
-# SparseGrid path: native block-by-block MC. No full densification.
-function export_stl(grid::SparseGrid, xs, ys, zs, filename::String)
-    verts, tris = _isosurface_sparse(grid; iso=0f0)
-    mesh = GeometryBasics.Mesh(verts, tris)
-    save(filename, mesh)
-    println("STL : $filename  ($(length(coordinates(mesh))) vertices, $(length(faces(mesh))) faces) [sparse MC: $(n_active(grid)) blocks]")
 end
 
 """

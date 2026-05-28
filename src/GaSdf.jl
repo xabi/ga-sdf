@@ -15,6 +15,7 @@ using Meshing
 using GeometryBasics
 using FileIO
 using MeshIO
+using WriteVTK
 
 # ── GPU — conditional loading ─────────────────────────────────
 const HAS_CUDA = try
@@ -174,7 +175,7 @@ export port_positions, port_exits, channel_radius
 export remaining_solid, base_solid, physics
 export covered_ports, solve, render, render_all
 export voxelize_scene
-export apply_infill!, export_stl
+export apply_infill!, export_stl, export_vtk, export_mesh
 
 # CEM presets
 export WATER_60C, LOX, RP1, LH2
