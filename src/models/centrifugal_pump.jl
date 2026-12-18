@@ -75,7 +75,7 @@ function CentrifugalPumpSpec(;
         n_splitters      = 7,
         n_inducer_blades = 3,
         β2_deg           = 25.0,
-        blade_t_mm       = 1.2,
+        blade_t_mm       = 1.8,
         clearance_mm     = 1.0,         # clean voxel/DFM clearance (scale down for CNC finish)
         casing_t_mm      = 3.0,
         σ_y_Pa           = 900e6,       # Inconel 718
@@ -379,98 +379,102 @@ function build_centrifugal_pump(s::CentrifugalPumpSizing;
         t_shd + (z_imp_front - t_shd) * (1f0 - u)^2.4f0
     end
 
-    # (1a) Hub disk + nose cone + rear keyed motor shaft
-    function rotor_core_sdf(pt::Vec3)
+    # (1a) Solid continuous rotor SDF: hub disk + nose cone + keyed motor shaft +
+    #      filleted 7+7 backward-curved blades + filleted 3-blade helical inducer!
+    #      All blades have exact perpendicular thickness tapering from thick root
+    #      (1.45× blade_t) at the hub/shroud to 0.90× blade_t at the outer tip.
+    wrap_rad  = Float32(deg2rad(s.blade_wrap_deg))
+    n_main    = p.n_blades
+    n_split   = p.n_splitters
+    n_ind     = p.n_inducer_blades
+    ind_kz    = Float32(2π * s.inducer_turns / s.L_inducer_mm)
+    t_root    = 1.45f0 * t_bld
+    t_tip     = 0.90f0 * t_bld
+    r_split_0 = 0.50f0 * (R_eye + R_tip)
+    inv_dr_hub = 1f0 / max(R_tip - R_hub, 1f0)
+
+    # Exact periodic angular distance Δθ ∈ [-π/N, +π/N]
+    @inline function _wrap_dtheta(dθ::Float32, N::Int)
+        period = Float32(2π) / Float32(N)
+        mod(dθ + 0.5f0 * period, period) - 0.5f0 * period
+    end
+
+    @inline function _impeller_blade_family_sdf(r::Float32, θ::Float32, z::Float32,
+                                                r_start::Float32, N::Int, θ_phase::Float32)
+        u = clamp((r - R_hub) * inv_dr_hub, 0f0, 1f0)
+        θ_cam = θ_phase - wrap_rad * u^1.15f0
+        dθ_dr = -1.15f0 * wrap_rad * (max(u, 1f-4)^0.15f0) * inv_dr_hub
+        # Exact normal projection cos(ψ) so blade thickness is true Euclidean perpendicular
+        cos_lean = 1f0 / sqrt(1f0 + (r * dθ_dr)^2)
+        d_sheet  = abs(_wrap_dtheta(θ - θ_cam, N)) * r * cos_lean
+
+        zh = imp_hub_z(r)
+        zf = imp_front_z(r)
+        # Taper thickness from thick root at back shroud (z≈zh) to leaner tip (z≈zf)
+        fz = clamp((z - zh) / max(zf - zh, 0.5f0), 0f0, 1f0)
+        th_half = 0.5f0 * (t_root * (1f0 - fz) + t_tip * fz)
+
+        # Clip cleanly radially and axially
+        d_r = max(r_start - r, r - R_tip)
+        d_z = max((zh - 1.2f0) - z, z - zf)
+        max(d_sheet - th_half, max(d_r, d_z))
+    end
+
+    @inline function _inducer_blades_sdf(r::Float32, θ::Float32, z::Float32)
+        θ_ind = ind_kz * (z - z_ind_lo)
+        cos_hel = 1f0 / sqrt(1f0 + (r * ind_kz)^2)
+        d_sheet = abs(_wrap_dtheta(θ - θ_ind, n_ind)) * r * cos_hel
+
+        # Taper from thick root at central hub (r≈R_hub) to leaner tip (r≈R_eye)
+        fr = clamp((r - R_hub) / max(R_eye - R_hub, 1f0), 0f0, 1f0)
+        th_half = 0.5f0 * (t_root * (1f0 - fr) + t_tip * fr)
+
+        d_r = max((R_hub - 0.8f0) - r, r - R_eye)
+        d_z = max(z_ind_lo - z, z - z_ind_hi)
+        max(d_sheet - th_half, max(d_r, d_z))
+    end
+
+    function rotor_sdf(pt::Vec3)
         x, y, z = pt[1], pt[2], pt[3]
         r = sqrt(x * x + y * y)
+        θ = atan(y, x)
 
         # Back shroud disk + curved meridional hub
         zh = imp_hub_z(r)
         d_disk = max(r - R_tip, max(-z, z - zh))
 
-        # Inducer central hub cylinder + rounded nose cone up to z_ind_hi + 4 mm
+        # Inducer central hub cylinder + rounded nose cone
         d_ind_hub = max(r - R_hub, max(t_shd - z, z - z_ind_hi))
         d_nose    = norm(pt - Vec3(0f0, 0f0, z_ind_hi)) - R_hub
 
-        # Rear electric motor drive shaft (z ∈ [z_shaft_end, 0]) with D-flat keyway on +X!
+        # Rear electric motor drive shaft (z ∈ [z_shaft_end, 0]) with D-flat keyway on +X
         d_shaft_cyl = max(r - r_sh, max(z_shaft_end - z, z - 0.5f0))
         d_dflat     = (z < z_back_wall_out - 2f0) ? (x - 0.80f0 * r_sh) : -10f0
         d_shaft     = max(d_shaft_cyl, d_dflat)
 
-        min(min(d_disk, min(d_ind_hub, d_nose)), d_shaft)
-    end
-    impeller_grid = voxelize_on(rotor_core_sdf, dom; verbose=false)
+        d_core = min(min(d_disk, min(d_ind_hub, d_nose)), d_shaft)
 
-    # (1b) 7 Main + 7 Splitter Backward-Curved Impeller Blades via PGA `radial_copies` + `Lattice`
-    # Logarithmic-spiral backward-swept blades (curving opposite to +θ rotation)
-    blade_lat = Lattice()
-    r_blade_half = 0.5f0 * t_bld
-    wrap_rad = Float32(deg2rad(s.blade_wrap_deg))
-
-    function add_blade_family!(r_start::Float32, n_count::Int, θ_phase::Float32)
-        n_r = 28
-        n_z_layers = 5
-        rs = range(r_start, R_tip - r_blade_half; length=n_r)
-        for iz in 0:(n_z_layers - 1)
-            fz = Float32(iz) / Float32(n_z_layers - 1)
-            ref_pts = Vector{Vec3}(undef, n_r)
-            for (ir, r) in enumerate(rs)
-                u = (r - R_hub) / max(R_tip - R_hub, 1f0)
-                θ = θ_phase - wrap_rad * u^1.15f0   # backward-curved spiral
-                z_lo = imp_hub_z(r) - 0.5f0
-                z_hi = imp_front_z(r) - r_blade_half
-                z    = z_lo * (1f0 - fz) + z_hi * fz
-                ref_pts[ir] = Vec3(r * cos(θ), r * sin(θ), z)
-            end
-            # Replicate blade N times around Z via PGA `radial_copies`
-            all_lines = [Vector{Vec3}(undef, n_r) for _ in 1:n_count]
-            for (ir, pt) in enumerate(ref_pts)
-                copies = radial_copies(pt, n_count - 1, z_axis...)
-                for c in 1:n_count
-                    all_lines[c][ir] = copies[c]
-                end
-            end
-            for c in 1:n_count
-                add_polyline!(blade_lat, all_lines[c], r_blade_half, r_blade_half; round_caps=true)
-            end
+        # Solid backward-curved main + splitter blades fused with 1.4 mm root fillets
+        d_bld = _impeller_blade_family_sdf(r, θ, z, R_hub - 0.5f0, n_main, 0f0)
+        if n_split > 0
+            d_spl = _impeller_blade_family_sdf(r, θ, z, r_split_0, n_split, Float32(π / n_main))
+            d_bld = min(d_bld, d_spl)
         end
+        d_rot = _smin(d_core, d_bld, 1.4f0)
+
+        # Solid 3-blade helical inducer fused with 1.4 mm hub root fillets
+        d_ind = _inducer_blades_sdf(r, θ, z)
+        d_rot = _smin(d_rot, d_ind, 1.4f0)
+
+        # Strict outer envelope clip so fillets never encroach on running clearance
+        zf_lim = imp_front_z(min(r, R_tip))
+        d_env_imp = max(r - R_tip, max(-z, z - zf_lim))
+        d_env_ind = max(r - R_eye, max(z_imp_front - 1f0 - z, z - (z_ind_hi + R_hub)))
+        d_env_sh  = max(r - r_sh,  max(z_shaft_end - z, z - 1f0))
+        max(d_rot, min(d_env_imp, min(d_env_ind, d_env_sh)))
     end
 
-    add_blade_family!(R_hub + 0.5f0, p.n_blades, 0f0)
-    if p.n_splitters > 0
-        θ_half = Float32(π / p.n_blades)
-        add_blade_family!(0.5f0 * (R_eye + R_tip), p.n_splitters, θ_half)
-    end
-
-    # (1c) 3-Blade Helical Anti-Cavitation Inducer (PGA `radial_copies` + `Lattice`)
-    n_ind_z = 26
-    n_ind_r = 5
-    zs_ind = range(z_ind_lo, z_ind_hi - r_blade_half; length=n_ind_z)
-    ind_turns_f = Float32(s.inducer_turns)
-    for ir in 0:(n_ind_r - 1)
-        fr = Float32(ir) / Float32(n_ind_r - 1)
-        r_local = (R_hub - 0.3f0) * (1f0 - fr) + (R_eye - r_blade_half) * fr
-        ref_pts = Vector{Vec3}(undef, n_ind_z)
-        for (iz, z) in enumerate(zs_ind)
-            u = (z - z_ind_lo) / max(L_ind, 1f0)
-            θ = 2f0 * Float32(π) * ind_turns_f * u
-            ref_pts[iz] = Vec3(r_local * cos(θ), r_local * sin(θ), z)
-        end
-        all_lines = [Vector{Vec3}(undef, n_ind_z) for _ in 1:p.n_inducer_blades]
-        for (iz, pt) in enumerate(ref_pts)
-            copies = radial_copies(pt, p.n_inducer_blades - 1, z_axis...)
-            for c in 1:p.n_inducer_blades
-                all_lines[c][iz] = copies[c]
-            end
-        end
-        for c in 1:p.n_inducer_blades
-            add_polyline!(blade_lat, all_lines[c], r_blade_half, r_blade_half; round_caps=true)
-        end
-    end
-
-    blades_grid = empty_like(dom; bg_value = 10f0 * res)
-    rasterize_lattice!(blades_grid, blade_lat)
-    sparse_union!(impeller_grid, blades_grid)
+    impeller_grid = voxelize_on(rotor_sdf, dom; verbose=false)
     sparse_compact!(impeller_grid; min_abs = 2.5f0 * res)
 
     # ── PART 2: STATIONARY SPIRAL VOLUTE CASING + MOTOR MOUNTING FLANGE ───────
