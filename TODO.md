@@ -17,6 +17,7 @@
 - [x] `swirl_injector.jl` — Tête d’injecteur fusée bi-ergol à tourbillon coaxial + flood-fill zéro fuite interne
 - [x] `regen_nozzle.jl` — Tuyère fusée Rao à 28 canaux hélicoïdaux régénératifs + flood-fill 100 % canaux ouverts
 - [x] `rocket_engine.jl` — **Moteur-fusée Methalox monolithique complet** (`regen_nozzle` + `swirl_injector` couplés : transfert régénératif direct 28 canaux → plénum Fuel, flood-fill bout-en-bout zéro fuite)
+- [x] `centrifugal_pump.jl` — **Pompe centrifuge cryo électrique (*e-pump*)** : inducteur hélicoïdal 3 pales + rouet 7+7 aubes PGA + volute spirale `Lattice`/`sparse_offset` + bride moteur brushless + vérif 3D 0,0 mm³ collision rotor/stator
 - [x] **Décimation QEM C++** (`scripts/decimate.py` + wrapper Julia `decimate_stl` via `uv` + `fast-simplification`, ~30–45× de réduction sur les STL haute résolution)
 - [ ] **Aérospike régénératif v2** : réécrire le spike à ailettes hélicoïdales directement sur le nouveau noyau `SparseGrid` + `Lattice` (sans CEM)
 - [ ] **Validation CFD / FEA externe** : pipeline propre `.stl`/`.vtu` → OpenFOAM ou CalculiX sur les cavités fluides extraites

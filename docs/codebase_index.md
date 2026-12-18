@@ -96,6 +96,11 @@ Noyau léger 100 % CPU multithread (~2–3 s au chargement, sans dépendances lo
 - `RocketEngineSpec`, `size_rocket_engine`, `build_rocket_engine`, `verify_rocket_engine`, `export_rocket_engine`
 - Assemblage monolithique imprimable : transfert régénératif interne direct des 28 canaux hélicoïdaux dans le plénum Fuel de l’injecteur coaxial à swirl + dôme LOX à treillis `Lattice` + bride de fixation banc d’essai (12 boulons PGA) + flood-fill bout-en-bout zéro fuite.
 
+### `centrifugal_pump.jl` — Pompe centrifuge cryogénique à entraînement électrique (*e-pump*)
+- `CentrifugalPumpSpec`, `size_centrifugal_pump`, `build_centrifugal_pump`, `verify_centrifugal_pump`, `export_centrifugal_pump`
+- Dimensionnement Euler + glissement Wiesner + NPSH + puissance/couple moteur électrique brushless (32 000 tr/min, 13 kW arbre).
+- 2 pièces distinctes sur `SparseGrid` : rotor (inducteur hélicoïdal 3 pales + 7+7 aubes courbées PGA + arbre à méplat moteur) et carter (volute spirale `Lattice` à section croissante + `sparse_offset` + diffuseur tangentiel + bride moteur arrière 6 boulons PGA) + vérif 3D **0,0 mm³ collision rotor/stator**.
+
 ---
 
 ## Conventions globales

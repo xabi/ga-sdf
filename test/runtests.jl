@@ -8,4 +8,5 @@ using GaSdf
     include("test_swirl_injector.jl")
     include("test_regen_nozzle.jl")
     include("test_rocket_engine.jl")
+    include("test_centrifugal_pump.jl")
 end

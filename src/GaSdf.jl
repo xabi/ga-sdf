@@ -33,6 +33,7 @@ include(joinpath("models", "compact_hx.jl"))
 include(joinpath("models", "swirl_injector.jl"))
 include(joinpath("models", "regen_nozzle.jl"))
 include(joinpath("models", "rocket_engine.jl"))
+include(joinpath("models", "centrifugal_pump.jl"))
 
 # ── Exports ───────────────────────────────────────────────────
 
@@ -146,5 +147,9 @@ export size_regen_nozzle, build_regen_nozzle, verify_nozzle_cooling, export_rege
 # Coupled engineering models — Monolithic Integrated Rocket Engine (Nozzle + Swirl Injector)
 export RocketEngineSpec, RocketEngineSizing, RocketEngineModel
 export size_rocket_engine, build_rocket_engine, verify_rocket_engine, export_rocket_engine
+
+# Coupled engineering models — Electric Cryogenic Centrifugal Pump (e-Pump)
+export CentrifugalPumpSpec, CentrifugalPumpSizing, CentrifugalPumpModel
+export size_centrifugal_pump, build_centrifugal_pump, verify_centrifugal_pump, export_centrifugal_pump
 
 end # module GaSdf
