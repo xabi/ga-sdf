@@ -1,99 +1,63 @@
 # CLAUDE.md
 
-This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+This file provides guidance to coding agents working in this repository.
 
 ## Project Overview
 
-**ga-sdf** is a Julia toolkit for designing thermally-managed aerospace components (aerospike nozzles, heat exchangers) using Geometric Algebra (GA) for transforms and Signed Distance Fields (SDFs) for implicit geometry. It includes a composable CEM (Composable Engineering Method) framework for multi-physics design pipelines.
+**ga-sdf** is a lean, deterministic computational engineering toolkit in Julia inspired by LEAP 71 (PicoGK / Noyron). It combines:
+- **Geometric Algebra / PGA** (`src/pga.jl`, `src/ga_sdf.jl`) for rigid transforms, rotors, motors, radial/screw replication, and SDF/TPMS primitives
+- **PicoGK-style Block-Sparse Voxel Kernel** (`src/sparse_grid.jl`, `src/lattice.jl`, `src/voxelizer.jl`, `src/mesh_export.jl`) for low-RAM narrow-band booleans, Eikonal re-distanciation, morphology (`Offset`, `Shell`, `Fillet`), first-class `Lattice` rasterization, and parallel sparse Marching Cubes → binary `.stl` / `.vtu`
+- **Physics Library** (`src/physics/`) for fluid properties, turbulent/curved-duct correlations, and compressible rocket flow (Bartz HTC, nozzle sizing)
+- **Coupled Engineering Models** (`src/models/`) — standalone, physics-driven components without abstract CEM pipeline layers:
+  - `compact_hx.jl` — Two-fluid TPMS compact heat exchanger (`Schwartz-D` / `Gyroid`) with smooth level-set hot/cold sealing
+  - `swirl_injector.jl` — Bi-propellant coaxial swirl rocket injector head (stacked LOX/Fuel plenums, PGA rings, GA-rotated swirl slots, internal `Lattice` dome truss)
+  - `regen_nozzle.jl` — Regeneratively-cooled Rao bell rocket nozzle with tapered helical wall channels and integral toroidal manifolds
 
-## Running Code
+## Running Code & Tests
 
-This is a Julia project — no compilation step. Code is loaded via `include()`.
+```bash
+# Run full test suite (all models include 3D flood-fill zero-leak checks)
+julia -t auto --project=. -e 'using Pkg; Pkg.test()'
 
-```julia
-# Install dependencies (once)
-# In Julia REPL: ] activate . then ] instantiate
-
-# Run a demo (e.g., full aerospike pipeline)
-julia> include("examples/demo_spike.jl")
-julia> demo_spike_full()
-
-# Run heat exchanger demo
-julia> include("examples/demo_hx.jl")
-
-# Use CEM framework directly
-julia> include("cem/cem_framework.jl")
-julia> spike_sol = solve(SpikeProblem(10_000.0, 5e6))
+# Run demos (export binary .stl / .vtu into output/)
+julia -t auto --project=. examples/demo_compact_hx.jl
+julia -t auto --project=. examples/demo_swirl_injector.jl
+julia -t auto --project=. examples/demo_regen_nozzle.jl
 ```
-
-There is no formal test suite. The `examples/demo_*.jl` scripts serve as integration tests and produce STL files in `output/`.
 
 ## Architecture
 
-### Module Dependency Tree
-
 ```
-cem/cem_framework.jl          ← Main entry point for full pipeline
-  ├── src/harmonic_paths.jl   ← Coverage path planning (Laplace + RK4)
-  │   └── src/voxelizer.jl    ← SDF → voxel grid (CUDA/Metal/CPU)
-  │       └── src/ga_sdf.jl   ← Core: GA types + SDF primitives (pure, no I/O)
-  ├── src/surface_paths.jl    ← Axisymmetric channel planning
-  ├── src/manifold_routing.jl ← Pipe network topologies (star, MST, annular, dome)
-  └── src/physics/physics.jl  ← Physical constants, fluid props, flow correlations
-      ├── compressible_flow.jl
-      ├── turbulent_flow.jl
-      ├── fluid_properties.jl
-      ├── curved_duct.jl
-      └── constants.jl
-
-cem/cem_aerospike.jl          ← Aerospike sizing (Angelino MOC) + geometry
-cem/cem_hx.jl                 ← Figure-8 two-fluid heat exchanger
+src/GaSdf.jl                 ← Package entry point (~1-3s warm load, CPU multithread)
+├── src/pga.jl               ← Projective Geometric Algebra R(3,0,1)
+├── src/ga_sdf.jl            ← Vec3, Rotor, Motor, SDF primitives, TPMS, sweeps, profiles
+├── src/sparse_grid.jl       ← Block-sparse 16³ SparseGrid: booleans, Eikonal redistance, Offset/Shell/Fillet, queries
+├── src/lattice.jl           ← First-class Lattice (spheres + exact tapered beams) rasterized directly into SparseGrid
+├── src/voxelizer.jl         ← Narrow-band 2-pass sparse CPU voxelizer (`make_grid`, `voxelize`, `voxelize_on`)
+├── src/mesh_export.jl       ← Block-sparse Marching Cubes + fast binary STL & ParaView VTU writers
+├── src/physics/             ← FluidProps, turbulent/curved-duct correlations, compressible flow, Bartz HTC
+└── src/models/              ← Coupled models: Spec → size_* → build_* → verify_* → export_*
+    ├── compact_hx.jl
+    ├── swirl_injector.jl
+    └── regen_nozzle.jl
 ```
 
-All files use `include()` (no Julia module/package system). `ga_sdf.jl` is pure algebra with no I/O — it's the foundation everything else builds on.
+## Design Principles
 
-### CEM Framework Pattern
-
-Problems describe *what* (physics constraints), Solutions describe *how* (dimensions + geometry). Solutions chain as inputs to downstream problems:
-
-```
-SpikeProblem → SpikeSolution
-  → CoolingProblem → CoolingSolution
-    → ManifoldProblem → ManifoldSolution
-      → StructuralProblem → StructuralSolution
-        → RenormProblem → InfillProblem → render
-```
-
-Every `CEMSolution` implements a protocol: `geometry_sdf()`, `bbox()`, `entry_sdf()`, `exit_sdf()`, `port_positions()`, `channel_radius()`, `remaining_solid()`, `physics()`.
-
-### SDF-Centric Design
-
-All geometry is implicit: `p::Vec3 → Float32` (negative inside). No explicit mesh until final STL export via marching cubes. This enables GPU-parallel voxelization, smooth booleans, and easy parameterization.
-
-### Key Types
-
-```julia
-const Vec3 = SVector{3, Float32}   # GPU-friendly 3D vector
-struct Bivec3                       # GA bivector (rotation plane)
-struct Rotor                        # GA rotor (unit quaternion equivalent)
-struct Motor                        # Rigid transform (rotor + translation)
-struct Frames                       # Polyline with Frenet frames for sweeps
-```
-
-### GPU Backend
-
-`src/gpu_backend.jl` auto-detects CUDA > Metal > CPU. Voxelization dispatches accordingly.
+1. **Kernel vs. Engineering Models Separation (PicoGK / Noyron)**:
+   - Keep `sparse_grid.jl` + `lattice.jl` + `ga_sdf.jl` purely geometric and domain-agnostic.
+   - Each engineering component in `src/models/` owns its coupled `Spec → Sizing → Model → Verification → Export` pipeline directly. Do not reintroduce generic `CEMProblem`/`CEMSolution` layers.
+2. **Sparse-First Geometry**:
+   - Always operate on `SparseGrid` (`make_grid`, `voxelize_on`, `rasterize_lattice!`, `sparse_union!`, `sparse_subtract!`, `sparse_offset`). Never allocate full dense `Array{Float32,3}` volumes in model builders.
+3. **Topological Verification by Construction**:
+   - Every fluid-bearing model must include a 3D voxel flood-fill verifier proving flow continuity (inlet → outlet) and zero cross-leak / zero burn-through on the actual exported `SparseGrid`.
 
 ## Codebase Index
 
-Before implementing any new feature or function, **always read `docs/codebase_index.md`** to check for existing functionality or nearby building blocks. This avoids duplication and ensures new code builds on what already exists.
+Before implementing any new feature or function, read `docs/codebase_index.md` to reuse existing building blocks, and update it when adding reusable functions or models.
 
-After each commit/push that adds significant new functions, types, or modules, **update `docs/codebase_index.md`** to reflect the additions. A function is worth indexing if it could realistically be reused in another context.
+## Conventions
 
-## Key Conventions
-
-- Float32 throughout for GPU compatibility (mm-scale SDF precision)
-- Cooling/manifold paths are `Vector{Vec3}` polylines
-- SDF convention: negative inside material, positive outside
-- Documentation in `docs/` is in French
-- `TODO.md` tracks the development roadmap (in French)
+- `Float32` for SDF / voxel grids (mm units); `Float64` for SI physics calculations
+- SDF convention: **negative = inside material**, positive = outside void
+- Docs and `TODO.md` are in French

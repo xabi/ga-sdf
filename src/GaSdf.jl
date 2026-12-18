@@ -5,9 +5,6 @@ using LinearAlgebra
     using AppleAccelerate
 end
 using StaticArrays
-using SparseArrays
-using LinearSolve
-using AlgebraicMultigrid
 using Random
 using Printf
 using Statistics: mean
@@ -17,46 +14,24 @@ using FileIO
 using MeshIO
 using WriteVTK
 
-# ── GPU — conditional loading ─────────────────────────────────
-const HAS_CUDA = try
-    @eval using CUDA
-    CUDA.functional()
-catch
-    false
-end
+# ── Compute backend (CPU sparse multithread) ──────────────────
+const HAS_CUDA    = false
+const HAS_METAL   = false
+const GPU_BACKEND = :cpu
 
-const HAS_METAL = try
-    Sys.isapple() || error("Metal only on macOS")
-    @eval using Metal
-    Metal.functional()
-catch
-    false
-end
-
-const GPU_BACKEND = HAS_CUDA ? :cuda : HAS_METAL ? :metal : :cpu
-
-# ── Includes in dependency order ──────────────────────────────
+# ── Core kernel includes (dependency order) ───────────────────
 include("pga.jl")
 import .PGA: (∧), (∨)
 include("ga_sdf.jl")
 include("gpu_backend.jl")
 include("sparse_grid.jl")
+include("lattice.jl")
 include("voxelizer.jl")
-include("harmonic_paths.jl")
-include("surface_paths.jl")
-include("ik_trunk.jl")
-include("manifold_routing.jl")
+include("mesh_export.jl")
 include(joinpath("physics", "physics.jl"))
-include(joinpath("topopt", "topopt.jl"))
-include(joinpath("cem", "cem_framework.jl"))
-include(joinpath("cem", "cem_hx.jl"))
-include(joinpath("cem", "cem_aerospike.jl"))
-include(joinpath("cem", "cem_topopt.jl"))
-include(joinpath("cem", "cem_wiring.jl"))
-include(joinpath("cem", "cem_thermal.jl"))
-include(joinpath("cem", "cem_helix.jl"))
-include(joinpath("cem", "cem_helix_chamber.jl"))
-include(joinpath("cem", "cem_chain.jl"))
+include(joinpath("models", "compact_hx.jl"))
+include(joinpath("models", "swirl_injector.jl"))
+include(joinpath("models", "regen_nozzle.jl"))
 
 # ── Exports ───────────────────────────────────────────────────
 
@@ -73,28 +48,26 @@ export pga_point_x, pga_point_y, pga_point_z, pga_point_w
 export pga_plane_e1, pga_plane_e2, pga_plane_e3, pga_plane_e0
 export pga_zero_multivector, pga_zero_plane, pga_zero_line, pga_zero_point, pga_zero_ideal_line
 
-# CEM types
-export CEMProblem, CEMSolution
-export SpikeProblem, SpikeSolution
-export CoolingProblem, CoolingSolution
-export ManifoldProblem, ManifoldSolution
-export StructuralProblem, StructuralSolution
-export InfillProblem, InfillSolution
-export HeatExchangerProblem, HeatExchangerSolution
-export TopOptProblem, TopOptSolution, RectDomain
-export ChamberProblem, ChamberSolution, ChamberCoolingProblem
-export SpikeCoolingProblem, HelixCoolingProblem, HelixCoolingSolution
-export ChamberHelixCoolingProblem, ChamberHelixCoolingSolution
-export JunctionProblem, JunctionSolution
-export ThermalProblem, ThermalSolution
-export ChainSolution, solve_chain
-
-# GPU
+# Backend
 export HAS_CUDA, HAS_METAL, GPU_BACKEND, gpu_info
 
-# Sparse voxel storage
+# Sparse voxel storage (PicoGK-style Voxels kernel)
 export SparseGrid, densify, sparsify, active_blocks, n_active, occupancy, memory_bytes
-export sparse_min!, sparse_erase_where_negative!
+export voxel_size, empty_like, sparse_compact!
+export sparse_min!, sparse_union!, sparse_union
+export sparse_intersect!, sparse_intersect
+export sparse_subtract!, sparse_subtract
+export sparse_smooth_union!, sparse_smooth_union
+export sparse_negate!, sparse_negate
+export sparse_erase_where_negative!
+export sparse_redistance!, sparse_offset, sparse_double_offset
+export sparse_fillet, sparse_round, sparse_smooth, sparse_shell
+export sparse_sample, sparse_normal, sparse_volume_mm3, sparse_bbox
+
+# First-class Lattice primitive (PicoGK-style)
+export Lattice, LatticeSphere, LatticeBeam
+export add_sphere!, add_beam!, add_polyline!, lattice_bbox
+export rasterize_lattice!, voxelize_lattice
 
 # GA primitives
 export hodge_dual, make_rotor, make_rotor_from_axis, rotor_reverse, apply_rotor
@@ -134,27 +107,15 @@ export sdf_helix, sdf_thread, sdf_knurl
 # Scene composition
 export place, compose
 
-# Voxelizer
-export voxelize, offset, carve_sdf!, paint_sdf!, port_connectors, carve_channels!, recompute_sdf!
+# Voxelizer & mesh export
+export make_grid, voxelize, voxelize_on, offset, carve_sdf!, paint_sdf!, port_connectors, carve_channels!, recompute_sdf!
 export carve_path!, paint_path!
 export carve_path_cps!, paint_path_cps!, carve_channels_cps!
 export carve_sdf_local!
+export extract_mesh, export_stl, export_vtk, export_mesh
 
-# Harmonic paths
-export harmonic_map, coverage_paths, recursive_coverage_paths
-export surface_coverage_paths, field_coverage_paths
-export build_connectors, channels_sdf
-
-# Surface paths
-export profile_interp, surface_revolution_channels
-
-# Manifold routing
-export manifold_star, manifold_mst, manifold_plenum, manifold_annular, manifold_dome
-
-# Physics constants
+# Physics constants & fluid properties
 export R_univ, g0, σ_SB
-
-# Fluid properties
 export fluid, FLUIDS
 
 # Turbulent flow
@@ -169,41 +130,16 @@ export coil_heat_transfer, coil_length_from_constraints
 export prandtl_meyer, mach_from_pm, area_mach_ratio, mach_from_area_ratio
 export thrust_coefficient, specific_impulse, vandenkerckhove, nozzle_size, bartz_htc
 
-# CEM protocol
-export geometry_sdf, trunk_outer_sdf, bbox, entry_sdf, exit_sdf
-export port_positions, port_exits, channel_radius
-export remaining_solid, base_solid, physics
-export covered_ports, solve, render, render_all
-export voxelize_scene
-export apply_infill!, export_stl, export_vtk, export_mesh
+# Coupled engineering models — Compact TPMS Heat Exchanger
+export CompactHXSpec, CompactHXSizing, CompactHXModel
+export size_compact_hx, build_compact_hx, verify_hx_separation, export_compact_hx
 
-# CEM presets
-export WATER_60C, LOX, RP1, LH2
-export INCONEL718, STEEL316L, AL6061
-export LOX_RP1, LOX_LH2, LOX_CH4
+# Coupled engineering models — Bi-Propellant Coaxial Swirl Rocket Injector
+export SwirlInjectorSpec, SwirlInjectorSizing, SwirlInjectorModel
+export size_swirl_injector, build_swirl_injector, verify_injector_integrity, export_swirl_injector
 
-# CEM Heat Exchanger
-export render_hx, render_hx_channels
-
-
-# CEM Wiring
-export WiringProblem, WiringSolution
-
-# CEM Aerospike
-export size_aerospike, aerospike_spike_body_sdf, spike_setup, chamber_setup
-
-# TopOpt
-export SIMPParams, TopOptMesh, TopOptResult, FilterCache
-export nelems, nnodes_mesh, node_id
-export ferrite_grid, setup_dofhandler
-export make_cellvalues, element_stiffness, element_stiffness_unit
-export assemble_global_K!
-export compute_sensitivity, compliance
-export build_filter, filter_density!, filter_sensitivity!
-export project_heaviside!, heaviside_sensitivity!
-export oc_update!, density_change
-export simp_solve, cell_centers
-export density_to_sdf, density_as_modulation, write_vtk
-export passive_from_sdf, topopt_to_sdf_fn
+# Coupled engineering models — Regeneratively-Cooled Bell Rocket Nozzle
+export RegenNozzleSpec, RegenNozzleSizing, RegenNozzleModel
+export size_regen_nozzle, build_regen_nozzle, verify_nozzle_cooling, export_regen_nozzle
 
 end # module GaSdf

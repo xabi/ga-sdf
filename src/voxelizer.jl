@@ -25,24 +25,53 @@ Pass `sparse=false` when downstream code requires a dense `Array{Float32,3}`
 (Laplace solvers, direct Meshing.jl calls).
 """
 function voxelize(scene_fn, bbox_min::Vec3, bbox_max::Vec3, resolution::Float32;
-                  sparse::Bool=true)
+                  sparse::Bool=true, verbose::Bool=true)
     xs = Float32.(range(bbox_min[1], bbox_max[1], step=resolution))
     ys = Float32.(range(bbox_min[2], bbox_max[2], step=resolution))
     zs = Float32.(range(bbox_min[3], bbox_max[3], step=resolution))
     nx, ny, nz = length(xs), length(ys), length(zs)
-    println("Grid       : $(nx) × $(ny) × $(nz) = $(nx*ny*nz) voxels")
+    verbose && println("Grid       : $(nx) × $(ny) × $(nz) = $(nx*ny*nz) voxels")
 
     if sparse
-        println("Backend    : CPU sparse ($(Threads.nthreads()) threads)")
-        return _voxelize_cpu_sparse(scene_fn, xs, ys, zs, nx, ny, nz)
+        verbose && println("Backend    : CPU sparse ($(Threads.nthreads()) threads)")
+        return _voxelize_cpu_sparse(scene_fn, xs, ys, zs, nx, ny, nz; verbose=verbose)
     end
 
-    println("Backend    : CPU dense ($(Threads.nthreads()) threads)")
+    verbose && println("Backend    : CPU dense ($(Threads.nthreads()) threads)")
     _voxelize_cpu(scene_fn, xs, ys, zs, nx, ny, nz)
 end
 
 voxelize(scene_fn, bmin::Vec3, bmax::Vec3, res::Float64; kw...) =
     voxelize(scene_fn, bmin, bmax, Float32(res); kw...)
+
+"""
+    make_grid(bbox_min, bbox_max, resolution; bg_value=1f0, block_size=SPARSE_BLOCK_SIZE) → SparseGrid
+
+Allocate an empty `SparseGrid` defining a shared coordinate domain so multiple
+shapes, lattices, and booleans align on the exact same voxel grid.
+"""
+function make_grid(bbox_min::Vec3, bbox_max::Vec3, resolution::Real;
+                   bg_value::Real = 10f0, block_size::Int = SPARSE_BLOCK_SIZE)
+    res = Float32(resolution)
+    xs = Float32.(range(bbox_min[1], bbox_max[1], step=res))
+    ys = Float32.(range(bbox_min[2], bbox_max[2], step=res))
+    zs = Float32.(range(bbox_min[3], bbox_max[3], step=res))
+    SparseGrid((length(xs), length(ys), length(zs)), xs, ys, zs;
+               bg_value=Float32(bg_value), block_size=block_size)
+end
+
+"""
+    voxelize_on(scene_fn, ref::SparseGrid; verbose=false) → SparseGrid
+
+Evaluate implicit `scene_fn(p::Vec3)::Float32` on the exact coordinate grid of
+`ref`, returning a `SparseGrid` directly compatible with `sparse_union!`,
+`sparse_subtract!`, `sparse_intersect!`, etc.
+"""
+function voxelize_on(scene_fn, ref::SparseGrid; verbose::Bool=false)
+    nx, ny, nz = ref.dims
+    g, _, _, _ = _voxelize_cpu_sparse(scene_fn, ref.xs, ref.ys, ref.zs, nx, ny, nz; verbose=verbose)
+    g
+end
 
 """
     offset(grid, δ)
@@ -59,6 +88,8 @@ Returns a new grid; the input is not modified.
 """
 offset(grid::Array{Float32,3}, δ::Float32) = grid .- δ
 offset(grid::Array{Float32,3}, δ::Real)    = offset(grid, Float32(δ))
+offset(grid::SparseGrid, δ::Real; redistance::Bool=true) =
+    sparse_offset(grid, δ; redistance=redistance)
 
 """
     carve_sdf!(solid_grid, xs, ys, zs, sdf_fn, bbox_min, bbox_max)
@@ -1017,7 +1048,7 @@ end
 # ─────────────────────────────────────────────────────────────
 # Sparse CPU voxelization (block-allocated, VDB-style)
 # ─────────────────────────────────────────────────────────────
-function _voxelize_cpu_sparse(scene_fn, xs, ys, zs, nx, ny, nz)
+function _voxelize_cpu_sparse(scene_fn, xs, ys, zs, nx, ny, nz; verbose::Bool=true)
     resolution = length(xs) > 1 ? xs[2] - xs[1] : 1f0
     F    = 4
     band = Float32(F) * resolution * Float32(sqrt(3.0)) * 2f0
@@ -1051,7 +1082,7 @@ function _voxelize_cpu_sparse(scene_fn, xs, ys, zs, nx, ny, nz)
     # coarse cells.  Initialize each newly allocated block from coarse_d so
     # marching cubes sees consistent values at chunk boundaries.
     B   = SPARSE_BLOCK_SIZE
-    g   = SparseGrid((nx, ny, nz), xs, ys, zs; bg_value=0f0, block_size=B)
+    g   = SparseGrid((nx, ny, nz), xs, ys, zs; bg_value=band, block_size=B)
     nbx = cld(nx, B); nby = cld(ny, B); nbz = cld(nz, B)
 
     # A B-block is active if it covers at least one active coarse cell.
@@ -1117,11 +1148,13 @@ function _voxelize_cpu_sparse(scene_fn, xs, ys, zs, nx, ny, nz)
         end
     end
 
-    n_total = nbx * nby * nbz
-    occ_pct = round(100 * n_active(g) / n_total, digits=1)
-    mb = memory_bytes(g) / 1024^2
-    dense_mb = (nx * ny * nz * sizeof(Float32)) / 1024^2
-    println("Sparse blocks  : $(n_active(g))/$(n_total) ($(occ_pct)%)  $(round(mb, digits=1)) MB (dense=$(round(dense_mb, digits=1)) MB)")
+    if verbose
+        n_total = nbx * nby * nbz
+        occ_pct = round(100 * n_active(g) / n_total, digits=1)
+        mb = memory_bytes(g) / 1024^2
+        dense_mb = (nx * ny * nz * sizeof(Float32)) / 1024^2
+        println("Sparse blocks  : $(n_active(g))/$(n_total) ($(occ_pct)%)  $(round(mb, digits=1)) MB (dense=$(round(dense_mb, digits=1)) MB)")
+    end
     return g, xs, ys, zs
 end
 
