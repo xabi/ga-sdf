@@ -92,6 +92,10 @@ Noyau léger 100 % CPU multithread (~2–3 s au chargement, sans dépendances lo
 - `RegenNozzleSpec`, `size_regen_nozzle`, `build_regen_nozzle`, `verify_nozzle_cooling`, `export_regen_nozzle`
 - Contour Rao $C^1$, Bartz + Gnielinski × Dean, $N$ canaux hélicoïdaux à rayon variable répliqués par PGA `radial_copies` et rastérisés en `Lattice`, 2 tores collecteurs + flood-fill 100 % canaux ouverts et zéro percement.
 
+### `rocket_engine.jl` — Moteur-fusée Methalox monolithique complet (Tuyère + Injecteur)
+- `RocketEngineSpec`, `size_rocket_engine`, `build_rocket_engine`, `verify_rocket_engine`, `export_rocket_engine`
+- Assemblage monolithique imprimable : transfert régénératif interne direct des 28 canaux hélicoïdaux dans le plénum Fuel de l’injecteur coaxial à swirl + dôme LOX à treillis `Lattice` + bride de fixation banc d’essai (12 boulons PGA) + flood-fill bout-en-bout zéro fuite.
+
 ---
 
 ## Conventions globales

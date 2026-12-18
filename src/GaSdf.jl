@@ -32,6 +32,7 @@ include(joinpath("physics", "physics.jl"))
 include(joinpath("models", "compact_hx.jl"))
 include(joinpath("models", "swirl_injector.jl"))
 include(joinpath("models", "regen_nozzle.jl"))
+include(joinpath("models", "rocket_engine.jl"))
 
 # ── Exports ───────────────────────────────────────────────────
 
@@ -141,5 +142,9 @@ export size_swirl_injector, build_swirl_injector, verify_injector_integrity, exp
 # Coupled engineering models — Regeneratively-Cooled Bell Rocket Nozzle
 export RegenNozzleSpec, RegenNozzleSizing, RegenNozzleModel
 export size_regen_nozzle, build_regen_nozzle, verify_nozzle_cooling, export_regen_nozzle
+
+# Coupled engineering models — Monolithic Integrated Rocket Engine (Nozzle + Swirl Injector)
+export RocketEngineSpec, RocketEngineSizing, RocketEngineModel
+export size_rocket_engine, build_rocket_engine, verify_rocket_engine, export_rocket_engine
 
 end # module GaSdf
