@@ -64,6 +64,7 @@ Noyau léger 100 % CPU multithread (~2–3 s au chargement, sans dépendances lo
 - `carve_sdf!`, `paint_sdf!`, `carve_channels!`, `carve_path!`, `paint_path!`
 - `extract_mesh(grid; iso=0f0)` → `(verts, tris)` (Marching Cubes sparse par blocs avec halo)
 - `export_mesh(grid, path_base; formats=(:vtk,))`, `export_stl(grid, filename)` (STL binaire rapide), `export_vtk(grid, filename)` (`.vtu` ParaView)
+- `decimate_stl(input_path; output, target_faces, ratio, agg)` — décimation QEM C++ via `uv run scripts/decimate.py` (`fast-simplification`, soudure de sommets + Quadric Edge Collapse)
 
 ---
 

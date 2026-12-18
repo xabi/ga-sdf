@@ -121,6 +121,38 @@ end
 export_vtk(grid::SparseGrid, filename::String) =
     export_vtk(grid, grid.xs, grid.ys, grid.zs, filename)
 
+"""
+    decimate_stl(input_path::String; output=nothing, target_faces=nothing,
+                 ratio=nothing, agg=7, tol=1e-4) → String
+
+Decimate a binary `.stl` file via `uv run scripts/decimate.py` (vertex welding +
+C++ Garland-Heckbert QEM via `fast-simplification`). Returns the output path.
+"""
+function decimate_stl(input_path::String;
+                      output::Union{String,Nothing} = nothing,
+                      target_faces::Union{Int,Nothing} = nothing,
+                      ratio::Union{Real,Nothing} = nothing,
+                      agg::Int = 7,
+                      tol::Real = 1e-4)
+    script = normpath(joinpath(@__DIR__, "..", "scripts", "decimate.py"))
+    isfile(script) || error("decimate_stl: script not found at $script")
+    out_path = if output !== nothing
+        output
+    else
+        root, ext = splitext(input_path)
+        "$(root)_decimated$(isempty(ext) ? ".stl" : ext)"
+    end
+    args = String["uv", "run", script, input_path, "-o", out_path,
+                  "--agg", string(agg), "--tol", string(tol)]
+    if target_faces !== nothing
+        append!(args, ["--faces", string(target_faces)])
+    elseif ratio !== nothing
+        append!(args, ["--ratio", string(Float64(ratio))])
+    end
+    run(Cmd(args))
+    out_path
+end
+
 # ── Sparse marching cubes ─────────────────────────────────────
 # Iterate over active blocks (plus any unallocated block whose +x/+y/+z
 # neighbor crosses `iso`, preventing boundary cracks after sparse ops).
