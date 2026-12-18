@@ -25,6 +25,16 @@ using GaSdf
     @test sparse_volume_mm3(model.impeller) > 5_000.0
     @test sparse_volume_mm3(model.casing)   > 20_000.0
 
+    # Non-clipping check: neither casing nor impeller may touch the 6 voxel box boundaries
+    dom_lo = Vec3(model.casing.xs[1],   model.casing.ys[1],   model.casing.zs[1])
+    dom_hi = Vec3(model.casing.xs[end], model.casing.ys[end], model.casing.zs[end])
+    cas_lo, cas_hi = sparse_bbox(model.casing)
+    imp_lo, imp_hi = sparse_bbox(model.impeller)
+    @test all(cas_lo .> dom_lo .+ model.resolution_mm)
+    @test all(cas_hi .< dom_hi .- model.resolution_mm)
+    @test all(imp_lo .> dom_lo .+ model.resolution_mm)
+    @test all(imp_hi .< dom_hi .- model.resolution_mm)
+
     # 3. 3D verification: flow continuity + zero casing leak + ZERO rotor-stator clash!
     chk = verify_centrifugal_pump(model; verbose=true)
     @test chk.flow_connected

@@ -349,15 +349,20 @@ function build_centrifugal_pump(s::CentrifugalPumpSizing;
     r_bolt = Float32(p.r_bolt_mm)
     bolt_centers = radial_copies(Vec3(R_mblt, 0f0, 0f0), p.n_motor_bolts - 1, z_axis...)
 
-    # Bounding box
+    # Conservative bounding box on all 6 faces (includes discharge flange & rear shaft)
     flange_in_r  = r_in  + t_cas + 4.5f0
     flange_out_r = r_out + t_cas + 4.5f0
-    pad = t_cas + 6f0 * res
+    pad = t_cas + 8f0 * res + 3.0f0
 
-    R_max_xy = max(R_vol_exit + r_vol1 + t_cas, R_mflg, flange_in_r) + pad
-    y_hi     = max(R_max_xy, L_diff + pad)
-    bmin     = Vec3(-R_max_xy, -R_max_xy, z_shaft_end - 3f0 * res)
-    bmax     = Vec3( R_max_xy,  y_hi,     z_inlet_end + pad)
+    r_vol_outer = R_vol_exit + r_vol1 + t_cas
+    x_lo = -max(r_vol_outer, R_mflg, flange_in_r) - pad
+    x_hi =  max(R_vol_exit + flange_out_r, r_vol_outer, R_mflg, flange_in_r) + pad
+    y_lo = -max(r_vol_outer, R_mflg, flange_in_r) - pad
+    y_hi =  max(L_diff + t_cas + 4.0f0, r_vol_outer, R_mflg, flange_in_r) + pad
+    z_lo =  min(z_shaft_end, z_vol_mid - flange_out_r) - pad
+    z_hi =  max(z_inlet_end, z_vol_mid + flange_out_r) + pad
+    bmin = Vec3(x_lo, y_lo, z_lo)
+    bmax = Vec3(x_hi, y_hi, z_hi)
 
     t0 = time()
     dom = make_grid(bmin, bmax, res; bg_value = 10f0 * res)
@@ -508,8 +513,8 @@ function build_centrifugal_pump(s::CentrifugalPumpSizing;
         add_beam!(vol_lat, vol_pts[idx], vol_pts[idx + 1], vol_rads[idx], vol_rads[idx + 1];
                   round_caps=true)
     end
-    # Tangential discharge conical diffuser from θ = 2π along +Y
-    add_beam!(vol_lat, p_diff_start, p_diff_end, r_vol1, r_out; round_caps=true)
+    # Tangential discharge conical diffuser from θ = 2π along +Y (flat end at discharge flange!)
+    add_beam!(vol_lat, p_diff_start, p_diff_end, r_vol1, r_out; round_caps=false)
 
     vol_fluid_grid = empty_like(dom; bg_value = 10f0 * res)
     rasterize_lattice!(vol_fluid_grid, vol_lat)
@@ -517,6 +522,9 @@ function build_centrifugal_pump(s::CentrifugalPumpSizing;
 
     # (2b) Uniform pressure-vessel casing via PicoGK `sparse_offset` + `sparse_subtract`!
     outer_casing = sparse_offset(fluid_grid, t_cas; redistance=true)
+    # Trim offset caps cleanly flush at the suction (+Z) and discharge (+Y) flange planes
+    end_trim = voxelize_on(pt -> min(z_inlet_end - pt[3], L_diff - pt[2]), dom; verbose=false)
+    sparse_subtract!(outer_casing, end_trim)
     casing_grid  = sparse_subtract(outer_casing, fluid_grid)
 
     # (2c) Add Suction Inlet Flange, Discharge Flange, and Rear Electric Motor Mounting Flange
