@@ -36,3 +36,4 @@ tmp/
 *.vtu
 output/
 /.agent-shell/
+/.claude/
