@@ -6,7 +6,7 @@ This file provides guidance to coding agents working in this repository.
 
 **ga-sdf** is a lean, deterministic computational engineering toolkit in Julia inspired by LEAP 71 (PicoGK / Noyron). It combines:
 - **Geometric Algebra / PGA** (`src/pga.jl`, `src/ga_sdf.jl`) for rigid transforms, rotors, motors, radial/screw replication, and SDF/TPMS primitives
-- **PicoGK-style Block-Sparse Voxel Kernel** (`src/sparse_grid.jl`, `src/lattice.jl`, `src/voxelizer.jl`, `src/mesh_export.jl`) for low-RAM narrow-band booleans, Eikonal re-distanciation, morphology (`Offset`, `Shell`, `Fillet`), first-class `Lattice` rasterization, and parallel sparse Marching Cubes → binary `.stl` / `.vtu`
+- **PicoGK-style Block-Sparse Voxel Kernel** (`src/sparse_grid.jl`, `src/lattice.jl`, `src/voxelizer.jl`, `src/mesh_export.jl`, `src/dfm.jl`) for low-RAM narrow-band booleans, Eikonal re-distanciation, morphology (`Offset`, `Shell`, `Fillet`), first-class `Lattice` rasterization, parallel sparse Marching Cubes → binary `.stl` / `.vtu`, and native LPBF overhang DFM auditing (`analyze_overhang`, `find_best_build_orientation`, `check_build_volume`, `export_overhang_vtk`)
 - **Physics Library** (`src/physics/`) for fluid properties, turbulent/curved-duct correlations, and compressible rocket flow (Bartz HTC, nozzle sizing)
 - **Coupled Engineering Models** (`src/models/`) — standalone, physics-driven components without abstract CEM pipeline layers:
   - `compact_hx.jl` — Two-fluid TPMS compact heat exchanger (`Schwartz-D` / `Gyroid`) with smooth level-set hot/cold sealing
@@ -14,6 +14,7 @@ This file provides guidance to coding agents working in this repository.
   - `regen_nozzle.jl` — Regeneratively-cooled Rao bell rocket nozzle with tapered helical wall channels and integral toroidal manifolds
   - `rocket_engine.jl` — Monolithic 10 kN Methalox rocket engine coupling the regen nozzle directly into the swirl injector's Fuel plenum (zero external transfer lines)
   - `centrifugal_pump.jl` — Two-part electric-driven cryogenic LOX centrifugal pump (helical inducer + 7+7 PGA backward-curved impeller + spiral volute + rear brushless motor mount + zero rotor-stator clash check)
+  - `propulsion_assembly.jl` — Complete 10 kN electric-pump-fed Methalox powerpack uniting `RocketEngine`, LOX & CH₄ `CentrifugalPump`s, finned brushless motor housings, 3D curved transfer ducts (`route_se3_duct` via PGA `slerp_se3`), and `Lattice` mounting truss via `PortFrame` / `Motor` composition
 
 ## Running Code & Tests
 
@@ -37,11 +38,15 @@ src/GaSdf.jl                 ← Package entry point (~1-3s warm load, CPU multi
 ├── src/lattice.jl           ← First-class Lattice (spheres + exact tapered beams) rasterized directly into SparseGrid
 ├── src/voxelizer.jl         ← Narrow-band 2-pass sparse CPU voxelizer (`make_grid`, `voxelize`, `voxelize_on`)
 ├── src/mesh_export.jl       ← Block-sparse Marching Cubes + fast binary STL & ParaView VTU writers
+├── src/dfm.jl               ← Native LPBF overhang analysis, orientation optimizer, build-volume check & VTU heatmap
 ├── src/physics/             ← FluidProps, turbulent/curved-duct correlations, compressible flow, Bartz HTC
 └── src/models/              ← Coupled models: Spec → size_* → build_* → verify_* → export_*
     ├── compact_hx.jl
     ├── swirl_injector.jl
-    └── regen_nozzle.jl
+    ├── regen_nozzle.jl
+    ├── rocket_engine.jl
+    ├── centrifugal_pump.jl
+    └── propulsion_assembly.jl
 ```
 
 ## Design Principles

@@ -204,16 +204,10 @@ function Motor(t::Vec3)
     Motor(1f0, 0f0, 0f0, 0f0, t[1]/2f0, t[2]/2f0, t[3]/2f0, 0f0)
 end
 
-"""Motor(R, t) : rotate-then-translate, encodes (R,t) as PGA motor.
-Solves 2·A·[e01,e02,e03]ᵀ = t where A = [[s,-b12,-b13],[b12,s,-b23],[b13,b23,s]], det(A)=s."""
-function Motor(R::Rotor, t::Vec3)
-    s = R.s; b12 = R.xy; b13 = R.xz; b23 = R.yz
-    tx = t[1]; ty = t[2]; tz = t[3]
-    inv2s = 0.5f0 / s
-    e01 = ( (s*s + b23*b23)*tx + (b12*s - b13*b23)*ty + (b13*s + b12*b23)*tz) * inv2s
-    e02 = (-(b12*s + b13*b23)*tx + (s*s + b13*b13)*ty + (s*b23 - b12*b13)*tz) * inv2s
-    e03 = ( (b12*b23 - b13*s)*tx - (s*b23 + b12*b13)*ty + (s*s + b12*b12)*tz) * inv2s
-    Motor(s, b12, b13, b23, e01, e02, e03, 0f0)
+"""Motor(R, t) : rotate-then-translate, encodes (R,t) as exact PGA motor T(t) * R.
+Singularity-free for all rotations (including 180° where R.s == 0) and preserves e0123."""
+@inline function Motor(R::Rotor, t::Vec3)
+    _pga_product(Motor(t), Motor(R))
 end
 
 Motor(t::Vec3, R::Rotor) = Motor(R, t)
@@ -221,19 +215,111 @@ Motor(t::Vec3, R::Rotor) = Motor(R, t)
 """Extract the rotation part of a motor as a Rotor."""
 @inline motor_rotor(M::Motor) = Rotor(M.s, M.e12, M.e13, M.e23)
 
-"""Extract the translation (origin) of a motor."""
+"""Extract the translation (origin) of a motor via exact PGA T = M * ~R."""
 @inline function motor_origin(M::Motor)
-    s = M.s; b12 = M.e12; b13 = M.e13; b23 = M.e23
-    Vec3(2f0*(M.e01*s  - M.e02*b12 - M.e03*b13),
-         2f0*(M.e01*b12 + M.e02*s  - M.e03*b23),
-         2f0*(M.e01*b13 + M.e02*b23 + M.e03*s ))
+    T = _pga_product(M, Motor(M.s, -M.e12, -M.e13, -M.e23, 0f0, 0f0, 0f0, 0f0))
+    Vec3(2f0 * T.e01, 2f0 * T.e02, 2f0 * T.e03)
 end
 
-"""Motor reverse ~M : inverse for normalised motors."""
-function motor_reverse(M::Motor)
-    R_inv = rotor_reverse(motor_rotor(M))
-    Motor(R_inv, -apply_rotor(R_inv, motor_origin(M)))
+"""Motor reverse ~M : exact inverse for normalised motors (no 180° singularity)."""
+@inline function motor_reverse(M::Motor)
+    Motor(M.s, -M.e12, -M.e13, -M.e23, -M.e01, -M.e02, -M.e03, M.e0123)
 end
+
+"""
+    rotor_from_basis(ex::Vec3, ey::Vec3, ez::Vec3) → Rotor
+
+Build a unit Rotor mapping the world axes `(e₁, e₂, e₃)` to the right-handed
+orthonormal basis `(ex, ey, ez)`. Numerically stable at all angles including 180°
+via Shepperd's method.
+"""
+function rotor_from_basis(ex::Vec3, ey::Vec3, ez::Vec3)
+    m11, m21, m31 = ex[1], ex[2], ex[3]
+    m12, m22, m32 = ey[1], ey[2], ey[3]
+    m13, m23, m33 = ez[1], ez[2], ez[3]
+    tr = m11 + m22 + m33
+    if tr > 0f0
+        S = 2f0 * sqrt(tr + 1f0)
+        w  = 0.25f0 * S
+        qx = (m32 - m23) / S
+        qy = (m13 - m31) / S
+        qz = (m21 - m12) / S
+    elseif m11 > m22 && m11 > m33
+        S = 2f0 * sqrt(max(1f0 + m11 - m22 - m33, 1f-12))
+        w  = (m32 - m23) / S
+        qx = 0.25f0 * S
+        qy = (m12 + m21) / S
+        qz = (m13 + m31) / S
+    elseif m22 > m33
+        S = 2f0 * sqrt(max(1f0 + m22 - m11 - m33, 1f-12))
+        w  = (m13 - m31) / S
+        qx = (m12 + m21) / S
+        qy = 0.25f0 * S
+        qz = (m23 + m32) / S
+    else
+        S = 2f0 * sqrt(max(1f0 + m33 - m11 - m22, 1f-12))
+        w  = (m21 - m12) / S
+        qx = (m13 + m31) / S
+        qy = (m23 + m32) / S
+        qz = 0.25f0 * S
+    end
+    # Map quaternion (w, qx, qy, qz) → GA Rotor (s, e12, e13, e23) = (w, -qz, qy, -qx)
+    _normalize_rotor(Rotor(w, -qz, qy, -qx))
+end
+
+"""
+    motor_from_frame(origin::Vec3, ez::Vec3; up::Vec3=Vec3(0f0,0f0,1f0)) → Motor
+
+Construct a PGA `Motor` placing a local right-handed frame at `origin` with
+local `+Z` aligned to `normalize(ez)` and local `+Y` projected toward `up`
+(automatically picks an orthogonal fallback if `ez ∥ up`).
+"""
+function motor_from_frame(origin::Vec3, ez::Vec3; up::Vec3 = Vec3(0f0, 0f0, 1f0))
+    ẑ = normalize(ez)
+    ref = abs(dot(ẑ, normalize(up))) < 0.99f0 ? normalize(up) :
+          (abs(ẑ[1]) < 0.9f0 ? Vec3(1f0, 0f0, 0f0) : Vec3(0f0, 1f0, 0f0))
+    x̂ = normalize(cross(ref, ẑ))
+    ŷ = cross(ẑ, x̂)
+    Motor(rotor_from_basis(x̂, ŷ, ẑ), origin)
+end
+
+"""Unit world-space direction of a motor frame's local X, Y, or Z axis."""
+@inline motor_xaxis(M::Motor) = apply_rotor(motor_rotor(M), Vec3(1f0, 0f0, 0f0))
+@inline motor_yaxis(M::Motor) = apply_rotor(motor_rotor(M), Vec3(0f0, 1f0, 0f0))
+@inline motor_zaxis(M::Motor) = apply_rotor(motor_rotor(M), Vec3(0f0, 0f0, 1f0))
+
+"""
+    motor_align(M_port_local::Motor, M_target_world::Motor) → Motor
+
+PGA rigid-body assembly operator: returns the placement motor `M_part` such that
+`M_part * M_port_local == M_target_world`.
+"""
+@inline motor_align(M_port_local::Motor, M_target_world::Motor) =
+    M_target_world * motor_reverse(M_port_local)
+
+"""
+    PortFrame(motor::Motor, r_bore_mm::Float32, r_flange_mm::Float32, name::Symbol)
+
+Standard PGA mechanical/fluidic interface port:
+- `motor`       : rigid SE(3) frame at the flange mating face, with local `+Z`
+                  pointing **outward** from the component along the bore axis.
+- `r_bore_mm`   : internal fluid bore radius [mm]
+- `r_flange_mm` : outer flange radius [mm]
+- `name`        : symbolic port identifier (e.g. `:ox_inlet`, `:discharge`)
+"""
+struct PortFrame
+    motor       :: Motor
+    r_bore_mm   :: Float32
+    r_flange_mm :: Float32
+    name        :: Symbol
+end
+
+PortFrame(m::Motor, r_bore::Real, r_flange::Real, name::Symbol = :port) =
+    PortFrame(m, Float32(r_bore), Float32(r_flange), name)
+
+"""Transform a local `PortFrame` into world space via placement `Motor` `M`."""
+@inline transform_port(pf::PortFrame, M::Motor) =
+    PortFrame(M * pf.motor, pf.r_bore_mm, pf.r_flange_mm, pf.name)
 
 """Motor composition.  (M1 * M2)(p) = M1(M2(p))."""
 Base.:*(M1::Motor, M2::Motor) = _pga_product(M1, M2)
@@ -341,34 +427,38 @@ For a screw (rotation + translation along axis):
   B = θ·B_rot + d·B_ideal
 """
 function motor_log(M::Motor)
-    s   = clamp(M.s, -1f0, 1f0)
-    θ   = acos(abs(s))
-    sinθ = sin(θ)
+    # Canonical positive scalar hemisphere for shortest-arc screw geodesic
+    if M.s < 0f0
+        M = Motor(-M.s, -M.e12, -M.e13, -M.e23, -M.e01, -M.e02, -M.e03, -M.e0123)
+    end
+    sinθ = sqrt(M.e12^2 + M.e13^2 + M.e23^2)
 
     if sinθ < 1f-6
         return Motor(0f0, M.e12, M.e13, M.e23, M.e01, M.e02, M.e03, 0f0)
     end
 
-    sgn = s < 0f0 ? -1f0 : 1f0
-    c   = θ / sinθ
+    θ      = atan(sinθ, M.s)
+    inv_sc = θ / sinθ
+    b12    = inv_sc * M.e12
+    b13    = inv_sc * M.e13
+    b23    = inv_sc * M.e23
 
-    lb12 = sgn * M.e12 * c
-    lb13 = sgn * M.e13 * c
-    lb23 = sgn * M.e23 * c
+    # Exact dual-number screw pitch coupling via e0123
+    α = M.e0123 * inv_sc
+    k = α * (sinθ - θ * M.s) / (θ * θ * θ)
 
-    cotθ = cos(θ) / sinθ
-    le01 = sgn * (M.e01 * c - M.s * M.e01 * cotθ * (1f0 - sgn))
-    le02 = sgn * (M.e02 * c - M.s * M.e02 * cotθ * (1f0 - sgn))
-    le03 = sgn * (M.e03 * c - M.s * M.e03 * cotθ * (1f0 - sgn))
+    le01 = inv_sc * (M.e01 + k * b23)
+    le02 = inv_sc * (M.e02 - k * b13)
+    le03 = inv_sc * (M.e03 + k * b12)
 
-    Motor(0f0, lb12, lb13, lb23, le01, le02, le03, 0f0)
+    Motor(0f0, b12, b13, b23, le01, le02, le03, 0f0)
 end
 
 """
     motor_exp(B::Motor) → Motor
 
-Exponential map: given a screw bivector B, returns the unit PGA motor exp(B).
-B should have zero scalar and zero e0123 components.
+Exponential map: given a screw bivector B, returns the unit PGA motor exp(B)
+including the exact dual-number `e0123` pitch component.
 """
 function motor_exp(B::Motor)
     θ² = B.e12^2 + B.e13^2 + B.e23^2
@@ -379,21 +469,21 @@ function motor_exp(B::Motor)
     end
 
     c  = cos(θ)
-    sc = sin(θ) / θ
+    s  = sin(θ)
+    sc = s / θ
 
-    rs   = c
-    rb12 = sc * B.e12
-    rb13 = sc * B.e13
-    rb23 = sc * B.e23
+    # Exact dual-number pitch invariant α = B_rot ∧ B_ideal (e0123 coefficient)
+    α = B.e12 * B.e03 - B.e13 * B.e02 + B.e23 * B.e01
+    k = α * (s - θ * c) / (θ² * θ)
 
-    dot_ri = B.e12*B.e01 + B.e13*B.e02 + B.e23*B.e03
-    coeff  = (c - sc) / θ²
-
-    ie01 = sc*B.e01 + coeff * dot_ri * B.e12
-    ie02 = sc*B.e02 + coeff * dot_ri * B.e13
-    ie03 = sc*B.e03 + coeff * dot_ri * B.e23
-
-    Motor(rs, rb12, rb13, rb23, ie01, ie02, ie03, 0f0)
+    Motor(c,
+          sc * B.e12,
+          sc * B.e13,
+          sc * B.e23,
+          sc * B.e01 - k * B.e23,
+          sc * B.e02 + k * B.e13,
+          sc * B.e03 - k * B.e12,
+          α * sc)
 end
 
 """
@@ -406,9 +496,7 @@ Follows the true screw geodesic between the two poses.
 """
 function slerp_se3(M1::Motor, M2::Motor, t::Float32)
     # Relative motor: M1⁻¹ · M2  (using PGA reverse as inverse for unit motors)
-    M1r = Motor(M1.s, -M1.e12, -M1.e13, -M1.e23,
-                -M1.e01, -M1.e02, -M1.e03, M1.e0123)
-    Δ   = _pga_product(M1r, M2)
+    Δ   = _pga_product(motor_reverse(M1), M2)
     Δ   = Δ.s < 0f0 ? Motor(-Δ.s,-Δ.e12,-Δ.e13,-Δ.e23,
                               -Δ.e01,-Δ.e02,-Δ.e03,-Δ.e0123) : Δ
     B   = motor_log(Δ)
@@ -420,20 +508,20 @@ end
 slerp_se3(M1::Motor, M2::Motor, t::Real) = slerp_se3(M1, M2, Float32(t))
 
 """PGA geometric product of two motors.
-Product table for R(3,0,1): e0²=0, e1²=e2²=e3²=+1."""
+Exact product table for R(3,0,1) matching `apply_rotor` (e0²=0, e1²=e2²=e3²=+1)."""
 @inline function _pga_product(A::Motor, B::Motor)
-    s    = A.s*B.s    - A.e12*B.e12  - A.e13*B.e13  - A.e23*B.e23
-    e12  = A.s*B.e12  + A.e12*B.s    - A.e13*B.e23   + A.e23*B.e13
-    e13  = A.s*B.e13  + A.e13*B.s    + A.e12*B.e23   - A.e23*B.e12
-    e23  = A.s*B.e23  + A.e23*B.s    - A.e12*B.e13   + A.e13*B.e12
-    e01  = A.s*B.e01  + A.e01*B.s    - A.e12*B.e02   + A.e02*B.e12  -
-           A.e23*B.e0123 - A.e0123*B.e23
-    e02  = A.s*B.e02  + A.e02*B.s    + A.e12*B.e01   - A.e01*B.e12  -
-           A.e13*B.e0123 - A.e0123*B.e13
-    e03  = A.s*B.e03  + A.e03*B.s    - A.e23*B.e01   + A.e01*B.e23  +
-           A.e12*B.e0123 + A.e0123*B.e12
-    e0123= A.s*B.e0123+ A.e0123*B.s  + A.e12*B.e03   - A.e03*B.e12  +
-           A.e13*B.e02  - A.e02*B.e13 + A.e23*B.e01   - A.e01*B.e23
+    s     = A.s*B.s     - A.e12*B.e12   - A.e13*B.e13   - A.e23*B.e23
+    e12   = A.s*B.e12   + A.e12*B.s     - A.e13*B.e23   + A.e23*B.e13
+    e13   = A.s*B.e13   + A.e13*B.s     + A.e12*B.e23   - A.e23*B.e12
+    e23   = A.s*B.e23   + A.e23*B.s     - A.e12*B.e13   + A.e13*B.e12
+    e01   = A.s*B.e01   + A.e01*B.s     + A.e12*B.e02   - A.e02*B.e12   +
+            A.e13*B.e03 - A.e03*B.e13   - A.e23*B.e0123 - A.e0123*B.e23
+    e02   = A.s*B.e02   + A.e02*B.s     - A.e12*B.e01   + A.e01*B.e12   +
+            A.e23*B.e03 - A.e03*B.e23   + A.e13*B.e0123 + A.e0123*B.e13
+    e03   = A.s*B.e03   + A.e03*B.s     - A.e13*B.e01   + A.e01*B.e13   -
+            A.e23*B.e02 + A.e02*B.e23   - A.e12*B.e0123 - A.e0123*B.e12
+    e0123 = A.s*B.e0123 + A.e0123*B.s   + A.e12*B.e03   + A.e03*B.e12   -
+            A.e13*B.e02 - A.e02*B.e13   + A.e23*B.e01   + A.e01*B.e23
     Motor(s, e12, e13, e23, e01, e02, e03, e0123)
 end
 

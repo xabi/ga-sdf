@@ -20,9 +20,10 @@ Noyau léger 100 % CPU multithread (~2–3 s au chargement, sans dépendances lo
 - `PGAMotor`, `PGAMultivector`, `PGAPlane`, `PGALine`, `PGAPoint`, `PGAIdealLine`
 
 ### Rotors / Motors / PGA
-- `make_rotor(B, θ)`, `make_rotor_from_axis(v, θ)`, `rotor_reverse`, `apply_rotor`
-- `motor_reverse`, `apply_motor`, `motor_to_local`, `slerp`, `slerp_se3`, `in_frame`
-- `pga(M)`, `motor(M)`, `motor_log`, `motor_exp`, `screw_bivector`, `motor_from_screw`
+- `make_rotor(B, θ)`, `make_rotor_from_axis(v, θ)`, `rotor_reverse`, `apply_rotor`, `rotor_from_basis`
+- `motor_rotor`, `motor_origin`, `motor_reverse`, `apply_motor`, `motor_to_local`, `motor_from_frame`, `motor_xaxis`, `motor_yaxis`, `motor_zaxis`, `motor_align`
+- `PortFrame(motor, r_bore_mm, r_flange_mm, name)`, `transform_port(pf, M)` — protocole d’interfaces mécaniques/fluides PGA
+- `slerp`, `slerp_se3`, `in_frame`, `pga(M)`, `motor(M)`, `motor_log`, `motor_exp`, `screw_bivector`, `motor_from_screw`
 - `pga_zaxis(cx, cy)`, `pga_xaxis(cy, cz)`, `pga_yaxis(cx, cz)`
 - `radial_copies(p, n, Π_a, Π_b)` — point original + `n` copies réparties sur $2\pi/(n+1)$
 - `screw_copies(p, n, Π_a, Π_b, dθ, dz)` — réplication hélicoïdale PGA
@@ -52,7 +53,7 @@ Noyau léger 100 % CPU multithread (~2–3 s au chargement, sans dépendances lo
 ## src/lattice.jl — Primitif `Lattice` (façon PicoGK)
 
 - `Lattice()`, `add_sphere!(lat, center, r)`, `add_beam!(lat, p0, p1, r0, r1; round_caps)`, `add_polyline!(lat, pts, r0, r1; round_caps)`
-- `lattice_bbox(lat; pad)`, `rasterize_lattice!(grid, lat)`, `voxelize_lattice(lat, ...)`
+- `lattice_bbox(lat; pad)`, `transform_lattice(lat, M)`, `rasterize_lattice!(grid, lat)`, `voxelize_lattice(lat, ...)`
 
 ---
 
@@ -65,6 +66,16 @@ Noyau léger 100 % CPU multithread (~2–3 s au chargement, sans dépendances lo
 - `extract_mesh(grid; iso=0f0)` → `(verts, tris)` (Marching Cubes sparse par blocs avec halo)
 - `export_mesh(grid, path_base; formats=(:vtk,))`, `export_stl(grid, filename)` (STL binaire rapide), `export_vtk(grid, filename)` (`.vtu` ParaView)
 - `decimate_stl(input_path; output, target_faces, ratio, agg)` — décimation QEM C++ via `uv run scripts/decimate.py` (`fast-simplification`, soudure de sommets + Quadric Edge Collapse)
+
+---
+
+## src/dfm.jl — Vérification DFM Impression 3D Métal (LPBF / SLM)
+
+- `LPBF_MACHINES` (`:eos_m290`, `:eos_m400`, `:slm_280`, `:slm_500`, `:velo3d_sapphire`), `OverhangReport`, `read_binary_stl(filename)`
+- `analyze_overhang(grid | (verts, tris) | stl_path; build_dir, max_overhang_deg=45, severe_overhang_deg=60, plate_tol_mm, max_pct)` — surface et `%` de porte-à-faux non supporté (exclusion du plateau) + localisation `worst_z_mm`
+- `find_best_build_orientation(target; candidates)` — teste 14 orientations (6 cardinales + 8 inclinées à `45°`) et classe selon la pénalité de support LPBF
+- `check_build_volume(bbox | report | grid; machine=:eos_m290)` — compatibilité plateau (avec rotation `90°` XY) et marges en mm
+- `export_overhang_vtk(target, filename; ...)` — export `.vtu` ParaView avec champs scalaires par triangle (`overhang_deg`, `overhang_class`)
 
 ---
 
@@ -93,13 +104,18 @@ Noyau léger 100 % CPU multithread (~2–3 s au chargement, sans dépendances lo
 - Contour Rao $C^1$, Bartz + Gnielinski × Dean, $N$ canaux hélicoïdaux à rayon variable répliqués par PGA `radial_copies` et rastérisés en `Lattice`, 2 tores collecteurs + flood-fill 100 % canaux ouverts et zéro percement.
 
 ### `rocket_engine.jl` — Moteur-fusée Methalox monolithique complet (Tuyère + Injecteur)
-- `RocketEngineSpec`, `size_rocket_engine`, `build_rocket_engine`, `verify_rocket_engine`, `export_rocket_engine`
-- Assemblage monolithique imprimable : transfert régénératif interne direct des 28 canaux hélicoïdaux dans le plénum Fuel de l’injecteur coaxial à swirl + dôme LOX à treillis `Lattice` + bride de fixation banc d’essai (12 boulons PGA) + flood-fill bout-en-bout zéro fuite.
+- `RocketEngineSpec`, `size_rocket_engine`, `rocket_engine_ports`, `build_rocket_engine`, `verify_rocket_engine`, `export_rocket_engine`
+- Assemblage monolithique imprimable **auto-porteur LPBF** (`lpbf_self_supporting=true` par défaut : convergent `≤ 41,5°`, voûte conique `46°` imbriquée, dôme ogive `47°`, brides chanfreinées `48°`, tore & port *teardrop* posés sur plateau — `< 0,5 %` de porte-à-faux `> 45°`, compatible EOS M290) avec transfert régénératif interne direct des 28 canaux dans le plénum Fuel + flood-fill bout-en-bout zéro fuite.
 
 ### `centrifugal_pump.jl` — Pompe centrifuge cryogénique à entraînement électrique (*e-pump*)
-- `CentrifugalPumpSpec`, `size_centrifugal_pump`, `build_centrifugal_pump`, `verify_centrifugal_pump`, `export_centrifugal_pump`
+- `CentrifugalPumpSpec`, `size_centrifugal_pump`, `centrifugal_pump_ports`, `build_centrifugal_pump`, `verify_centrifugal_pump`, `export_centrifugal_pump`
 - Dimensionnement Euler + glissement Wiesner + NPSH + puissance/couple moteur électrique brushless (32 000 tr/min, 13 kW arbre).
-- 2 pièces distinctes sur `SparseGrid` : rotor (inducteur hélicoïdal 3 pales + 7+7 aubes courbées PGA + arbre à méplat moteur) et carter (volute spirale `Lattice` à section croissante + `sparse_offset` + diffuseur tangentiel + bride moteur arrière 6 boulons PGA) + vérif 3D **0,0 mm³ collision rotor/stator**.
+- 2 pièces distinctes sur `SparseGrid` (plaçables par `M_world::Motor`) : rotor (inducteur hélicoïdal 3 pales + 7+7 aubes courbées continues à congés + arbre à méplat moteur) et carter (volute spirale `Lattice` à section croissante + `sparse_offset` + diffuseur tangentiel + bride moteur arrière 6 boulons PGA) + vérif 3D **0,0 mm³ collision rotor/stator**.
+
+### `propulsion_assembly.jl` — Assemblage complet 10 kN Methalox à pompes électriques (*powerpack* PGA `SE(3)`)
+- `PropulsionAssemblySpec`, `size_propulsion_assembly`, `route_se3_duct`, `route_nozzle_hugging_duct`, `build_propulsion_assembly`, `verify_propulsion_assembly`, `export_propulsion_assembly`
+- Réunit dans une seule `SparseGrid` le moteur monolithique LPBF (`RocketEngine`), les 2 *e-pumps* LOX et CH₄ symétriques à hauteur de tête placées par `Motor` PGA, leurs 2 moteurs brushless à 12 ailettes, la conduite LOX courbée `route_se3_duct`, la **conduite de descente CH₄ épousant le profil extérieur exact de la chambre, du col et du divergent de Rao (`route_nozzle_hugging_duct` + colliers-brides)**, et un treillis structural `Lattice`.
+- Vérification 3D bout-en-bout : aspiration pompe LOX → chambre, aspiration pompe CH₄ → 28/28 canaux régénératifs → plénum → chambre, zéro fuite croisée/externe, 0,0 mm³ de collision sur les 2 rotors, zéro rognage sur les 6 faces.
 
 ---
 

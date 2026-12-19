@@ -18,6 +18,7 @@
 - [x] `regen_nozzle.jl` — Tuyère fusée Rao à 28 canaux hélicoïdaux régénératifs + flood-fill 100 % canaux ouverts
 - [x] `rocket_engine.jl` — **Moteur-fusée Methalox monolithique complet** (`regen_nozzle` + `swirl_injector` couplés : transfert régénératif direct 28 canaux → plénum Fuel, flood-fill bout-en-bout zéro fuite)
 - [x] `centrifugal_pump.jl` — **Pompe centrifuge cryo électrique (*e-pump*)** : inducteur hélicoïdal 3 pales + rouet 7+7 aubes PGA + volute spirale `Lattice`/`sparse_offset` + bride moteur brushless + vérif 3D 0,0 mm³ collision rotor/stator
+- [x] `propulsion_assembly.jl` — **Assemblage complet 10 kN Methalox à pompes électriques (*powerpack* PGA `SE(3)`)** : moteur central + pompe LOX + pompe CH₄ placés par `Motor`/`PortFrame` + 2 moteurs brushless à ailettes + 2 conduites cryo 3D courbées (`route_se3_duct` / `slerp_se3`) + treillis `Lattice` + vérif 3D bout-en-bout zéro fuite & 0,0 mm³ collision
 - [x] **Décimation QEM C++** (`scripts/decimate.py` + wrapper Julia `decimate_stl` via `uv` + `fast-simplification`, ~30–45× de réduction sur les STL haute résolution)
 - [ ] **Aérospike régénératif v2** : réécrire le spike à ailettes hélicoïdales directement sur le nouveau noyau `SparseGrid` + `Lattice` (sans CEM)
 - [ ] **Validation CFD / FEA externe** : pipeline propre `.stl`/`.vtu` → OpenFOAM ou CalculiX sur les cavités fluides extraites
@@ -25,4 +26,5 @@
 ## Workflow & Qualité
 
 - [x] Suite de tests automatisée (`Pkg.test()` avec `test/runtests.jl`)
-- [ ] **Vérification de porte-à-faux (overhang DFM)** directement sur les normales extraites de `SparseGrid` (alerte angle > 45° pour impression LPBF)
+- [x] **Vérification de porte-à-faux (overhang DFM)** (`src/dfm.jl` : `analyze_overhang`, `find_best_build_orientation`, `check_build_volume`, `export_overhang_vtk` avec champs scalaires ParaView)
+- [x] **Moteur monolithique 100 % auto-porteur LPBF** : convergent `41,5°`, voûte conique imbriquée `46°` (face chaude + plénum Fuel + cloison), dôme LOX ogive `47°`, coiffes swirl coniques, brides chanfreinées `48°` et tore/port en goutte d’eau posés sur plateau (`> 45°` : `12,2 % → 0,2 %`, `> 60°` : `9,0 % → 0,1 %`, compatible EOS M290)

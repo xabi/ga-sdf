@@ -35,4 +35,11 @@ using GaSdf
     @test safety.zero_internal_cross_leak
     @test safety.zero_wall_burn_through
     @test safety.zero_exterior_leak
+
+    # 4. Native LPBF metal 3D-printing DFM verification (self-supporting + EOS M290 envelope)
+    dfm = analyze_overhang(model.solid; build_dir=Vec3(0f0, 0f0, 1f0), max_pct=2.0, verbose=true)
+    @test dfm.overhang_pct < 2.0
+    @test dfm.severe_pct   < 1.0
+    @test dfm.passes
+    @test check_build_volume(dfm; machine=:eos_m290).fits
 end

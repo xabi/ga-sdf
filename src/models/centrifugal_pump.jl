@@ -220,19 +220,21 @@ function size_centrifugal_pump(spec::CentrifugalPumpSpec; verbose::Bool = true)
     r_vol_throat_mm = clamp(sqrt(A_throat_m2 / π) * 1e3, 3.8, 10.0)
     r_vol_start_mm  = max(0.38 * r_vol_throat_mm, 2.0)
 
-    # Ports & tangential conical discharge diffuser (decelerate flow to ~10 m/s)
+    # Ports & tangential conical discharge diffuser (decelerate flow to ~10 m/s;
+    # always extend past the θ=90° outer volute radius so discharge flange clears volute!)
     r_inlet_mm     = R_eye_mm + spec.clearance_mm
     r_discharge_mm = clamp(nozzle_radius(Q; v_target=10.0) * 1e3, r_vol_throat_mm + 1.5, 13.0)
-    L_diffuser_mm  = max((r_discharge_mm - r_vol_throat_mm) / tan(deg2rad(6.0)), 22.0)
+    L_diffuser_mm  = max((r_discharge_mm - r_vol_throat_mm) / tan(deg2rad(6.0)),
+                         R_tip_mm + spec.clearance_mm + 2.0 * r_vol_throat_mm + 8.0, 26.0)
 
     # Pressure casing thickness (Lamé + DFM)
     σ_allow = spec.σ_y_Pa / 2.0
     t_lame  = R_tip_mm * (sqrt((σ_allow + spec.dp_Pa) / (σ_allow - spec.dp_Pa)) - 1.0)
     t_casing_mm = max(t_lame, spec.casing_t_mm)
 
-    # Rear electric brushless motor mounting interface
+    # Rear electric brushless motor mounting interface (bolts clear volute for wrench access)
     L_shaft_mm        = 18.0
-    R_motor_bolt_mm   = max(R_tip_mm + 4.0, 28.0)
+    R_motor_bolt_mm   = max(R_tip_mm + spec.clearance_mm + r_vol_throat_mm + spec.r_bolt_mm + 2.0, 28.0)
     R_motor_flange_mm = R_motor_bolt_mm + spec.r_bolt_mm + 4.5
 
     sizing = CentrifugalPumpSizing(
@@ -272,17 +274,63 @@ struct CentrifugalPumpModel
 end
 
 """
-    build_centrifugal_pump(sizing::CentrifugalPumpSizing; resolution=0.35f0, verbose=true)
-        → CentrifugalPumpModel
+    centrifugal_pump_ports(s::CentrifugalPumpSizing) → NamedTuple
+
+Return the PGA `PortFrame`s of the centrifugal e-pump in its local frame:
+- `suction`     : axial `+Z` suction inlet flange
+- `discharge`   : tangential `+Y` discharge diffuser flange
+- `motor_mount` : rear `-Z` electric brushless motor mounting flange
+"""
+function centrifugal_pump_ports(s::CentrifugalPumpSizing)
+    p      = s.spec
+    R_tip  = Float32(s.R_tip_mm)
+    b2     = Float32(s.b2_mm)
+    b1     = Float32(s.b1_mm)
+    t_shd  = Float32(s.t_shroud_mm)
+    L_ind  = Float32(s.L_inducer_mm)
+    clr    = Float32(p.clearance_mm)
+    t_cas  = Float32(s.t_casing_mm)
+    r_vol1 = Float32(s.r_vol_throat_mm)
+    r_in   = Float32(s.r_inlet_mm)
+    r_out  = Float32(s.r_discharge_mm)
+    L_diff = Float32(s.L_diffuser_mm)
+    r_sh   = Float32(s.r_shaft_mm)
+    R_mflg = Float32(s.R_motor_flange_mm)
+
+    z_vol_mid       = t_shd + 0.5f0 * b2
+    z_imp_front     = t_shd + b1
+    z_ind_lo        = z_imp_front + 0.5f0
+    z_ind_hi        = z_ind_lo + L_ind
+    z_inlet_end     = z_ind_hi + 12.0f0
+    z_back_wall_in  = -clr
+    z_back_wall_out = z_back_wall_in - max(t_cas * 1.4f0, 4.5f0)
+    R_vol_exit      = R_tip + clr + 0.5f0 + r_vol1
+    flange_in_r     = r_in  + t_cas + 4.5f0
+    flange_out_r    = r_out + t_cas + 4.5f0
+
+    suction     = PortFrame(motor_from_frame(Vec3(0f0, 0f0, z_inlet_end), Vec3(0f0, 0f0, 1f0)),
+                            r_in, flange_in_r, :suction)
+    discharge   = PortFrame(motor_from_frame(Vec3(R_vol_exit, L_diff, z_vol_mid), Vec3(0f0, 1f0, 0f0)),
+                            r_out, flange_out_r, :discharge)
+    motor_mount = PortFrame(motor_from_frame(Vec3(0f0, 0f0, z_back_wall_out), Vec3(0f0, 0f0, -1f0)),
+                            r_sh + clr, R_mflg, :motor_mount)
+    (suction = suction, discharge = discharge, motor_mount = motor_mount)
+end
+
+"""
+    build_centrifugal_pump(sizing::CentrifugalPumpSizing; resolution=0.35f0,
+                           dom=nothing, M_world=Motor(), verbose=true) → CentrifugalPumpModel
 
 Construct both the rotating `impeller` (3-blade helical inducer + 7+7 PGA
 backward-curved blades + hub + keyed motor shaft) and the stationary spiral
 volute `casing` (tapered `Lattice` volute + `sparse_offset` uniform pressure
 shell + axial inlet + tangential discharge diffuser + rear electric motor
-flange) on one shared `SparseGrid`.
+flange) on one shared `SparseGrid`, optionally placed via PGA `M_world`.
 """
 function build_centrifugal_pump(s::CentrifugalPumpSizing;
                                 resolution::Real = 0.35f0,
+                                dom::Union{Nothing, SparseGrid} = nothing,
+                                M_world::Motor = Motor(),
                                 verbose::Bool = true)
     res   = Float32(resolution)
     p     = s.spec
@@ -365,7 +413,11 @@ function build_centrifugal_pump(s::CentrifugalPumpSizing;
     bmax = Vec3(x_hi, y_hi, z_hi)
 
     t0 = time()
-    dom = make_grid(bmin, bmax, res; bg_value = 10f0 * res)
+    if dom === nothing
+        dom = make_grid(bmin, bmax, res; bg_value = 10f0 * res)
+    else
+        res = voxel_size(dom)
+    end
     verbose && println("\n=== build_centrifugal_pump ($(p.n_blades)+$(p.n_splitters) blades, $(p.n_inducer_blades) inducer, res=$(res) mm) ===")
     verbose && println("  Domain : $(dom.dims[1])×$(dom.dims[2])×$(dom.dims[3]) voxels")
 
@@ -479,7 +531,9 @@ function build_centrifugal_pump(s::CentrifugalPumpSizing;
         max(d_rot, min(d_env_imp, min(d_env_ind, d_env_sh)))
     end
 
-    impeller_grid = voxelize_on(rotor_sdf, dom; verbose=false)
+    is_identity_M = (M_world == Motor())
+    rotor_world_sdf = is_identity_M ? rotor_sdf : (pt -> rotor_sdf(motor_to_local(M_world, pt)))
+    impeller_grid = voxelize_on(rotor_world_sdf, dom; verbose=false)
     sparse_compact!(impeller_grid; min_abs = 2.5f0 * res)
 
     # ── PART 2: STATIONARY SPIRAL VOLUTE CASING + MOTOR MOUNTING FLANGE ───────
@@ -495,7 +549,8 @@ function build_centrifugal_pump(s::CentrifugalPumpSizing;
         d_suction = max(r - r_in, max(z_imp_front - z, z - z_inlet_end))
         _smin(d_bay, d_suction, 1.8f0)
     end
-    fluid_grid = voxelize_on(eye_and_bay_fluid_sdf, dom; verbose=false)
+    eye_bay_world_sdf = is_identity_M ? eye_and_bay_fluid_sdf : (pt -> eye_and_bay_fluid_sdf(motor_to_local(M_world, pt)))
+    fluid_grid = voxelize_on(eye_bay_world_sdf, dom; verbose=false)
 
     # Spiral volute cavity (constant angular momentum A(θ) ∝ θ) + tangential conical diffuser
     vol_lat = Lattice()
@@ -517,13 +572,21 @@ function build_centrifugal_pump(s::CentrifugalPumpSizing;
     add_beam!(vol_lat, p_diff_start, p_diff_end, r_vol1, r_out; round_caps=false)
 
     vol_fluid_grid = empty_like(dom; bg_value = 10f0 * res)
-    rasterize_lattice!(vol_fluid_grid, vol_lat)
+    rasterize_lattice!(vol_fluid_grid, is_identity_M ? vol_lat : transform_lattice(vol_lat, M_world))
     sparse_union!(fluid_grid, vol_fluid_grid)
 
     # (2b) Uniform pressure-vessel casing via PicoGK `sparse_offset` + `sparse_subtract`!
     outer_casing = sparse_offset(fluid_grid, t_cas; redistance=true)
     # Trim offset caps cleanly flush at the suction (+Z) and discharge (+Y) flange planes
-    end_trim = voxelize_on(pt -> min(z_inlet_end - pt[3], L_diff - pt[2]), dom; verbose=false)
+    # using a tightly localized 2-beam Lattice (safe & fast inside large assembly domains!)
+    trim_lat = Lattice()
+    trim_len = t_cas + 6f0 * res
+    add_beam!(trim_lat, Vec3(0f0, 0f0, z_inlet_end), Vec3(0f0, 0f0, z_inlet_end + trim_len),
+              r_in + t_cas + 1.5f0, r_in + t_cas + 1.5f0; round_caps=false)
+    add_beam!(trim_lat, Vec3(R_vol_exit, L_diff, z_vol_mid), Vec3(R_vol_exit, L_diff + trim_len, z_vol_mid),
+              r_out + t_cas + 1.5f0, r_out + t_cas + 1.5f0; round_caps=false)
+    end_trim = empty_like(dom; bg_value = 10f0 * res)
+    rasterize_lattice!(end_trim, is_identity_M ? trim_lat : transform_lattice(trim_lat, M_world))
     sparse_subtract!(outer_casing, end_trim)
     casing_grid  = sparse_subtract(outer_casing, fluid_grid)
 
@@ -542,7 +605,8 @@ function build_centrifugal_pump(s::CentrifugalPumpSizing;
         d_mot_flg = max(r - R_mflg, max(z_back_wall_out - z, z - z_back_wall_in))
         min(d_in_flg, min(d_out_flg, d_mot_flg))
     end
-    flanges_grid = voxelize_on(casing_flanges_sdf, dom; verbose=false)
+    flanges_world_sdf = is_identity_M ? casing_flanges_sdf : (pt -> casing_flanges_sdf(motor_to_local(M_world, pt)))
+    flanges_grid = voxelize_on(flanges_world_sdf, dom; verbose=false)
     sparse_union!(casing_grid, flanges_grid)
 
     # (2d) Open suction mouth, discharge mouth, rear shaft seal bore, and 6 PGA motor bolt holes
@@ -563,15 +627,15 @@ function build_centrifugal_pump(s::CentrifugalPumpSizing;
               Vec3(0f0, 0f0, z_back_wall_out - overshoot),
               Vec3(0f0, 0f0, 0.5f0 * clr),
               r_sh + clr, r_sh + clr; round_caps=false)
-    # 6 PGA rear electric motor mounting bolts
+    # 6 PGA rear electric motor mounting bolts (strictly through rear flange, never piercing volute!)
     for b in bolt_centers
         add_beam!(openings_lat,
                   Vec3(b[1], b[2], z_back_wall_out - overshoot),
-                  Vec3(b[1], b[2], z_back_wall_in + overshoot),
+                  Vec3(b[1], b[2], z_back_wall_in + 0.5f0 * res),
                   r_bolt, r_bolt; round_caps=false)
     end
     openings_grid = empty_like(dom; bg_value = 10f0 * res)
-    rasterize_lattice!(openings_grid, openings_lat)
+    rasterize_lattice!(openings_grid, is_identity_M ? openings_lat : transform_lattice(openings_lat, M_world))
     sparse_subtract!(casing_grid, openings_grid)
     # Also ensure fluid cavity stays 100% open inside casing
     sparse_subtract!(casing_grid, fluid_grid)
@@ -589,9 +653,14 @@ function build_centrifugal_pump(s::CentrifugalPumpSizing;
         @printf("  Built  : %.2fs\n", time() - t0)
     end
 
+    bolt_centers_w   = is_identity_M ? bolt_centers : [apply_motor(M_world, b) for b in bolt_centers]
+    inlet_probe_w    = is_identity_M ? inlet_probe_pt  : apply_motor(M_world, inlet_probe_pt)
+    volute_probe_w   = is_identity_M ? volute_probe_pt : apply_motor(M_world, volute_probe_pt)
+    outlet_probe_w   = is_identity_M ? outlet_probe_pt : apply_motor(M_world, outlet_probe_pt)
+
     CentrifugalPumpModel(
-        s, res, impeller_grid, casing_grid, assembly_grid, bolt_centers,
-        inlet_probe_pt, volute_probe_pt, outlet_probe_pt)
+        s, res, impeller_grid, casing_grid, assembly_grid, bolt_centers_w,
+        inlet_probe_w, volute_probe_w, outlet_probe_w)
 end
 
 # ─────────────────────────────────────────────────────────────

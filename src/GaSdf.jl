@@ -28,12 +28,14 @@ include("sparse_grid.jl")
 include("lattice.jl")
 include("voxelizer.jl")
 include("mesh_export.jl")
+include("dfm.jl")
 include(joinpath("physics", "physics.jl"))
 include(joinpath("models", "compact_hx.jl"))
 include(joinpath("models", "swirl_injector.jl"))
 include(joinpath("models", "regen_nozzle.jl"))
 include(joinpath("models", "rocket_engine.jl"))
 include(joinpath("models", "centrifugal_pump.jl"))
+include(joinpath("models", "propulsion_assembly.jl"))
 
 # ── Exports ───────────────────────────────────────────────────
 
@@ -68,12 +70,14 @@ export sparse_sample, sparse_normal, sparse_volume_mm3, sparse_bbox
 
 # First-class Lattice primitive (PicoGK-style)
 export Lattice, LatticeSphere, LatticeBeam
-export add_sphere!, add_beam!, add_polyline!, lattice_bbox
+export add_sphere!, add_beam!, add_polyline!, lattice_bbox, transform_lattice
 export rasterize_lattice!, voxelize_lattice
 
 # GA primitives
-export hodge_dual, make_rotor, make_rotor_from_axis, rotor_reverse, apply_rotor
-export motor_reverse, apply_motor, motor_to_local
+export hodge_dual, make_rotor, make_rotor_from_axis, rotor_reverse, apply_rotor, rotor_from_basis
+export motor_rotor, motor_origin, motor_reverse, apply_motor, motor_to_local
+export motor_from_frame, motor_xaxis, motor_yaxis, motor_zaxis, motor_align
+export PortFrame, transform_port
 export slerp, rotational_symmetry_centers, geodesic_centers, midpoint
 
 # SDF primitives
@@ -116,6 +120,10 @@ export carve_path_cps!, paint_path_cps!, carve_channels_cps!
 export carve_sdf_local!
 export extract_mesh, export_stl, export_vtk, export_mesh, decimate_stl
 
+# Additive Manufacturing DFM (LPBF / SLM overhang analysis & orientation search)
+export LPBF_MACHINES, OverhangReport, read_binary_stl
+export analyze_overhang, find_best_build_orientation, check_build_volume, export_overhang_vtk
+
 # Physics constants & fluid properties
 export R_univ, g0, σ_SB
 export fluid, FLUIDS
@@ -146,10 +154,15 @@ export size_regen_nozzle, build_regen_nozzle, verify_nozzle_cooling, export_rege
 
 # Coupled engineering models — Monolithic Integrated Rocket Engine (Nozzle + Swirl Injector)
 export RocketEngineSpec, RocketEngineSizing, RocketEngineModel
-export size_rocket_engine, build_rocket_engine, verify_rocket_engine, export_rocket_engine
+export size_rocket_engine, rocket_engine_ports, build_rocket_engine, verify_rocket_engine, export_rocket_engine
 
 # Coupled engineering models — Electric Cryogenic Centrifugal Pump (e-Pump)
 export CentrifugalPumpSpec, CentrifugalPumpSizing, CentrifugalPumpModel
-export size_centrifugal_pump, build_centrifugal_pump, verify_centrifugal_pump, export_centrifugal_pump
+export size_centrifugal_pump, centrifugal_pump_ports, build_centrifugal_pump, verify_centrifugal_pump, export_centrifugal_pump
+
+# Coupled engineering models — Complete 10 kN Methalox Electric-Pump-Fed Propulsion Assembly (PGA SE(3))
+export PropulsionAssemblySpec, PropulsionAssemblySizing, PropulsionAssemblyModel
+export size_propulsion_assembly, route_se3_duct, route_nozzle_hugging_duct, build_propulsion_assembly
+export verify_propulsion_assembly, export_propulsion_assembly
 
 end # module GaSdf

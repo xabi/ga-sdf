@@ -240,8 +240,9 @@ function size_regen_nozzle(spec::RegenNozzleSpec; verbose::Bool = true)
     R_c_mm = R_t_mm * sqrt(spec.contraction_ratio)
 
     # Rao 80% bell length: L_div = bell_frac * (R_e - R_t) / tan(15°)
+    # Convergent length ≥ 1.78*(R_c - R_t) keeps peak wall angle ≤ 41.5° (< 45° LPBF self-supporting!)
     L_div_mm  = spec.bell_frac * (R_e_mm - R_t_mm) / tan(deg2rad(15.0))
-    L_conv_mm = max(1.25 * (R_c_mm - R_t_mm), 12.0)
+    L_conv_mm = max(1.78 * (R_c_mm - R_t_mm), 16.0)
 
     # Chamber cylindrical length from characteristic length L* = V_c / A_t
     V_c_mm3    = (spec.L_star_m * 1e3) * (noz.A_t * 1e6)

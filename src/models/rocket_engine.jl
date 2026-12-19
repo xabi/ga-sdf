@@ -71,8 +71,10 @@ struct RocketEngineSpec
     gap_min_mm         :: Float64
     recess_mm          :: Float64
     # External test-stand mounting ring
-    n_bolts            :: Int
-    r_bolt_mm          :: Float64
+    n_bolts              :: Int
+    r_bolt_mm            :: Float64
+    # Additive manufacturing (LPBF metal 3D printing)
+    lpbf_self_supporting :: Bool
 end
 
 function RocketEngineSpec(;
@@ -114,7 +116,8 @@ function RocketEngineSpec(;
         gap_min_mm        = 1.2,
         recess_mm         = 1.6,
         n_bolts           = 12,
-        r_bolt_mm         = 2.4)
+        r_bolt_mm         = 2.4,
+        lpbf_self_supporting = true)
     n_elements ∈ (7, 19) || error("RocketEngineSpec: n_elements must be 7 or 19")
     RocketEngineSpec(
         Float64(thrust_N), Float64(p_c_Pa), Float64(OF_ratio),
@@ -131,7 +134,7 @@ function RocketEngineSpec(;
         Float64(Cd_ox), Float64(Cd_fuel),
         Int(n_elements), Int(n_swirl_slots),
         Float64(sleeve_t_mm), Float64(gap_min_mm), Float64(recess_mm),
-        Int(n_bolts), Float64(r_bolt_mm))
+        Int(n_bolts), Float64(r_bolt_mm), Bool(lpbf_self_supporting))
 end
 
 """
@@ -285,10 +288,9 @@ function size_rocket_engine(spec::RocketEngineSpec; verbose::Bool = true)
     t_head_shell   = max(t_lame, spec.t_cold_mm + 1.2, 3.0)
 
     t_face_mm      = max(spec.recess_mm + 3.0, 4.6)
-    h_fuel_plenum  = 11.0
+    h_fuel_plenum  = spec.lpbf_self_supporting ? 8.5 : 11.0
     t_bulkhead_mm  = max(1.3 * t_head_shell, 4.2)
     h_swirl_cup    = max(2.8 * r_slot_mm + 2.4, 6.2)
-    H_dome_mm      = max(0.72 * R_c, h_swirl_cup + 10.0)
 
     Q_ox_m3s       = m_dot_ox / spec.fluid_ox.ρ
     r_ox_inlet_mm  = clamp(nozzle_radius(Q_ox_m3s; v_target=8.0) * 1e3, 5.5, 0.36 * R_c)
@@ -300,7 +302,18 @@ function size_rocket_engine(spec::RocketEngineSpec; verbose::Bool = true)
     t_mount_flange = max(2.0 * t_head_shell, 7.0)
 
     z_face_mm      = noz.z_top_mm
-    L_ox_noz       = 11.0
+    L_ox_noz       = spec.lpbf_self_supporting ? 8.5 : 11.0
+    if spec.lpbf_self_supporting
+        # Self-supporting 46° nested conical injector vault + 47° conical ogive LOX dome
+        # (total height ~320 mm — fits cleanly inside a standard EOS M290 250×250×325 mm!)
+        α_vault  = tan(deg2rad(46.0))
+        α_dome   = tan(deg2rad(47.0))
+        vault_h  = α_vault * max(R_fuel_plenum - r_fuel_out_mm, 0.0)
+        cup_cap  = r_post_out_mm * α_dome
+        H_dome_mm = vault_h + h_swirl_cup + cup_cap + 5.5
+    else
+        H_dome_mm = max(0.72 * R_c, h_swirl_cup + 10.0)
+    end
     z_top_total    = z_face_mm + t_face_mm + h_fuel_plenum + t_bulkhead_mm + H_dome_mm + L_ox_noz
     total_height   = z_top_total - noz.z_exit_mm
 
@@ -341,9 +354,105 @@ struct RocketEngineModel
     throat_probe_pt     :: Vec3     # center of nozzle throat (z = 0)
 end
 
+# Exact 2D LPBF teardrop SDF (circle of radius rm + tangent 48° V-roof ridge strictly above v >= rm*cosθ).
+# Every down-facing roof face has angle 48° from horizontal (42° < 45° overhang!) with zero side wings.
+@inline function _sdf_teardrop_2d(u::Float32, v::Float32, rm::Float32)
+    sinθ = 0.7431448f0   # sin(48°)
+    cosθ = 0.6691306f0   # cos(48°)
+    d_circ = hypot(u, v) - rm
+    d_roof = max(abs(u) * sinθ + v * cosθ - rm, rm * cosθ - v)
+    min(d_circ, d_roof)
+end
+
+# Conical self-supporting injector vault elevation z_vault(r) for LPBF mode (flat z_face otherwise).
+@inline function _engine_vault_z(e::RocketEngineSizing, r::Float32)
+    if e.spec.lpbf_self_supporting
+        α_v = 1.0355303f0   # tan(46°) → 44° overhang from vertical (< 45°!)
+        Float32(e.z_face_mm) + α_v * max(Float32(e.R_fuel_plenum_mm) - max(r, Float32(e.r_fuel_out_mm)), 0f0)
+    else
+        Float32(e.z_face_mm)
+    end
+end
+
+function _rocket_engine_geometry_params(e::RocketEngineSizing)
+    n = e.nozzle
+    p = e.spec
+    R_t    = n.R_throat_mm
+    R_c    = n.R_chamber_mm
+    R_e    = n.R_exit_mm
+    L_conv = n.L_conv_mm
+    L_div  = n.L_div_mm
+    z_exit = n.z_exit_mm
+    z_face = e.z_face_mm
+
+    t_hot  = p.t_hot_mm
+    t_cold = max(p.t_cold_mm, n.wall_t_total_mm - p.t_hot_mm - 2.0 * n.r_ch_throat_mm)
+    r_ch_t = n.r_ch_throat_mm
+    r_ch_w = n.r_ch_max_mm
+
+    r_ch_at(z::Float64) = r_ch_t + (r_ch_w - r_ch_t) * (1.0 - exp(-(z / max(0.85 * R_t, 12.0))^2))
+    function ch_center_r(z::Float64)
+        slope = _nozzle_inner_slope(z, R_t, R_c, R_e, L_conv, L_div)
+        sec_α = sqrt(1.0 + slope * slope)
+        _nozzle_inner_radius(z, R_t, R_c, R_e, L_conv, L_div) + (t_hot + r_ch_at(z)) * sec_α
+    end
+
+    z_fuel_lo  = z_face + e.t_face_mm
+    z_fuel_hi  = z_fuel_lo + e.h_fuel_plenum_mm
+    z_fuel_mid = 0.5 * (z_fuel_lo + z_fuel_hi)
+    z_bulk_hi  = z_fuel_hi + e.t_bulkhead_mm
+    z_dome_top = z_bulk_hi + e.H_dome_mm
+    L_ox_noz   = p.lpbf_self_supporting ? 8.5 : 11.0
+    z_ox_top   = z_dome_top + L_ox_noz
+    α_dome     = tan(deg2rad(47.0))
+    z_dome_base = p.lpbf_self_supporting ?
+                  (z_dome_top - α_dome * max(R_c - e.r_ox_inlet_mm, 1.0)) : z_bulk_hi
+
+    r_mani    = n.r_mani_tube_mm
+    r_port    = n.r_port_mm
+    t_mani_sh = max(t_cold * 1.15, 2.2)
+    z_mani_lo = z_exit + r_mani + t_mani_sh + 2.0
+    r_in_band_lo = maximum(_nozzle_inner_radius(clamp(z, z_exit, z_face), R_t, R_c, R_e, L_conv, L_div)
+                           for z in range(z_mani_lo - r_mani, z_mani_lo + r_mani; length=11))
+    R_torus_lo = max(ch_center_r(z_mani_lo) + 0.85 * r_mani,
+                     r_in_band_lo + t_hot + 1.5 * r_ch_w + r_mani)
+    L_port    = 11.0
+    x_port_lo = R_torus_lo + r_mani + t_mani_sh + L_port
+
+    t_hsh         = Float32(e.t_head_shell_mm)
+    r_ox_in       = Float32(e.r_ox_inlet_mm)
+    flange_ox_r   = r_ox_in + t_hsh + 4.5f0
+    flange_port_r = Float32(r_port + t_mani_sh + 3.5)
+    flange_port_t = max(Float32(t_mani_sh * 1.2), 3.0f0)
+
+    (z_fuel_lo=z_fuel_lo, z_fuel_hi=z_fuel_hi, z_fuel_mid=z_fuel_mid,
+     z_bulk_hi=z_bulk_hi, z_dome_base=z_dome_base, z_dome_top=z_dome_top, z_ox_top=z_ox_top,
+     t_cold=t_cold, r_mani=r_mani, r_port=r_port, t_mani_sh=t_mani_sh,
+     z_mani_lo=z_mani_lo, R_torus_lo=R_torus_lo, x_port_lo=x_port_lo,
+     flange_ox_r=flange_ox_r, flange_port_r=flange_port_r, flange_port_t=flange_port_t)
+end
+
+"""
+    rocket_engine_ports(e::RocketEngineSizing) → NamedTuple
+
+Return the PGA `PortFrame`s of the monolithic rocket engine in its local frame:
+- `ox_inlet`   : axial `+Z` LOX dome inlet flange
+- `fuel_inlet` : radial `+X` bottom-skirt Fuel inlet flange
+"""
+function rocket_engine_ports(e::RocketEngineSizing)
+    gp = _rocket_engine_geometry_params(e)
+    ox_inlet = PortFrame(
+        motor_from_frame(Vec3(0f0, 0f0, Float32(gp.z_ox_top)), Vec3(0f0, 0f0, 1f0)),
+        Float32(e.r_ox_inlet_mm), gp.flange_ox_r, :ox_inlet)
+    fuel_inlet = PortFrame(
+        motor_from_frame(Vec3(Float32(gp.x_port_lo), 0f0, Float32(gp.z_mani_lo)), Vec3(1f0, 0f0, 0f0)),
+        Float32(gp.r_port), gp.flange_port_r, :fuel_inlet)
+    (ox_inlet = ox_inlet, fuel_inlet = fuel_inlet)
+end
+
 """
     build_rocket_engine(sizing::RocketEngineSizing; resolution=0.35f0,
-                        add_dome_truss=true, verbose=true) → RocketEngineModel
+                        add_dome_truss=true, dom=nothing, verbose=true) → RocketEngineModel
 
 Build the complete monolithic 3D Methalox rocket engine in a single `SparseGrid`:
 - Converging-diverging Rao bell + cylindrical combustion chamber
@@ -356,6 +465,7 @@ Build the complete monolithic 3D Methalox rocket engine in a single `SparseGrid`
 function build_rocket_engine(e::RocketEngineSizing;
                              resolution::Real = 0.35f0,
                              add_dome_truss::Bool = true,
+                             dom::Union{Nothing, SparseGrid} = nothing,
                              verbose::Bool = true)
     res = Float32(resolution)
     n   = e.nozzle
@@ -370,7 +480,8 @@ function build_rocket_engine(e::RocketEngineSizing;
     z_face = e.z_face_mm
 
     t_hot  = p.t_hot_mm
-    t_cold = max(p.t_cold_mm, n.wall_t_total_mm - p.t_hot_mm - 2.0 * n.r_ch_throat_mm)
+    gp     = _rocket_engine_geometry_params(e)
+    t_cold = gp.t_cold
     r_ch_t = n.r_ch_throat_mm
     r_ch_w = n.r_ch_max_mm
 
@@ -392,25 +503,20 @@ function build_rocket_engine(e::RocketEngineSizing;
     end
 
     # Key Z stations (z = 0 is throat; z_face is injector hot face)
-    z_fuel_lo  = z_face + e.t_face_mm
-    z_fuel_hi  = z_fuel_lo + e.h_fuel_plenum_mm
-    z_fuel_mid = 0.5 * (z_fuel_lo + z_fuel_hi)
-    z_bulk_hi  = z_fuel_hi + e.t_bulkhead_mm
-    z_dome_top = z_bulk_hi + e.H_dome_mm
-    L_ox_noz   = 11.0
-    z_ox_top   = z_dome_top + L_ox_noz
+    z_fuel_lo  = gp.z_fuel_lo
+    z_fuel_hi  = gp.z_fuel_hi
+    z_fuel_mid = gp.z_fuel_mid
+    z_bulk_hi  = gp.z_bulk_hi
+    z_dome_top = gp.z_dome_top
+    z_ox_top   = gp.z_ox_top
 
     # Bottom skirt annular Fuel inlet manifold (safe clearance from hot liner)
-    r_mani    = n.r_mani_tube_mm
-    r_port    = n.r_port_mm
-    t_mani_sh = max(t_cold * 1.15, 2.2)
-    z_mani_lo = z_exit + r_mani + t_mani_sh + 2.0
-    r_in_band_lo = maximum(_nozzle_inner_radius(clamp(z, z_exit, z_face), R_t, R_c, R_e, L_conv, L_div)
-                           for z in range(z_mani_lo - r_mani, z_mani_lo + r_mani; length=11))
-    R_torus_lo = max(ch_center_r(z_mani_lo) + 0.85 * r_mani,
-                     r_in_band_lo + t_hot + 1.5 * r_ch_w + r_mani)
-    L_port    = 11.0
-    x_port_lo = R_torus_lo + r_mani + t_mani_sh + L_port
+    r_mani    = gp.r_mani
+    r_port    = gp.r_port
+    t_mani_sh = gp.t_mani_sh
+    z_mani_lo = gp.z_mani_lo
+    R_torus_lo = gp.R_torus_lo
+    x_port_lo = gp.x_port_lo
 
     # Injector radii
     R_fuel_pl  = Float32(e.R_fuel_plenum_mm)
@@ -443,18 +549,20 @@ function build_rocket_engine(e::RocketEngineSizing;
     bolt_centers = radial_copies(Vec3(R_bolt, 0f0, 0f0), p.n_bolts - 1, z_axis...)
 
     # Probe points for end-to-end verification
+    lpbf             = p.lpbf_self_supporting
     fuel_inlet_pt    = Vec3(Float32(x_port_lo) - 2f0 * res, 0f0, Float32(z_mani_lo))
     ox_inlet_pt      = Vec3(0f0, 0f0, Float32(z_ox_top) - 2f0 * res)
-    # Fuel plenum probe sits halfway between center post and ring posts (always open!)
+    # Fuel plenum probe sits halfway between center post and ring posts (follows conical vault!)
     r_fpl_probe      = length(e.element_rings) >= 2 ? Float32(0.5 * e.element_rings[2][1]) : 12f0
-    fuel_plenum_pt   = Vec3(r_fpl_probe, 0f0, Float32(z_fuel_mid))
+    z_fpl_probe      = _engine_vault_z(e, r_fpl_probe) + Float32(e.t_face_mm + 0.5 * e.h_fuel_plenum_mm)
+    fuel_plenum_pt   = Vec3(r_fpl_probe, 0f0, z_fpl_probe)
     chamber_probe_pt = Vec3(0f0, 0f0, Float32(z_face) - 10f0)
     throat_probe_pt  = Vec3(0f0, 0f0, 0f0)
 
     # Bounding box
-    flange_ox_r   = r_ox_in + t_hsh + 4.5f0
-    flange_port_r = Float32(r_port + t_mani_sh + 3.5)
-    flange_port_t = max(Float32(t_mani_sh * 1.2), 3.0f0)
+    flange_ox_r   = gp.flange_ox_r
+    flange_port_r = gp.flange_port_r
+    flange_port_t = gp.flange_port_t
     pad = Float32(t_hsh) + 6f0 * res
 
     x_lo = -max(R_mflg + pad, Float32(R_torus_lo + r_mani + t_mani_sh) + pad)
@@ -464,7 +572,11 @@ function build_rocket_engine(e::RocketEngineSizing;
     z_hi = Float32(z_ox_top) + pad
 
     t0 = time()
-    dom = make_grid(Vec3(x_lo, -y_ext, z_lo), Vec3(x_hi, y_ext, z_hi), res; bg_value = 10f0 * res)
+    if dom === nothing
+        dom = make_grid(Vec3(x_lo, -y_ext, z_lo), Vec3(x_hi, y_ext, z_hi), res; bg_value = 10f0 * res)
+    else
+        res = voxel_size(dom)
+    end
     verbose && println("\n=== build_rocket_engine ($(n.n_channels) regen ch + $(p.n_elements) swirl elems, res=$(res) mm) ===")
     verbose && println("  Domain : $(dom.dims[1])×$(dom.dims[2])×$(dom.dims[3]) voxels  (H=$(round(e.total_height_mm,digits=1)) mm)")
 
@@ -500,20 +612,29 @@ function build_rocket_engine(e::RocketEngineSizing;
     end
 
     # Float32 constants for inner SDF closures
-    z_exit_f    = Float32(z_exit)
-    z_face_f    = Float32(z_face)
-    z_fuel_lo_f = Float32(z_fuel_lo)
-    z_fuel_hi_f = Float32(z_fuel_hi)
-    z_bulk_hi_f = Float32(z_bulk_hi)
-    z_dome_top_f= Float32(z_dome_top)
-    z_ox_top_f  = Float32(z_ox_top)
-    z_mani_lo_f = Float32(z_mani_lo)
-    R_tor_lo_f  = Float32(R_torus_lo)
-    r_mani_f    = Float32(r_mani)
-    r_mani_out  = Float32(r_mani + t_mani_sh)
-    r_port_f    = Float32(r_port)
-    r_port_out  = Float32(r_port + t_mani_sh)
-    x_port_lo_f = Float32(x_port_lo)
+    z_exit_f      = Float32(z_exit)
+    z_face_f      = Float32(z_face)
+    t_face_f      = Float32(e.t_face_mm)
+    h_fpl_f       = Float32(e.h_fuel_plenum_mm)
+    t_bulk_f      = Float32(e.t_bulkhead_mm)
+    z_fuel_lo_f   = Float32(z_fuel_lo)
+    z_fuel_hi_f   = Float32(z_fuel_hi)
+    z_bulk_hi_f   = Float32(z_bulk_hi)
+    z_dome_base_f = Float32(gp.z_dome_base)
+    z_dome_top_f  = Float32(z_dome_top)
+    z_ox_top_f    = Float32(z_ox_top)
+    z_mani_lo_f   = Float32(z_mani_lo)
+    R_tor_lo_f    = Float32(R_torus_lo)
+    r_mani_f      = Float32(r_mani)
+    r_mani_out    = Float32(r_mani + t_mani_sh)
+    r_port_f      = Float32(r_port)
+    r_port_out    = Float32(r_port + t_mani_sh)
+    x_port_lo_f   = Float32(x_port_lo)
+    α_vault_f     = 1.0355303f0   # tan(46°)
+    sec_vault_f   = sqrt(1f0 + α_vault_f * α_vault_f)
+    α_dome_f      = 1.0723687f0   # tan(47°)
+    sec_dome_f    = sqrt(1f0 + α_dome_f * α_dome_f)
+    R_ch_wall_out = Float32(R_c + wall_rad_offset(z_face))
 
     # ── 1. Monolithic Outer Body (Nozzle Wall + Injector Head + LOX Dome + Skirt Torus + Mount Ring)
     function engine_outer_sdf(pt::Vec3)
@@ -521,47 +642,97 @@ function build_rocket_engine(e::RocketEngineSizing;
         r = sqrt(x * x + y * y)
         ri, ro, sc = lookup_wall(z)
 
-        # (a) Hollow Rao bell & chamber wall (z ∈ [z_exit, z_face + 1])
+        # (a) Hollow Rao bell & chamber wall (z ∈ [z_exit, z_face + 1.5])
         d_in   = (ri - r) / sc
         d_out  = (r - ro) / sc
-        d_wall = max(max(d_in, d_out), max(z_exit_f - z, z - (z_face_f + 1.5f0)))
+        d_wall = max(max(d_in, d_out), max(z_exit_f - z, z - (z_face_f + 4.0f0)))
 
-        # (b) Solid injector head cylinder (z ∈ [z_face, z_bulk_hi], radius R_head_out)
-        d_head_cyl = max(r - R_head_out, max(z_face_f - z, z - z_bulk_hi_f))
+        if lpbf
+            # (b)+(c) LPBF self-supporting injector head cylinder + 48° conical ogive LOX dome
+            d_head_cyl = max(r - R_head_out, max(z_face_f - z, z - z_dome_base_f))
+            z_dome_out_apex = z_dome_base_f + α_dome_f * (R_head_out - (r_ox_in + t_hsh))
+            d_dome_cone = _sdf_capped_cone(pt,
+                                           Vec3(0f0, 0f0, z_dome_base_f),
+                                           Vec3(0f0, 0f0, z_dome_out_apex),
+                                           R_head_out, r_ox_in + t_hsh)
+            d_head = min(d_head_cyl, d_dome_cone)
 
-        # (c) Ellipsoidal upper LOX dome above z_bulk_hi
-        dz = z - z_bulk_hi_f
-        k0 = sqrt((r / R_head_out)^2 + (max(dz, 0f0) / H_dome_out)^2)
-        k1 = sqrt((r / R_head_out^2)^2 + (max(dz, 0f0) / H_dome_out^2)^2)
-        d_ell  = k1 > 1f-8 ? k0 * (k0 - 1f0) / k1 : -min(R_head_out, H_dome_out)
-        d_dome = max(d_ell, -dz)
+            # (d) Axial LOX feed pipe + 48° self-supporting chamfered top flange
+            d_ox_neck  = _sdf_capped_cone(pt, Vec3(0f0, 0f0, z_dome_out_apex - 4f0),
+                                          Vec3(0f0, 0f0, z_ox_top_f), r_ox_in + t_hsh, r_ox_in + t_hsh)
+            d_ox_flg   = _sdf_capped_cone(pt, Vec3(0f0, 0f0, z_ox_top_f - flange_port_t),
+                                          Vec3(0f0, 0f0, z_ox_top_f), flange_ox_r, flange_ox_r)
+            dh_ox_ch   = (flange_ox_r - (r_ox_in + t_hsh)) * α_dome_f
+            d_ox_chamf = _sdf_capped_cone(pt, Vec3(0f0, 0f0, z_ox_top_f - flange_port_t - dh_ox_ch),
+                                          Vec3(0f0, 0f0, z_ox_top_f - flange_port_t),
+                                          r_ox_in + t_hsh, flange_ox_r)
+            d_head = _smin(d_head, min(d_ox_neck, min(d_ox_flg, d_ox_chamf)), 1.5f0)
 
-        d_head = min(d_head_cyl, d_dome)
+            # (e) External 12-bolt mounting ring with 48° self-supporting lower chamfer skirt
+            z_mflg_lo  = z_face_f - 0.5f0 * t_mflg
+            z_mflg_hi  = z_face_f + 0.5f0 * t_mflg
+            dh_mflg    = max(R_mflg - R_ch_wall_out, 1f0) * α_dome_f
+            d_mflg_rim = max(r - R_mflg, max(z_mflg_lo - z, z - z_mflg_hi))
+            d_mflg_sk  = _sdf_capped_cone(pt, Vec3(0f0, 0f0, z_mflg_lo - dh_mflg),
+                                          Vec3(0f0, 0f0, z_mflg_lo), R_ch_wall_out, R_mflg)
+            d_mflg     = min(d_mflg_rim, d_mflg_sk)
 
-        # (d) Axial LOX feed pipe + top flange
-        d_ox_neck = _sdf_capped_cone(pt, Vec3(0f0, 0f0, z_dome_top_f - 3f0),
-                                     Vec3(0f0, 0f0, z_ox_top_f), r_ox_in + t_hsh, r_ox_in + t_hsh)
-        d_ox_flg  = _sdf_capped_cone(pt, Vec3(0f0, 0f0, z_ox_top_f - flange_port_t),
-                                     Vec3(0f0, 0f0, z_ox_top_f), flange_ox_r, flange_ox_r)
-        d_head = _smin(d_head, min(d_ox_neck, d_ox_flg), 2.5f0)
+            # (f) LPBF bottom skirt manifold: flat on build plate (z = z_exit) with 48° teardrop roof
+            #     + teardrop radial Fuel port (+X) supported down to build plate!
+            d_tor_td   = _sdf_teardrop_2d(r - R_tor_lo_f, z - z_mani_lo_f, r_mani_out)
+            d_tor_base = max(r - (R_tor_lo_f + r_mani_out), max(z_exit_f - z, z - z_mani_lo_f))
+            d_tor_lo   = min(d_tor_td, d_tor_base)
 
-        # (e) External test-stand mounting ring at chamber/injector junction
-        d_mflg = max(r - R_mflg, max((z_face_f - 0.5f0 * t_mflg) - z, z - (z_face_f + 0.5f0 * t_mflg)))
+            # Radial +X port body & flange with 48° top teardrop roof + vertical pedestal to z_exit
+            # Start outer port shell inward of torus center so it fully encloses the taller port bore!
+            x_p_in     = R_tor_lo_f - 0.5f0 * r_mani_f - Float32(t_mani_sh)
+            d_p_td     = max(_sdf_teardrop_2d(y, z - z_mani_lo_f, r_port_out),
+                             max(x_p_in - x, x - x_port_lo_f))
+            d_p_ped    = max(abs(y) - r_port_out,
+                             max(max(x_p_in - x, x - x_port_lo_f), max(z_exit_f - z, z - z_mani_lo_f)))
+            d_pf_td    = max(_sdf_teardrop_2d(y, z - z_mani_lo_f, flange_port_r),
+                             max((x_port_lo_f - flange_port_t) - x, x - x_port_lo_f))
+            d_pf_ped   = max(abs(y) - flange_port_r,
+                             max(max((x_port_lo_f - flange_port_t) - x, x - x_port_lo_f),
+                                 max(z_exit_f - z, z - z_mani_lo_f)))
+            d_mani     = min(d_tor_lo, min(min(d_p_td, d_p_ped), min(d_pf_td, d_pf_ped)))
 
-        # (f) Bottom skirt annular Fuel inlet torus + radial port (+X) + port flange
-        d_tor_lo = hypot(r - R_tor_lo_f, z - z_mani_lo_f) - r_mani_out
-        d_p_lo   = _sdf_capped_cone(pt, Vec3(R_tor_lo_f, 0f0, z_mani_lo_f),
-                                    Vec3(x_port_lo_f, 0f0, z_mani_lo_f), r_port_out, r_port_out)
-        d_pf_lo  = _sdf_capped_cone(pt, Vec3(x_port_lo_f - flange_port_t, 0f0, z_mani_lo_f),
-                                    Vec3(x_port_lo_f, 0f0, z_mani_lo_f), flange_port_r, flange_port_r)
-        d_mani   = _smin(d_tor_lo, min(d_p_lo, d_pf_lo), 2.0f0)
+            d_body = min(d_wall, min(d_head, min(d_mflg, d_mani)))
+            # Keep combustion chamber open up to the 47° self-supporting conical hot face!
+            zv = _engine_vault_z(e, r)
+            d_ch_void = min(d_in, (zv - z) / sec_vault_f)
+            max(max(d_body, d_ch_void), z_exit_f - z)
+        else
+            # Classic flat-head / ellipsoidal-dome geometry
+            d_head_cyl = max(r - R_head_out, max(z_face_f - z, z - z_bulk_hi_f))
+            dz = z - z_bulk_hi_f
+            k0 = sqrt((r / R_head_out)^2 + (max(dz, 0f0) / H_dome_out)^2)
+            k1 = sqrt((r / R_head_out^2)^2 + (max(dz, 0f0) / H_dome_out^2)^2)
+            d_ell  = k1 > 1f-8 ? k0 * (k0 - 1f0) / k1 : -min(R_head_out, H_dome_out)
+            d_dome = max(d_ell, -dz)
+            d_head = min(d_head_cyl, d_dome)
 
-        d_body = _smin(d_wall, d_head, 2.0f0)
-        d_body = _smin(d_body, d_mflg, 2.0f0)
-        d_body = _smin(d_body, d_mani, 2.0f0)
+            d_ox_neck = _sdf_capped_cone(pt, Vec3(0f0, 0f0, z_dome_top_f - 3f0),
+                                         Vec3(0f0, 0f0, z_ox_top_f), r_ox_in + t_hsh, r_ox_in + t_hsh)
+            d_ox_flg  = _sdf_capped_cone(pt, Vec3(0f0, 0f0, z_ox_top_f - flange_port_t),
+                                         Vec3(0f0, 0f0, z_ox_top_f), flange_ox_r, flange_ox_r)
+            d_head = _smin(d_head, min(d_ox_neck, d_ox_flg), 2.5f0)
 
-        # Protect inner combustion gas contour below z_face
-        z < z_face_f ? max(d_body, d_in) : d_body
+            d_mflg = max(r - R_mflg, max((z_face_f - 0.5f0 * t_mflg) - z, z - (z_face_f + 0.5f0 * t_mflg)))
+
+            d_tor_lo = hypot(r - R_tor_lo_f, z - z_mani_lo_f) - r_mani_out
+            d_p_lo   = _sdf_capped_cone(pt, Vec3(R_tor_lo_f, 0f0, z_mani_lo_f),
+                                        Vec3(x_port_lo_f, 0f0, z_mani_lo_f), r_port_out, r_port_out)
+            d_pf_lo  = _sdf_capped_cone(pt, Vec3(x_port_lo_f - flange_port_t, 0f0, z_mani_lo_f),
+                                        Vec3(x_port_lo_f, 0f0, z_mani_lo_f), flange_port_r, flange_port_r)
+            d_mani   = _smin(d_tor_lo, min(d_p_lo, d_pf_lo), 2.0f0)
+
+            d_body = _smin(d_wall, d_head, 2.0f0)
+            d_body = _smin(d_body, d_mflg, 2.0f0)
+            d_body = _smin(d_body, d_mani, 2.0f0)
+
+            z < z_face_f ? max(d_body, d_in) : d_body
+        end
     end
 
     solid_grid = voxelize_on(engine_outer_sdf, dom; verbose=false)
@@ -575,38 +746,78 @@ function build_rocket_engine(e::RocketEngineSizing;
         r = sqrt(x * x + y * y)
         ri, _, sc = lookup_wall(z)
 
-        # Bottom Fuel inlet torus + radial bore (protected from inner hot liner)
-        d_t_lo = hypot(r - R_tor_lo_f, z - z_mani_lo_f) - r_mani_f
-        d_b_lo = _sdf_capped_cone(pt, Vec3(R_tor_lo_f - 0.5f0 * r_mani_f, 0f0, z_mani_lo_f),
-                                  Vec3(x_port_lo_f + overshoot, 0f0, z_mani_lo_f), r_port_f, r_port_f)
-        d_skirt_cav = max(_smin(d_t_lo, d_b_lo, 1.5f0), (ri + t_hot_f * sc) - r)
+        if lpbf
+            # LPBF 48° teardrop skirt torus + teardrop radial +X bore (protected from inner hot liner)
+            d_t_lo = _sdf_teardrop_2d(r - R_tor_lo_f, z - z_mani_lo_f, r_mani_f)
+            d_b_lo = max(_sdf_teardrop_2d(y, z - z_mani_lo_f, r_port_f),
+                         max((R_tor_lo_f - 0.5f0 * r_mani_f) - x, x - (x_port_lo_f + overshoot)))
+            d_skirt_cav = max(min(d_t_lo, d_b_lo), (ri + t_hot_f * sc) - r)
 
-        # Injector Lower Fuel Plenum (z ∈ [z_fuel_lo, z_fuel_hi], radius R_fuel_pl)
-        d_fuel_pl = max(r - R_fuel_pl, max(z_fuel_lo_f - z, z - z_fuel_hi_f))
+            # Nested 47° self-supporting conical Lower Fuel Plenum (zero horizontal roof!)
+            zv = _engine_vault_z(e, r)
+            d_fpl_lo  = ((zv + t_face_f) - z) / sec_vault_f
+            d_fpl_hi  = (z - (zv + t_face_f + h_fpl_f)) / sec_vault_f
+            d_fuel_pl = max(r - R_fuel_pl, max(d_fpl_lo, d_fpl_hi))
 
-        # Upper LOX Dome Plenum + axial LOX inlet bore
-        dz = z - z_bulk_hi_f
-        k0 = sqrt((r / R_c_f)^2 + (max(dz, 0f0) / H_dome_f)^2)
-        k1 = sqrt((r / R_c_f^2)^2 + (max(dz, 0f0) / H_dome_f^2)^2)
-        d_ell = k1 > 1f-8 ? k0 * (k0 - 1f0) / k1 : -min(R_c_f, H_dome_f)
-        d_ox_dome = max(d_ell, -dz)
-        d_ox_in   = _sdf_capped_cone(pt, Vec3(0f0, 0f0, z_dome_top_f - 4f0),
-                                     Vec3(0f0, 0f0, z_ox_top_f + overshoot), r_ox_in, r_ox_in)
-        d_ox_cav  = _smin(d_ox_dome, d_ox_in, 2.0f0)
+            # 48° self-supporting conical ogive Upper LOX Dome Plenum + axial LOX inlet bore
+            z_bhi_r  = zv + t_face_f + h_fpl_f + t_bulk_f
+            d_ox_bot = (z_bhi_r - z) / sec_vault_f
+            z_dome_r = z_dome_base_f + α_dome_f * max(R_c_f - r, 0f0)
+            d_ox_top = (z - z_dome_r) / sec_dome_f
+            d_ox_dome = max(r - R_c_f, max(d_ox_bot, d_ox_top))
+            d_ox_in   = _sdf_capped_cone(pt, Vec3(0f0, 0f0, z_dome_top_f - 5f0),
+                                         Vec3(0f0, 0f0, z_ox_top_f + overshoot), r_ox_in, r_ox_in)
+            d_ox_cav  = min(d_ox_dome, d_ox_in)
 
-        min(d_skirt_cav, min(d_fuel_pl, d_ox_cav))
+            min(d_skirt_cav, min(d_fuel_pl, d_ox_cav))
+        else
+            d_t_lo = hypot(r - R_tor_lo_f, z - z_mani_lo_f) - r_mani_f
+            d_b_lo = _sdf_capped_cone(pt, Vec3(R_tor_lo_f - 0.5f0 * r_mani_f, 0f0, z_mani_lo_f),
+                                      Vec3(x_port_lo_f + overshoot, 0f0, z_mani_lo_f), r_port_f, r_port_f)
+            d_skirt_cav = max(_smin(d_t_lo, d_b_lo, 1.5f0), (ri + t_hot_f * sc) - r)
+
+            d_fuel_pl = max(r - R_fuel_pl, max(z_fuel_lo_f - z, z - z_fuel_hi_f))
+
+            dz = z - z_bulk_hi_f
+            k0 = sqrt((r / R_c_f)^2 + (max(dz, 0f0) / H_dome_f)^2)
+            k1 = sqrt((r / R_c_f^2)^2 + (max(dz, 0f0) / H_dome_f^2)^2)
+            d_ell = k1 > 1f-8 ? k0 * (k0 - 1f0) / k1 : -min(R_c_f, H_dome_f)
+            d_ox_dome = max(d_ell, -dz)
+            d_ox_in   = _sdf_capped_cone(pt, Vec3(0f0, 0f0, z_dome_top_f - 4f0),
+                                         Vec3(0f0, 0f0, z_ox_top_f + overshoot), r_ox_in, r_ox_in)
+            d_ox_cav  = _smin(d_ox_dome, d_ox_in, 2.0f0)
+
+            min(d_skirt_cav, min(d_fuel_pl, d_ox_cav))
+        end
     end
     cav_grid = voxelize_on(cavities_sdf, dom; verbose=false)
     sparse_subtract!(solid_grid, cav_grid)
 
     # ── 3. Add Solid Coaxial LOX Post Sleeves + Internal LOX Dome Lattice Truss
     post_lat = Lattice()
-    z_cup_top = z_bulk_hi_f + Float32(e.h_swirl_cup_mm)
+    h_cup_f  = Float32(e.h_swirl_cup_mm)
     for c in elem_centers
-        add_beam!(post_lat,
-                  Vec3(c[1], c[2], z_face_f + recess),
-                  Vec3(c[1], c[2], z_cup_top),
-                  r_post_out, r_post_out; round_caps=false)
+        rc = hypot(c[1], c[2])
+        if lpbf
+            # Sleeve follows local conical vault elevation and ends in a 48° conical cap (0% overhang!)
+            z_bot_el  = _engine_vault_z(e, rc + r_post_out) + recess
+            z_bhi_el  = _engine_vault_z(e, max(rc - r_post_out, 0f0)) + t_face_f + h_fpl_f + t_bulk_f
+            z_ctop_el = z_bhi_el + h_cup_f
+            add_beam!(post_lat,
+                      Vec3(c[1], c[2], z_bot_el),
+                      Vec3(c[1], c[2], z_ctop_el),
+                      r_post_out, r_post_out; round_caps=false)
+            add_beam!(post_lat,
+                      Vec3(c[1], c[2], z_ctop_el),
+                      Vec3(c[1], c[2], z_ctop_el + r_post_out * α_dome_f),
+                      r_post_out, 0.25f0; round_caps=false)
+        else
+            z_cup_top = z_bulk_hi_f + h_cup_f
+            add_beam!(post_lat,
+                      Vec3(c[1], c[2], z_face_f + recess),
+                      Vec3(c[1], c[2], z_cup_top),
+                      r_post_out, r_post_out; round_caps=false)
+        end
     end
 
     if add_dome_truss && length(e.element_rings) >= 2
@@ -617,13 +828,22 @@ function build_rocket_engine(e::RocketEngineSizing;
         for k in 0:(n_ribs - 1)
             θ = Float32((k + 0.5) * 2π / n_ribs)
             R_rot = make_rotor(z_plane, θ)
-            p_base = apply_rotor(R_rot, Vec3(0.84f0 * R_c_f, 0f0, z_bulk_hi_f - 0.5f0))
-            p_mid  = apply_rotor(R_rot, Vec3(0.54f0 * R_c_f, 0f0, z_bulk_hi_f + 0.72f0 * H_dome_f))
-            p_apex = apply_rotor(R_rot, Vec3(r_ox_in + 2.2f0, 0f0, z_dome_top_f - 1.5f0))
-            p_hub  = apply_rotor(R_rot, Vec3(0.42f0 * r_truss_base, 0f0, z_bulk_hi_f + 0.35f0 * H_dome_f))
-            add_beam!(post_lat, p_base, p_mid,  r_rib, r_rib * 0.9f0)
-            add_beam!(post_lat, p_mid,  p_apex, r_rib * 0.9f0, r_rib * 0.8f0)
-            add_beam!(post_lat, p_mid,  p_hub,  r_rib * 0.75f0, r_rib * 0.75f0)
+            if lpbf
+                # 6 steep (>50°) self-supporting arched dome ribs from bulkhead up to LOX inlet neck
+                r_b = 0.84f0 * R_c_f
+                z_b = _engine_vault_z(e, r_b) + t_face_f + h_fpl_f + t_bulk_f - 0.5f0
+                p_base = apply_rotor(R_rot, Vec3(r_b, 0f0, z_b))
+                p_apex = apply_rotor(R_rot, Vec3(r_ox_in + 2.2f0, 0f0, z_dome_top_f - 1.5f0))
+                add_beam!(post_lat, p_base, p_apex, r_rib, r_rib * 0.85f0)
+            else
+                p_base = apply_rotor(R_rot, Vec3(0.84f0 * R_c_f, 0f0, z_bulk_hi_f - 0.5f0))
+                p_mid  = apply_rotor(R_rot, Vec3(0.54f0 * R_c_f, 0f0, z_bulk_hi_f + 0.72f0 * H_dome_f))
+                p_apex = apply_rotor(R_rot, Vec3(r_ox_in + 2.2f0, 0f0, z_dome_top_f - 1.5f0))
+                p_hub  = apply_rotor(R_rot, Vec3(0.42f0 * r_truss_base, 0f0, z_bulk_hi_f + 0.35f0 * H_dome_f))
+                add_beam!(post_lat, p_base, p_mid,  r_rib, r_rib * 0.9f0)
+                add_beam!(post_lat, p_mid,  p_apex, r_rib * 0.9f0, r_rib * 0.8f0)
+                add_beam!(post_lat, p_mid,  p_hub,  r_rib * 0.75f0, r_rib * 0.75f0)
+            end
         end
     end
 
@@ -635,7 +855,8 @@ function build_rocket_engine(e::RocketEngineSizing;
 
     # ── 4. Carve 28 PGA Helical Regen Channels (Bottom Torus → Directly into Injector Fuel Plenum!)
     n_pts = 104
-    z_ch_end = z_fuel_mid   # rises all the way into the Injector's Lower Fuel Plenum!
+    r_ch_top_f = Float32(R_c + t_hot + r_ch_w)
+    z_ch_end = Float64(_engine_vault_z(e, r_ch_top_f)) + e.t_face_mm + 0.5 * e.h_fuel_plenum_mm
     z_samples = range(z_mani_lo, z_ch_end; length=n_pts)
     ref_pts  = Vector{Vec3}(undef, n_pts + 1)
     ref_rads = Vector{Float32}(undef, n_pts + 1)
@@ -686,19 +907,41 @@ function build_rocket_engine(e::RocketEngineSizing;
     fuel_bore_lat      = Lattice()
     sleeve_protect_lat = Lattice()
     for c in elem_centers
-        add_beam!(fuel_bore_lat,
-                  Vec3(c[1], c[2], z_face_f - 3f0),
-                  Vec3(c[1], c[2], z_fuel_lo_f + 1.5f0),
-                  r_fuel_out, r_fuel_out; round_caps=false)
-        add_beam!(sleeve_protect_lat,
-                  Vec3(c[1], c[2], z_face_f + recess),
-                  Vec3(c[1], c[2], z_cup_top),
-                  r_post_out, r_post_out; round_caps=false)
+        rc = hypot(c[1], c[2])
+        if lpbf
+            z_b_lo  = _engine_vault_z(e, rc + r_fuel_out) - 4f0
+            z_b_hi  = _engine_vault_z(e, max(rc - r_fuel_out, 0f0)) + t_face_f + 0.5f0 * h_fpl_f
+            z_s_lo  = _engine_vault_z(e, rc + r_post_out) + recess
+            z_bhi_e = _engine_vault_z(e, max(rc - r_post_out, 0f0)) + t_face_f + h_fpl_f + t_bulk_f
+            z_s_hi  = z_bhi_e + h_cup_f + r_post_out * α_dome_f
+            add_beam!(fuel_bore_lat, Vec3(c[1], c[2], z_b_lo), Vec3(c[1], c[2], z_b_hi),
+                      r_fuel_out, r_fuel_out; round_caps=false)
+            add_beam!(sleeve_protect_lat, Vec3(c[1], c[2], z_s_lo), Vec3(c[1], c[2], z_s_hi),
+                      r_post_out, r_post_out; round_caps=false)
+        else
+            z_cup_top = z_bulk_hi_f + h_cup_f
+            add_beam!(fuel_bore_lat,
+                      Vec3(c[1], c[2], z_face_f - 3f0),
+                      Vec3(c[1], c[2], z_fuel_lo_f + 1.5f0),
+                      r_fuel_out, r_fuel_out; round_caps=false)
+            add_beam!(sleeve_protect_lat,
+                      Vec3(c[1], c[2], z_face_f + recess),
+                      Vec3(c[1], c[2], z_cup_top),
+                      r_post_out, r_post_out; round_caps=false)
+        end
     end
     fuel_bores_grid  = empty_like(dom; bg_value = 10f0 * res)
     sleeve_prot_grid = empty_like(dom; bg_value = 10f0 * res)
     rasterize_lattice!(fuel_bores_grid,  fuel_bore_lat)
     rasterize_lattice!(sleeve_prot_grid, sleeve_protect_lat)
+    if lpbf
+        # Clip Fuel annulus bores strictly below the conical Fuel Plenum midline so
+        # off-center elements never encroach into the sloped bulkhead!
+        fpl_mid_clip = voxelize_on(pt -> (pt[3] - (_engine_vault_z(e, hypot(pt[1], pt[2])) +
+                                          t_face_f + 0.5f0 * h_fpl_f)) / sec_vault_f,
+                                   dom; verbose=false)
+        sparse_intersect!(fuel_bores_grid, fpl_mid_clip)
+    end
     sparse_subtract!(fuel_bores_grid, sleeve_prot_grid)
     sparse_subtract!(solid_grid, fuel_bores_grid)
 
@@ -706,21 +949,43 @@ function build_rocket_engine(e::RocketEngineSizing;
     lox_lat = Lattice()
     z_plane = Bivec3(1f0, 0f0, 0f0)
     t_cup_cap = max(1.5f0, 0.85f0 * Float32(p.sleeve_t_mm))
-    z_bore_top = z_cup_top - t_cup_cap
-    z_slot = z_bulk_hi_f + 0.5f0 * (z_bore_top - z_bulk_hi_f)
     r_tang_off = max(r_ox - r_slot, 0.35f0)
 
     for c in elem_centers
-        add_beam!(lox_lat,
-                  Vec3(c[1], c[2], z_face_f - 3f0),
-                  Vec3(c[1], c[2], z_bore_top),
-                  r_ox, r_ox; round_caps=false)
-        for k in 0:(p.n_swirl_slots - 1)
-            θ = Float32(k * 2π / p.n_swirl_slots)
-            R_rot = make_rotor(z_plane, θ)
-            p_in  = Vec3(c[1], c[2], z_slot) + apply_rotor(R_rot, Vec3(r_tang_off, -0.35f0 * r_ox, 0f0))
-            p_out = Vec3(c[1], c[2], z_slot) + apply_rotor(R_rot, Vec3(r_tang_off,  r_post_out + 2.5f0, 0f0))
-            add_beam!(lox_lat, p_in, p_out, r_slot, r_slot; round_caps=true)
+        rc = hypot(c[1], c[2])
+        if lpbf
+            z_l_lo  = _engine_vault_z(e, rc + r_ox) - 4f0
+            z_bhi_e = _engine_vault_z(e, max(rc - r_post_out, 0f0)) + t_face_f + h_fpl_f + t_bulk_f
+            z_ct_e  = z_bhi_e + h_cup_f
+            z_bt_e  = z_ct_e - t_cup_cap
+            z_sl_e  = z_bhi_e + 0.5f0 * (z_bt_e - z_bhi_e)
+            add_beam!(lox_lat, Vec3(c[1], c[2], z_l_lo), Vec3(c[1], c[2], z_bt_e),
+                      r_ox, r_ox; round_caps=false)
+            # 48° conical ceiling inside each swirl cup (eliminates internal flat roofs!)
+            add_beam!(lox_lat, Vec3(c[1], c[2], z_bt_e), Vec3(c[1], c[2], z_bt_e + r_ox * α_dome_f),
+                      r_ox, 0.25f0; round_caps=false)
+            for k in 0:(p.n_swirl_slots - 1)
+                θ = Float32(k * 2π / p.n_swirl_slots)
+                R_rot = make_rotor(z_plane, θ)
+                p_in  = Vec3(c[1], c[2], z_sl_e) + apply_rotor(R_rot, Vec3(r_tang_off, -0.35f0 * r_ox, 0f0))
+                p_out = Vec3(c[1], c[2], z_sl_e) + apply_rotor(R_rot, Vec3(r_tang_off,  r_post_out + 2.5f0, 0f0))
+                add_beam!(lox_lat, p_in, p_out, r_slot, r_slot; round_caps=true)
+            end
+        else
+            z_cup_top  = z_bulk_hi_f + h_cup_f
+            z_bore_top = z_cup_top - t_cup_cap
+            z_slot     = z_bulk_hi_f + 0.5f0 * (z_bore_top - z_bulk_hi_f)
+            add_beam!(lox_lat,
+                      Vec3(c[1], c[2], z_face_f - 3f0),
+                      Vec3(c[1], c[2], z_bore_top),
+                      r_ox, r_ox; round_caps=false)
+            for k in 0:(p.n_swirl_slots - 1)
+                θ = Float32(k * 2π / p.n_swirl_slots)
+                R_rot = make_rotor(z_plane, θ)
+                p_in  = Vec3(c[1], c[2], z_slot) + apply_rotor(R_rot, Vec3(r_tang_off, -0.35f0 * r_ox, 0f0))
+                p_out = Vec3(c[1], c[2], z_slot) + apply_rotor(R_rot, Vec3(r_tang_off,  r_post_out + 2.5f0, 0f0))
+                add_beam!(lox_lat, p_in, p_out, r_slot, r_slot; round_caps=true)
+            end
         end
     end
     lox_grid = empty_like(dom; bg_value = 10f0 * res)
@@ -729,9 +994,10 @@ function build_rocket_engine(e::RocketEngineSizing;
 
     # ── 7. Carve Test-Stand Mounting Flange Bolt Holes (PGA radial_copies)
     bolt_lat = Lattice()
+    dh_bolt_ext = lpbf ? max(R_mflg - R_ch_wall_out, 1f0) * α_dome_f : 0f0
     for b in bolt_centers
         add_beam!(bolt_lat,
-                  Vec3(b[1], b[2], z_face_f - 0.5f0 * t_mflg - 3f0 * res),
+                  Vec3(b[1], b[2], z_face_f - 0.5f0 * t_mflg - dh_bolt_ext - 3f0 * res),
                   Vec3(b[1], b[2], z_face_f + 0.5f0 * t_mflg + 3f0 * res),
                   r_bolt, r_bolt; round_caps=false)
     end
@@ -802,11 +1068,14 @@ function verify_rocket_engine(model::RocketEngineModel; verbose::Bool = true)
                 xg = g.xs[ii]; yg = g.ys[jj]; zg = g.zs[kk]
                 (xg <= x_fuel_cap && zg <= z_ox_cap) || continue
                 if plug_chamber
-                    # Block ONLY the injector exit interface plane (z ∈ [z_face - 2, z_plug], r < R_c)
+                    # Block ONLY the injector exit interface surface (follows conical vault in LPBF mode!)
                     # so Fuel & LOX cannot meet via the chamber; nozzle wall channels at r > R_c stay free!
-                    if zg <= z_plug && zg >= Float32(e.z_face_mm) - 2f0 &&
-                       (xg * xg + yg * yg) < R_plug_lim * R_plug_lim
-                        continue
+                    r2 = xg * xg + yg * yg
+                    if r2 < R_plug_lim * R_plug_lim
+                        zv = _engine_vault_z(e, sqrt(r2))
+                        if zg <= zv + Float32(e.spec.recess_mm) + 0.5f0 * res && zg >= zv - 2.5f0
+                            continue
+                        end
                     end
                 end
                 g[ii, jj, kk] >= 0f0 || continue

@@ -107,6 +107,19 @@ function lattice_bbox(lat::Lattice; pad::Real = 2f0)
     (lo .- Vec3(p, p, p), hi .+ Vec3(p, p, p))
 end
 
+"""
+    transform_lattice(lat::Lattice, M::Motor) → Lattice
+
+Return a new `Lattice` rigidly transformed into world space by PGA `Motor` `M`.
+Preserves exact Euclidean beam/sphere radii since rigid SE(3) motions are isometric.
+"""
+function transform_lattice(lat::Lattice, M::Motor)
+    spheres = LatticeSphere[LatticeSphere(apply_motor(M, s.center), s.radius) for s in lat.spheres]
+    beams   = LatticeBeam[LatticeBeam(apply_motor(M, b.p0), apply_motor(M, b.p1),
+                                      b.r0, b.r1, b.round_caps) for b in lat.beams]
+    Lattice(spheres, beams)
+end
+
 # ── Exact Beam SDFs (Inigo Quilez) ───────────────────────────────────────────
 
 # Exact Euclidean SDF of a tapered capsule (round cone) between `a` (r1) and `b` (r2).
