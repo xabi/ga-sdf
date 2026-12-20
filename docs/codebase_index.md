@@ -117,6 +117,14 @@ Noyau léger 100 % CPU multithread (~2–3 s au chargement, sans dépendances lo
 - Réunit dans une seule `SparseGrid` le moteur monolithique LPBF (`RocketEngine`), les 2 *e-pumps* LOX et CH₄ symétriques à hauteur de tête placées par `Motor` PGA, leurs 2 moteurs brushless à 12 ailettes, la conduite LOX courbée `route_se3_duct`, la **conduite de descente CH₄ épousant le profil extérieur exact de la chambre, du col et du divergent de Rao (`route_nozzle_hugging_duct` + colliers-brides)**, et un treillis structural `Lattice`.
 - Vérification 3D bout-en-bout : aspiration pompe LOX → chambre, aspiration pompe CH₄ → 28/28 canaux régénératifs → plénum → chambre, zéro fuite croisée/externe, 0,0 mm³ de collision sur les 2 rotors, zéro rognage sur les 6 faces.
 
+### `aerospike_engine.jl` — Moteur-fusée Aérospike toroïdal bi-régénératif (Prandtl-Meyer + LPBF `-Z`)
+- `AerospikeSpec`, `size_aerospike_engine`, `build_aerospike_engine`, `verify_aerospike_engine`, `export_aerospike_engine`
+- Contour isentropique d’Angelino (1964) (`prandtl_meyer`, `ε=10`, `Me=3,28`, troncature `42 %`) + Bartz + Gnielinski × Dean (**spike CH₄** : `T_wall = 898 K`, `ΔP = 318 kPa` ; **carénage externe LOX** : `T_cowl = 884 K`, `ΔP_lox = 755 kPa`).
+- **Double refroidissement régénératif monolithique** (façon Pangea DemoP1) :
+  - **CH₄ (pointe interne)** : admission axiale `+Z` → cavité d’impact base du *spike* → `24` canaux hélicoïdaux suivant la normale intérieure du *spike* → plénum Fuel V-vault `47°` → `18` anneaux coaxiaux.
+  - **LOX (carénage externe & lèvre sonique)** : port radial `-X` *teardrop* → tore externe d’alimentation LOX → `24` canaux descendants → tore de retournement de lèvre sonique (`z ≈ 6,2 mm`) → `24` canaux remontants → plénum LOX V-vault `47°` → `18` postes coaxiaux.
+- 6 poches d’allègement ventilées en `z_top` ; imprimable en LPBF inversé (`build_dir = -Z`, pointe vers le haut) : `0,6 %` `> 45°` / `0,2 %` `> 60°`, compatible EOS M290 (`237 × 229 × 270 mm`), flood-fill 3D zéro fuite et zéro court-circuit LOX (`24/24` + `48/48` canaux ouverts).
+
 ---
 
 ## Conventions globales

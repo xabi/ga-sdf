@@ -36,6 +36,7 @@ include(joinpath("models", "regen_nozzle.jl"))
 include(joinpath("models", "rocket_engine.jl"))
 include(joinpath("models", "centrifugal_pump.jl"))
 include(joinpath("models", "propulsion_assembly.jl"))
+include(joinpath("models", "aerospike_engine.jl"))
 
 # ── Exports ───────────────────────────────────────────────────
 
@@ -164,5 +165,9 @@ export size_centrifugal_pump, centrifugal_pump_ports, build_centrifugal_pump, ve
 export PropulsionAssemblySpec, PropulsionAssemblySizing, PropulsionAssemblyModel
 export size_propulsion_assembly, route_se3_duct, route_nozzle_hugging_duct, build_propulsion_assembly
 export verify_propulsion_assembly, export_propulsion_assembly
+
+# Coupled engineering models — Regeneratively-Cooled Toroidal Aerospike Rocket Engine (Prandtl-Meyer + LPBF)
+export AerospikeSpec, AerospikeSizing, AerospikeModel
+export size_aerospike_engine, build_aerospike_engine, verify_aerospike_engine, export_aerospike_engine
 
 end # module GaSdf

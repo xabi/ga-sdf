@@ -11,4 +11,5 @@ using GaSdf
     include("test_rocket_engine.jl")
     include("test_centrifugal_pump.jl")
     include("test_propulsion_assembly.jl")
+    include("test_aerospike_engine.jl")
 end

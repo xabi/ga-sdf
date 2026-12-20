@@ -20,7 +20,7 @@
 - [x] `centrifugal_pump.jl` — **Pompe centrifuge cryo électrique (*e-pump*)** : inducteur hélicoïdal 3 pales + rouet 7+7 aubes PGA + volute spirale `Lattice`/`sparse_offset` + bride moteur brushless + vérif 3D 0,0 mm³ collision rotor/stator
 - [x] `propulsion_assembly.jl` — **Assemblage complet 10 kN Methalox à pompes électriques (*powerpack* PGA `SE(3)`)** : moteur central + pompe LOX + pompe CH₄ placés par `Motor`/`PortFrame` + 2 moteurs brushless à ailettes + 2 conduites cryo 3D courbées (`route_se3_duct` / `slerp_se3`) + treillis `Lattice` + vérif 3D bout-en-bout zéro fuite & 0,0 mm³ collision
 - [x] **Décimation QEM C++** (`scripts/decimate.py` + wrapper Julia `decimate_stl` via `uv` + `fast-simplification`, ~30–45× de réduction sur les STL haute résolution)
-- [ ] **Aérospike régénératif v2** : réécrire le spike à ailettes hélicoïdales directement sur le nouveau noyau `SparseGrid` + `Lattice` (sans CEM)
+- [x] `aerospike_engine.jl` — **Aérospike toroïdal bi-régénératif (Prandtl-Meyer + LPBF `-Z`)** : contour exact d’Angelino tronqué à `42 %` (`ε=10, Me=3,28, Isp=333 s`), **double refroidissement cryogénique** : boucle CH₄ sur le *spike* interne (`24` canaux hélicoïdaux, `T_wall=898 K`) + boucle LOX en épingle 2 passes dans le carénage externe et la lèvre sonique (`24+24 = 48` canaux + tore de retournement de lèvre, `T_cowl=884 K`, `ΔP_lox=755 kPa`) → plénums V-vault `47°` → 18 éléments coaxiaux, 6 poches ventilées, **`0,6 %` de porte-à-faux `> 45°`** (EOS M290) et flood-fill 3D zéro fuite / zéro bypass (`24/24` + `48/48` canaux ouverts)
 - [ ] **Validation CFD / FEA externe** : pipeline propre `.stl`/`.vtu` → OpenFOAM ou CalculiX sur les cavités fluides extraites
 
 ## Workflow & Qualité

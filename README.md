@@ -59,6 +59,9 @@ All models follow a clean, standalone **`Spec → size_* → build_* → verify_
 | **Monolithic 10 kN Methalox Engine** | [`rocket_engine.jl`](src/models/rocket_engine.jl) | Single-piece thrust chamber + swirl injector (28 regen channels feed straight into injector Fuel plenum), **LPBF self-supporting** (`0.2%` overhang) | End-to-end LOX & CH₄ + `28/28` channels + LPBF DFM + EOS M290 fit |
 | **Electric Cryogenic Centrifugal Pump** | [`centrifugal_pump.jl`](src/models/centrifugal_pump.jl) | Euler turbomachinery + Wiesner slip + NPSH + brushless drive sizing; two parts: rotor (3-blade helical inducer + 7+7 filleted blades) & spiral volute casing | Suction → volute → discharge + **`0.0 mm³` rotor-stator clash** |
 | **10 kN Methalox e-Pump Powerpack** | [`propulsion_assembly.jl`](src/models/propulsion_assembly.jl) | PGA `PortFrame` / `Motor` assembly of central engine + symmetric LOX & CH₄ e-pumps + finned motor cans + `SE(3)` LOX duct + **nozzle-hugging CH₄ downcomer** + `Lattice` truss | 8 end-to-end invariants (dual suction → chamber, `28/28` ch, `0` leaks, `0.0 mm³` dual rotor clash, 6-face non-clipping) |
+| **Dual-Regen Toroidal Aerospike** | [`aerospike_engine.jl`](src/models/aerospike_engine.jl) | Angelino Prandtl-Meyer truncated spike (`ε=10`, `Me=3.28`), **dual-regenerative cooling**: CH₄ cools inner spike (24 helical ch) + **LOX cools outer cowl & sonic lip** (24+24 alternating hairpin ch + lip turnaround ring) → `47°` V-vault plenums → 18 coaxial elements | End-to-end CH₄ & LOX + `24/24` spike & `48/48` cowl ch + zero bypass/cross-leak + inverted `-Z` LPBF `0.6%` overhang (EOS M290) |
+
+![10 kN Methalox Dual-Regenerative Toroidal Aerospike Engine](docs/images/aerospike_engine.png)
 
 ---
 
@@ -89,6 +92,9 @@ julia -t auto --project=. examples/demo_centrifugal_pump.jl
 
 # Full 10 kN Methalox electric-pump-fed powerpack (PGA SE(3) assembly)
 julia -t auto --project=. examples/demo_propulsion_assembly.jl
+
+# Regeneratively-cooled toroidal aerospike engine (Prandtl-Meyer + inverted -Z LPBF)
+julia -t auto --project=. examples/demo_aerospike_engine.jl
 ```
 
 Generated binary `.stl` and `.vtu` files are written to `output/` (gitignored) and can be opened directly in ParaView, MeshLab, Blender, or any slicer.
@@ -138,7 +144,8 @@ src/GaSdf.jl                     ← Package entry point (~2–3 s warm load, pu
     ├── regen_nozzle.jl
     ├── rocket_engine.jl
     ├── centrifugal_pump.jl
-    └── propulsion_assembly.jl
+    ├── propulsion_assembly.jl
+    └── aerospike_engine.jl
 ```
 
 ---

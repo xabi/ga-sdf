@@ -15,6 +15,7 @@ This file provides guidance to coding agents working in this repository.
   - `rocket_engine.jl` — Monolithic 10 kN Methalox rocket engine coupling the regen nozzle directly into the swirl injector's Fuel plenum (zero external transfer lines)
   - `centrifugal_pump.jl` — Two-part electric-driven cryogenic LOX centrifugal pump (helical inducer + 7+7 PGA backward-curved impeller + spiral volute + rear brushless motor mount + zero rotor-stator clash check)
   - `propulsion_assembly.jl` — Complete 10 kN electric-pump-fed Methalox powerpack uniting `RocketEngine`, LOX & CH₄ `CentrifugalPump`s, finned brushless motor housings, 3D curved transfer ducts (`route_se3_duct` via PGA `slerp_se3`), and `Lattice` mounting truss via `PortFrame` / `Motor` composition
+  - `aerospike_engine.jl` — Monolithic 10 kN Methalox **dual-regeneratively-cooled** toroidal aerospike (exact Angelino Prandtl-Meyer truncated spike; **CH₄** cools inner spike via central core → base cavity → 24 helical spike-skin channels → `47°` V-vault Fuel plenum; **LOX** cools outer cowl & sonic lip via Outer Supply Torus → 24 DOWN + 24 UP alternating hairpin channels + sonic lip turnaround ring → `47°` V-vault LOX plenum → 18 coaxial elements; 6 vented core pockets; inverted `-Z` LPBF `0.6%` overhang)
 
 ## Running Code & Tests
 
@@ -46,7 +47,8 @@ src/GaSdf.jl                 ← Package entry point (~1-3s warm load, CPU multi
     ├── regen_nozzle.jl
     ├── rocket_engine.jl
     ├── centrifugal_pump.jl
-    └── propulsion_assembly.jl
+    ├── propulsion_assembly.jl
+    └── aerospike_engine.jl
 ```
 
 ## Design Principles
