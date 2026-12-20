@@ -6,10 +6,8 @@
 - [x] Booléens complets en sparse : `sparse_union!`, `sparse_intersect!`, `sparse_subtract!`, `sparse_smooth_union!`, `sparse_negate!`
 - [x] Re-distanciation Eikonal 3D narrow-band (`sparse_redistance!`) + morphologie (`sparse_offset`, `sparse_shell`, `sparse_fillet`, `sparse_round`, `sparse_smooth`)
 - [x] Primitif `Lattice` de premier rang (sphères + poutres coniques exactes rasterisées en `SparseGrid`)
-- [x] Export STL binaire rapide + `.vtu` ParaView (`src/mesh_export.jl`)
+- [x] Export STL binaire rapide + **`.3mf` natif multi-corps/couleurs/mm** (`export_3mf`, `weld_mesh`, ZIP/DEFLATE via `Zlib_jll`, ~5,6× plus léger que STL) + `.vtu` ParaView (`src/mesh_export.jl`)
 - [ ] **Requêtes surface sur `SparseGrid`** : `sparse_closest_point`, `sparse_raycast`, estimation d’aire de surface
-- [ ] **Déduplication sommets / décimation optionnelle** en sortie de `_isosurface_sparse` (maillages plus compacts pour slicers et viewers WebGL)
-- [ ] **Export `.3mf` natif** (plus léger que STL, supporte unités mm et multi-corps)
 
 ## Modèles d’ingénierie couplés (`src/models/`)
 

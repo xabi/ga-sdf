@@ -19,7 +19,7 @@ Traditional B-Rep CAD struggles when blending dozens of helical cooling channels
 - **Exact Projective Geometric Algebra (`PGA R(3,0,1)`)** — singularity-free 8-component `Motor` rigid transforms (exact even at `180°`), `motor_log` / `motor_exp` / `slerp_se3` screw geodesics, `PortFrame` mechanical/fluidic port alignment (`motor_align`), and `radial_copies` / `screw_copies` replication.
 - **3D Topological Verification by Construction** — every fluid-bearing model runs a 3D voxel flood-fill directly on the exported `SparseGrid` to prove end-to-end flow continuity, zero internal cross-leak, zero wall burn-through, and `0.0 mm³` rotor-stator interference.
 - **Native LPBF Metal Additive DFM (`src/dfm.jl`)** — multithreaded overhang analysis (`>45°` / `>60°`), 14-direction build orientation search (`find_best_build_orientation`), industrial build-volume checks (`:eos_m290`, `:eos_m400`, `:slm_280`, `:slm_500`, `:velo3d_sapphire`), and ParaView `.vtu` overhang heatmaps.
-- **Fast Binary STL + ParaView VTU + QEM Decimation** — block-sparse Marching Cubes writing IEEE-754 binary `.stl` and `.vtu`, paired with an optional C++ Quadric Edge Collapse decimator (`decimate_stl` via `uv run scripts/decimate.py`, reducing `~400 MB` voxel meshes down to `< 10 MB` for slicers and WebGL viewers).
+- **Fast Binary STL + Native `.3mf` + ParaView VTU + QEM Decimation** — block-sparse Marching Cubes writing IEEE-754 binary `.stl`, **native `.3mf`** (3MF Core Spec v1.2.3 via stdlib `Zlib_jll`: exact `mm` units, welded manifold vertices, multi-body assemblies with `#RRGGBB` colors, `~5.6×` smaller than binary STL losslessly!), and `.vtu`, paired with an optional C++ Quadric Edge Collapse decimator (`decimate_stl` via `uv run scripts/decimate.py`, reducing `~400 MB` voxel meshes down to `< 10 MB` for slicers and WebGL viewers).
 
 ---
 
@@ -119,8 +119,8 @@ dfm    = analyze_overhang(model.solid; build_dir = Vec3(0f0, 0f0, 1f0), verbose 
 fit    = check_build_volume(dfm; machine = :eos_m290)
 export_overhang_vtk(model.solid, "output/engine_dfm.vtu")
 
-# 5. Export binary STL (full + longitudinal cutaway) and optionally QEM-decimate
-export_rocket_engine(model; prefix = "rocket_engine_0p35", formats = (:stl,), cutaway = true)
+# 5. Export binary STL & native .3mf (full + cutaway) and optionally QEM-decimate
+export_rocket_engine(model; prefix = "rocket_engine_0p35", formats = (:stl, :threemf), cutaway = true)
 decimate_stl("output/rocket_engine_0p35_cutaway.stl"; target_faces = 180_000)
 ```
 

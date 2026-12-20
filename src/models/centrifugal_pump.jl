@@ -758,6 +758,13 @@ function export_centrifugal_pump(model::CentrifugalPumpModel;
     st_cas = export_mesh(model.casing,   base * "_casing";   formats=formats)
 
     st_cut = nothing
+    st_3mf_asm = nothing
+    if _has_3mf_format(formats)
+        st_3mf_asm = export_3mf([
+            ("impeller_rotor", model.impeller, "#D4884B"),
+            ("volute_casing",  model.casing,   "#8EA2B4"),
+        ], base * "_assembly.3mf"; title = "Centrifugal Cryogenic e-Pump")
+    end
     if cutaway
         # Cut ONLY the front half of the casing (y < 0) while keeping the full impeller
         # intact inside — classic aerospace cutaway view!
@@ -765,6 +772,12 @@ function export_centrifugal_pump(model::CentrifugalPumpModel;
         cut_cas  = sparse_subtract(model.casing, cut_mask)
         cut_asm  = sparse_union(cut_cas, model.impeller)
         st_cut   = export_mesh(cut_asm, base * "_assembly_cutaway"; formats=formats)
+        if _has_3mf_format(formats)
+            export_3mf([
+                ("impeller_rotor",        model.impeller, "#D4884B"),
+                ("volute_casing_cutaway", cut_cas,        "#8EA2B4"),
+            ], base * "_assembly_cutaway_multibody.3mf"; title = "Centrifugal e-Pump Cutaway")
+        end
     end
-    (impeller = st_imp, casing = st_cas, cutaway = st_cut)
+    (impeller = st_imp, casing = st_cas, cutaway = st_cut, assembly_3mf = st_3mf_asm)
 end

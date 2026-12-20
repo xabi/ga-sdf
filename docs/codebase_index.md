@@ -64,7 +64,8 @@ Noyau léger 100 % CPU multithread (~2–3 s au chargement, sans dépendances lo
 - `voxelize_on(sdf, ref::SparseGrid)` → `SparseGrid` aligné sur `ref`
 - `carve_sdf!`, `paint_sdf!`, `carve_channels!`, `carve_path!`, `paint_path!`
 - `extract_mesh(grid; iso=0f0)` → `(verts, tris)` (Marching Cubes sparse par blocs avec halo)
-- `export_mesh(grid, path_base; formats=(:vtk,))`, `export_stl(grid, filename)` (STL binaire rapide), `export_vtk(grid, filename)` (`.vtu` ParaView)
+- `weld_mesh(verts, tris; tol=1f-4)` → `(verts_w, tris_w)` — déduplication spatiale des sommets partagés et suppression des triangles dégénérés (maillage manifold indexé étanche)
+- `export_mesh(grid, path_base; formats=(:vtk,))`, `export_stl(grid, filename)` (STL binaire rapide), `export_3mf(grid | (verts,tris) | bodies, filename; name, color, title, unit="millimeter", weld=true)` (export **`.3mf` natif** 3MF Core Spec v1.2.3, ZIP/DEFLATE via `Zlib_jll`, unités `mm`, multi-corps nommés + matériaux `#RRGGBB`, ~5–6× plus léger que STL), `export_vtk(grid, filename)` (`.vtu` ParaView)
 - `decimate_stl(input_path; output, target_faces, ratio, agg)` — décimation QEM C++ via `uv run scripts/decimate.py` (`fast-simplification`, soudure de sommets + Quadric Edge Collapse)
 
 ---

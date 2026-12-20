@@ -13,6 +13,7 @@ using GeometryBasics
 using FileIO
 using MeshIO
 using WriteVTK
+using Zlib_jll
 
 # ── Compute backend (CPU sparse multithread) ──────────────────
 const HAS_CUDA    = false
@@ -119,7 +120,7 @@ export make_grid, voxelize, voxelize_on, offset, carve_sdf!, paint_sdf!, port_co
 export carve_path!, paint_path!
 export carve_path_cps!, paint_path_cps!, carve_channels_cps!
 export carve_sdf_local!
-export extract_mesh, export_stl, export_vtk, export_mesh, decimate_stl
+export extract_mesh, weld_mesh, export_stl, export_vtk, export_3mf, export_mesh, decimate_stl
 
 # Additive Manufacturing DFM (LPBF / SLM overhang analysis & orientation search)
 export LPBF_MACHINES, OverhangReport, read_binary_stl
