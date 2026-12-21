@@ -87,33 +87,44 @@ function hydraulics(s, dir=OUTPUT; grids=(24,32,40), collision::Symbol=:trt)
                 end
             end
             open(joinpath(dir,"$(side)_$(n)_field.csv"),"w") do out
-                println(out,"i,j,k,vx_m_s,vy_m_s,vz_m_s")
-                for (p,v) in zip(r.sites,r.velocity_m_s)
-                    println(out, join((Tuple(p)...,v...),','))
+                println(out,"i,j,k,vx_m_s,vy_m_s,vz_m_s,nu_sgs_m2_s")
+                for (p,v,ν) in zip(r.sites,r.velocity_m_s,r.nu_sgs_m2_s)
+                    println(out, join((Tuple(p)...,v...,ν),','))
                 end
             end
         end
     end
 end
 
-function thermal_case(s, cell, dir, n, side)
+function thermal_case(s, cell, dir, n, side; scheme::Symbol=:tvd, Pr_t=nothing)
     (; water,pitch,target) = operating_point(s,side)
     mask = LBMValidation.gyroid_mask(n; pitch_mm=s.L_cell_mm, wall_mm=s.spec.wall_t_mm)
     sites = findall(mask)
     lines = readlines(joinpath(dir,"$(side)_$(n)_field.csv"))[2:end]
     length(lines) == length(sites) || error("incomplete velocity field")
-    velocity = map(sites,lines) do p,line
-        data = split(line,',')
-        Tuple(parse.(Int,data[1:3])) == Tuple(p) || error("grid mismatch")
-        SVector{3,Float64}(parse.(Float64,data[4:6]))
+    velocity = Vector{SVector{3,Float64}}(undef, length(sites))
+    nu_sgs = Vector{Float64}(undef, length(sites))
+    has_nu = false
+    for (idx, (p, line)) in enumerate(zip(sites, lines))
+        data = split(line, ',')
+        Tuple(parse.(Int, data[1:3])) == Tuple(p) || error("grid mismatch")
+        velocity[idx] = SVector{3,Float64}(parse.(Float64, data[4:6]))
+        if length(data) >= 7
+            nu_sgs[idx] = parse(Float64, data[7])
+            has_nu = true
+        else
+            nu_sgs[idx] = 0.0
+        end
     end
-    flow = (; sites, velocity_m_s=velocity, dx_m=pitch/n)
-    h = periodic_heat(mask,flow; water,wet_area_m2=cell.wet*pitch^3,Dh_m=s.Dh_mm/1000)
+    flow = has_nu ? (; sites, velocity_m_s=velocity, nu_sgs_m2_s=nu_sgs, dx_m=pitch/n) :
+                    (; sites, velocity_m_s=velocity, dx_m=pitch/n)
+    h = periodic_heat(mask,flow; water,wet_area_m2=cell.wet*pitch^3,Dh_m=s.Dh_mm/1000,
+                      scheme, Pr_t)
     h.converged || error("heat solve failed at $n $side, residual $(h.residual)")
     (; h, flow_error=h.flow_m3_s/target-1)
 end
 
-function thermal(s, dir=OUTPUT; grids=(24,32,40))
+function thermal(s, dir=OUTPUT; grids=(24,32,40), scheme::Symbol=:tvd, Pr_t=nothing)
     cell = GaSdf._measured_hx_cell(measure_tpms_cell(s))
     # Keep unresolved cases visible even when the thermal solve converges.
     settled = Dict{Tuple{Int,Symbol},Bool}()
@@ -126,7 +137,7 @@ function thermal(s, dir=OUTPUT; grids=(24,32,40))
         println(io,"n,side,Nu,h_W_m2K,flow_error,energy_error,residual,max_cell_Pe,iterations,flux_correction,flow_settled")
         for n in grids
             cold, hot = map((:cold,:hot)) do side
-                (; h,flow_error) = thermal_case(s,cell,dir,n,side)
+                (; h,flow_error) = thermal_case(s,cell,dir,n,side; scheme, Pr_t)
                 row = (n,side,h.Nu,h.h_W_m2K,flow_error,h.energy_error,h.residual,
                        h.max_cell_Pe,h.iterations,h.flux_correction,settled[(n,side)])
                 println(io,join(row,','))

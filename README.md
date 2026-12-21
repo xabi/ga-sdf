@@ -182,8 +182,10 @@ Run `julia -t 6 --project=. validation/lbm/hx5kw.jl` for the two operating
 points of the 5 kW gyroid (Re 1424 and 4030). Using TRT (`Λ = 3/16`) with local
 Smagorinsky (`collision=:trt` default; `:regularized` kept as option), core
 pressure drops converge within ~1% between `32³` and `40³` (~7.3 kPa cold,
-~9.2 kPa hot), while thermal duty remains sensitive to grid spacing (1st-order
-upwind at high Péclet). These exploratory results are kept separate from sizing.
+~9.2 kPa hot). `periodic_heat` uses a 2nd-order van Leer TVD scheme by default
+(`scheme=:tvd`, optional `Pr_t` turbulent diffusivity via `nu_sgs_m2_s`), cutting
+thermal grid sensitivity in half while highlighting the thin thermal boundary
+layer (`δ_T < Δx/2`). These exploratory results are kept separate from sizing.
 
 ### Estimate friction in a periodic gyroid
 

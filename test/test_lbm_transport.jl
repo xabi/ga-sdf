@@ -60,6 +60,24 @@ include(joinpath(@__DIR__, "..", "validation", "lbm", "hx5kw.jl"))
                          lattice_speed=0.009, warmup=10, periods=12)
     @test r_u1.settled && r_u2.settled
     @test isapprox(r_u1.dp_Pa, r_u2.dp_Pa; rtol=5e-3)
+    @test length(r_u2.nu_sgs_m2_s) == length(r_u2.sites)
+    @test all(>=(0.0), r_u2.nu_sgs_m2_s)
+    @test maximum(r_u2.nu_sgs_m2_s) > 0.0
+    @test all(==(0.0), r_trt0.nu_sgs_m2_s)
+
+    # 2nd-order TVD vs 1st-order upwind & turbulent thermal diffusivity Pr_t on gyroid
+    h_upw  = periodic_heat(gm, r_u2; water, wet_area_m2=2.0e-4, Dh_m=3.4e-3, scheme=:upwind)
+    h_tvd  = periodic_heat(gm, r_u2; water, wet_area_m2=2.0e-4, Dh_m=3.4e-3, scheme=:tvd)
+    h_turb = periodic_heat(gm, r_u2; water, wet_area_m2=2.0e-4, Dh_m=3.4e-3, scheme=:tvd, Pr_t=0.85)
+    @test h_upw.converged && h_upw.scheme === :upwind && h_upw.energy_error < 1e-6
+    @test h_tvd.converged && h_tvd.scheme === :tvd && h_tvd.energy_error < 1e-6
+    @test h_turb.converged && h_turb.Pr_t == 0.85 && h_turb.energy_error < 1e-6
+    @test h_tvd.Nu < h_upw.Nu                # TVD eliminates 1st-order upwind numerical diffusion
+    @test h_turb.max_cell_Pe < h_tvd.max_cell_Pe
+    @test h_turb.Nu > h_tvd.Nu               # turbulent interior mixing increases bulk Nu
+    @test_throws ArgumentError periodic_heat(gm, r_u2; water, wet_area_m2=2.0e-4, Dh_m=3.4e-3, scheme=:invalid)
+    @test_throws ArgumentError periodic_heat(gm, r_u2; water, wet_area_m2=2.0e-4, Dh_m=3.4e-3, Pr_t=-0.5)
+    @test_throws ArgumentError heat(mask; Pr_t=0.85)  # missing nu_sgs_m2_s
 
     # A real non-axial flow exercises face projection and heat conservation.
     g = HX5kW.LBMValidation.gyroid(16)

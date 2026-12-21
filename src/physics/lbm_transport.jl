@@ -138,6 +138,8 @@ function lbm_mean_flow(mask::AbstractArray{Bool,3}; dx_m::Real, target_flow_m3_s
     f = repeat(collect(_LBM_W), 1, length(sites))
     other = similar(f)
     velocity_mean = fill(zero(SVector{3,Float64}), length(sites))
+    nu_sgs_mean = zeros(Float64, length(sites))
+    cs2_fac = 18.0 * sqrt(2.0) * smagorinsky * smagorinsky
     u = copy(velocity_mean)
     dp = Float64[]
     rates = Float64[]
@@ -161,6 +163,13 @@ function lbm_mean_flow(mask::AbstractArray{Bool,3}; dx_m::Real, target_flow_m3_s
         speed = mean(v -> v[3],u)
         if check > warmup*checks
             velocity_mean .+= u
+            if cs2_fac > 0.0
+                @inbounds for i in eachindex(sites)
+                    ρ, x, y, z = _lbm_moments(f, i, force)
+                    τeff = _smagorinsky_tau(f, i, ρ, x, y, z, force, τ, cs2_fac)
+                    nu_sgs_mean[i] += (τeff - τ) / 3.0
+                end
+            end
             push!(dp, force*scale)
             push!(rates, speed*dx/dt*area)
         end
@@ -168,12 +177,14 @@ function lbm_mean_flow(mask::AbstractArray{Bool,3}; dx_m::Real, target_flow_m3_s
         previous = speed
     end
     velocity_mean .*= dx/(dt*length(dp))
+    nu_sgs_mean .*= dx^2/(dt*length(dp))
     mid = length(dp) ÷ 2
     dp_Pa = mean(dp)
     drift = abs(mean(view(dp,1:mid))-mean(view(dp,mid+1:length(dp))))/abs(dp_Pa)
     flow_error = mean(rates)/target_flow_m3_s-1
     settled = dp_Pa > 0 && drift < 0.05 && abs(flow_error) < 0.005 && mass_error < 1e-9
-    (; sites, velocity_m_s=velocity_mean, dx_m=dx, dt_s=dt, flow_m3_s=mean(rates),
-       dp_Pa, flow_error, drift, settled, mach, mass_error, density_error, tau=τ,
-       collision, pressure_samples_Pa=dp, flow_samples_m3_s=rates, checks_per_period=checks)
+    (; sites, velocity_m_s=velocity_mean, nu_sgs_m2_s=nu_sgs_mean, dx_m=dx, dt_s=dt,
+       flow_m3_s=mean(rates), dp_Pa, flow_error, drift, settled, mach, mass_error,
+       density_error, tau=τ, collision, pressure_samples_Pa=dp, flow_samples_m3_s=rates,
+       checks_per_period=checks)
 end
