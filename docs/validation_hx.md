@@ -51,12 +51,12 @@ Chaque grille décrit **une seule période** du gyroïde. Passer de 24³ à 40³
 augmente le nombre de points dans cette même cellule. Les pressions du tableau
 concernent le cœur seul, y compris pour le modèle de dimensionnement.
 
-| Calcul (`collision=:trt`, `Cs=0,17`) | Perte froid | Perte chaud | `Q` TVD 2e ordre | `Q` upwind 1er ordre |
-|---|---:|---:|---:|---:|
-| Dimensionneur avec géométrie mesurée | 0,87 kPa | 0,89 kPa | 5 033 W | 5 033 W |
-| Simulation 24³ (dérive 0,7 % / 0,7 %) | 7,52 kPa | 9,58 kPa | 2 878 W | 3 147 W |
-| Simulation 32³ (dérive 0,9 % / 0,2 %) | 7,25 kPa | 9,17 kPa | 3 286 W | 3 935 W |
-| Simulation 40³ (dérive 0,04 % / 2,4 %) | 7,33 kPa | 9,15 kPa | 3 587 W | 4 682 W |
+| Calcul (`collision=:trt`, `Cs=0,17`) | Perte froid | Perte chaud | `Q` TVD (paroi mol.) | `Q` TVD + Kader | `Q` upwind 1er ordre |
+|---|---:|---:|---:|---:|---:|
+| Dimensionneur avec géométrie mesurée | 0,87 kPa | 0,89 kPa | 5 033 W | 5 033 W | 5 033 W |
+| Simulation 24³ (dérive 0,7 % / 0,7 %) | 7,52 kPa | 9,58 kPa | 2 878 W | 3 971 W | 3 147 W |
+| Simulation 32³ (dérive 0,9 % / 0,2 %) | 7,25 kPa | 9,17 kPa | 3 286 W | 4 037 W | 3 935 W |
+| Simulation 40³ (dérive 0,04 % / 2,4 %) | 7,33 kPa | 9,15 kPa | 3 587 W | 4 172 W | 4 682 W |
 
 Le dimensionneur ajoute un forfait pour les collecteurs, portant ses estimations
 à 1,09 et 1,12 kPa. Pour les simulations, on répartit uniformément le débit
@@ -67,15 +67,17 @@ passages restent hors du calcul.
 
 **Comment lire la dernière ligne ?** Sur le plan hydraulique, les deux circuits
 sont stabilisés (`flow_settled = true`, dérive `0,04 %` côté froid et `2,4 %` côté
-chaud, variation `32³ → 40³` de `+1,1 %` et `−0,2 %`). Côté thermique, le schéma
-**van Leer TVD d’ordre 2** divise par deux la sensibilité au maillage (`+9,2 %` entre
-`32³` et `40³` contre `+19,0 %` en upwind 1er ordre) et montre que l’upwind 1er ordre
-gonflait artificiellement `Q` de `+1 100 W` par diffusion numérique (`Nu ≈ 1,27 N`,
-saturé par la conductance d’un seul voxel de paroi). Avec la diffusivité turbulente
-sous-maille (`Pr_t = 0,85`, `α_t = ν_sgs / 0,85` sur les faces internes, conduction
-moléculaire à la paroi), `Pe_max` chute de `2 136` à `40` sur `32³` et la puissance
-passe de `3 286` à `3 760 W` (`Nu = 38,4`), mais bute alors sur l’épaisseur de la
-couche limite thermique de l’eau (`δ_T ≈ 50–80 µm < Δx/2 = 125 µm`).
+chaud, variation `32³ → 40³` de `+1,1 %` et `−0,2 %`). Côté thermique :
+- Le schéma **van Leer TVD d’ordre 2** divise par deux la sensibilité au maillage
+  par rapport à l’upwind 1er ordre (`+9,2 %` vs `+19,0 %` entre `32³` et `40³`).
+- L’ajout de la **loi de paroi thermique de Kader (1981)** (`wall_model=:kader`,
+  exacte en laminaire où `y⁺ → 0`) stabilise fortement la puissance entre `24³`,
+  `32³` et `40³` (`3 971 → 4 037 → 4 172 W`, soit `+1,7 %` puis `+3,3 %`, avec
+  `Nu_chaud ≈ 44,5` quasi constant à `±1,4 %`).
+- En couplant Kader + diffusivité turbulente interne (`Pr_t = 0,85`), la puissance
+  atteint `4 251 W` (`24³`) et `4 636 W` (`32³`, `Pe_max = 36–40`), très proche
+  de la prédiction 1D (`5 033 W`), tout en restant une approximation de paroi plane
+  à confronter à une CFD résolue en paroi (ex. OpenFOAM) ou à un essai physique.
 
 ## Ce que les contrôles établissent
 

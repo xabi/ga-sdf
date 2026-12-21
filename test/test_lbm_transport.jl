@@ -65,17 +65,26 @@ include(joinpath(@__DIR__, "..", "validation", "lbm", "hx5kw.jl"))
     @test maximum(r_u2.nu_sgs_m2_s) > 0.0
     @test all(==(0.0), r_trt0.nu_sgs_m2_s)
 
-    # 2nd-order TVD vs 1st-order upwind & turbulent thermal diffusivity Pr_t on gyroid
-    h_upw  = periodic_heat(gm, r_u2; water, wet_area_m2=2.0e-4, Dh_m=3.4e-3, scheme=:upwind)
-    h_tvd  = periodic_heat(gm, r_u2; water, wet_area_m2=2.0e-4, Dh_m=3.4e-3, scheme=:tvd)
-    h_turb = periodic_heat(gm, r_u2; water, wet_area_m2=2.0e-4, Dh_m=3.4e-3, scheme=:tvd, Pr_t=0.85)
+    # 2nd-order TVD vs 1st-order upwind, turbulent Pr_t & Kader wall model on gyroid
+    h_upw   = periodic_heat(gm, r_u2; water, wet_area_m2=2.0e-4, Dh_m=3.4e-3, scheme=:upwind)
+    h_tvd   = periodic_heat(gm, r_u2; water, wet_area_m2=2.0e-4, Dh_m=3.4e-3, scheme=:tvd)
+    h_turb  = periodic_heat(gm, r_u2; water, wet_area_m2=2.0e-4, Dh_m=3.4e-3, scheme=:tvd, Pr_t=0.85)
+    h_kader = periodic_heat(gm, r_u2; water, wet_area_m2=2.0e-4, Dh_m=3.4e-3, scheme=:tvd, Pr_t=0.85, wall_model=:kader)
     @test h_upw.converged && h_upw.scheme === :upwind && h_upw.energy_error < 1e-6
     @test h_tvd.converged && h_tvd.scheme === :tvd && h_tvd.energy_error < 1e-6
     @test h_turb.converged && h_turb.Pr_t == 0.85 && h_turb.energy_error < 1e-6
+    @test h_kader.converged && h_kader.wall_model === :kader && h_kader.energy_error < 1e-6
     @test h_tvd.Nu < h_upw.Nu                # TVD eliminates 1st-order upwind numerical diffusion
     @test h_turb.max_cell_Pe < h_tvd.max_cell_Pe
     @test h_turb.Nu > h_tvd.Nu               # turbulent interior mixing increases bulk Nu
+    @test h_kader.Nu >= h_turb.Nu            # Kader factor E >= 1
+    # Laminar Poiseuille (y+ << 1): Kader reduces identically to molecular wall conduction
+    mask_p = [(i - 35/2)^2 + (j - 35/2)^2 < 16^2 for i=1:34, j=1:34, k=1:1]
+    h_pk = periodic_heat(mask_p, c.r; water, wet_area_m2=π*0.010*c.r.dx_m, Dh_m=0.010, wall_model=:kader)
+    @test h_pk.converged && h_pk.max_yplus < 1.0
+    @test isapprox(h_pk.Nu, c.h.Nu; rtol=1e-4)
     @test_throws ArgumentError periodic_heat(gm, r_u2; water, wet_area_m2=2.0e-4, Dh_m=3.4e-3, scheme=:invalid)
+    @test_throws ArgumentError periodic_heat(gm, r_u2; water, wet_area_m2=2.0e-4, Dh_m=3.4e-3, wall_model=:invalid)
     @test_throws ArgumentError periodic_heat(gm, r_u2; water, wet_area_m2=2.0e-4, Dh_m=3.4e-3, Pr_t=-0.5)
     @test_throws ArgumentError heat(mask; Pr_t=0.85)  # missing nu_sgs_m2_s
 

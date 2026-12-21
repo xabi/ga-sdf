@@ -74,9 +74,52 @@ function _tvd_correction!(corr, θ, nbr_raw, flux)
     corr
 end
 
+# Solve Spalding's smooth law of the wall for y⁺ given Re_y = u_t * y / ν:
+#   y⁺(u⁺) = u⁺ + exp(-κB) * (exp(κu⁺) - 1 - κu⁺ - (κu⁺)²/2 - (κu⁺)³/6)
+#   u⁺ * y⁺(u⁺) = Re_y
+# Reduces smoothly to y⁺ = √Re_y in the viscous sublayer and log-law for y⁺ ≫ 10.
+function _spalding_yplus(Re_y::Float64)
+    Re_y <= 1e-12 && return 0.0
+    Re_y < 1.0 && return sqrt(Re_y)
+    κ = 0.41
+    E_inv = exp(-κ * 5.2)
+    # Initial guess: harmonic blend of viscous (√Re_y) and log-law estimates
+    u_visc = sqrt(Re_y)
+    u_log  = max(log(max(Re_y, 10.0)) / κ + 3.0, 1.0)
+    u = min(u_visc, u_log)
+    for _ in 1:12
+        ku = κ * u
+        ek = exp(min(ku, 40.0))
+        poly = ek - 1.0 - ku - 0.5 * ku^2 - (ku^3) / 6.0
+        dpoly = κ * (ek - 1.0 - ku - 0.5 * ku^2)
+        yp = u + E_inv * poly
+        dyp = 1.0 + E_inv * dpoly
+        f  = u * yp - Re_y
+        df = yp + u * dyp
+        du = f / df
+        u = max(u - du, 1e-6)
+        abs(du) <= 1e-10 * u && break
+    end
+    Re_y / u
+end
+
+# Kader (1981) thermal wall function enhancement factor E = (Pr · y⁺) / T⁺(y⁺, Pr) ≥ 1.
+# Returns 1.0 identically in the conductive sublayer (y⁺ → 0) so laminar flows are unchanged.
+@inline function _kader_wall_factor(yplus::Float64, Pr::Float64)
+    yplus <= 1e-4 && return 1.0
+    py = Pr * yplus
+    Γ = (0.01 * py^4) / (1.0 + 5.0 * Pr^3 * yplus)
+    β = (3.85 * cbrt(Pr) - 1.3)^2 + 2.12 * log(Pr)
+    # Guard exp(-1/Γ) against underflow/zero-division
+    term_log = Γ > 1e-3 ? (2.12 * log1p(yplus) + β) * exp(-1.0 / Γ) : 0.0
+    Tplus = py * exp(-Γ) + term_log
+    max(py / Tplus, 1.0)
+end
+
 """
     periodic_heat(mask, flow; water, wet_area_m2, Dh_m,
-                  scheme=:tvd, Pr_t=nothing, tolerance=1e-6, max_iters=20000)
+                  scheme=:tvd, Pr_t=nothing, wall_model=:molecular,
+                  tolerance=1e-6, max_iters=20000)
 
 Solve steady advection and diffusion on the mean LBM field. The wall temperature
 rises by 1 K per metre in z; its difference from the fluid temperature is periodic.
@@ -87,12 +130,17 @@ Returns a bulk heat transfer coefficient `h_W_m2K` and `Nu`.
   `scheme=:upwind` selects the 1st-order upwind baseline.
 - `Pr_t` (e.g. `0.85`): when set and `flow` provides `nu_sgs_m2_s`, adds subgrid
   turbulent thermal diffusivity `α_t = nu_sgs / Pr_t` across interior fluid faces
-  (harmonic mean), while keeping molecular conduction strictly at halfway walls.
-  Leave `Pr_t=nothing` (default) for molecular diffusivity only.
+  (harmonic mean). Leave `Pr_t=nothing` (default) for molecular diffusivity only.
+- `wall_model=:molecular` (default) uses halfway molecular conduction `2κ_mol`;
+  `wall_model=:kader` applies the **Kader (1981)** thermal wall function (with
+  Spalding `u_τ` from tangential velocity at `y = dx/2`), smoothly reducing to
+  molecular conduction in laminar sublayers (`y⁺ → 0`) while modeling unresolved
+  turbulent thermal boundary layers (`δ_T < dx/2`) on coarse grids.
 """
 function periodic_heat(mask::AbstractArray{Bool,3}, flow; water::FluidProps,
                        wet_area_m2, Dh_m, scheme::Symbol=:tvd,
                        Pr_t::Union{Real,Nothing}=nothing,
+                       wall_model::Symbol=:molecular,
                        tolerance=1e-6, max_iters::Int=20000)
     (; sites, velocity_m_s, dx_m) = flow
     sites == findall(mask) && length(sites) == length(velocity_m_s) ||
@@ -101,6 +149,8 @@ function periodic_heat(mask::AbstractArray{Bool,3}, flow; water::FluidProps,
         0 < tolerance < 1 && max_iters > 0 || throw(ArgumentError("invalid thermal inputs"))
     scheme in (:tvd, :upwind) ||
         throw(ArgumentError("scheme must be :tvd or :upwind (got :$scheme)"))
+    wall_model in (:molecular, :kader) ||
+        throw(ArgumentError("wall_model must be :molecular or :kader (got :$wall_model)"))
     use_turb = !isnothing(Pr_t)
     if use_turb
         isfinite(Pr_t) && Pr_t > 0 || throw(ArgumentError("Pr_t must be positive finite"))
@@ -118,6 +168,9 @@ function periodic_heat(mask::AbstractArray{Bool,3}, flow; water::FluidProps,
     vz .*= correction
     α_mol = water.k / (water.ρ * water.cp)
     κ_mol = α_mol / dx_m
+    ν_mol = water.μ / water.ρ
+    Pr_mol = water.Pr
+    use_kader = wall_model === :kader
     α_eff = use_turb ? [α_mol + max(Float64(ν), 0.0) / Float64(Pr_t) for ν in flow.nu_sgs_m2_s] :
                        Float64[]
     src = vz .* dx_m
@@ -126,11 +179,23 @@ function periodic_heat(mask::AbstractArray{Bool,3}, flow; water::FluidProps,
     walls = zeros(length(sites))
     weight = similar(flux)
     max_pe = 0.0
+    max_yplus = 0.0
     for i in eachindex(sites), q in 1:6
         j = nbr[q,i]
         if j == 0
-            # Molecular conduction at stationary wall (ν_sgs → 0 at wall)
-            walls[i] += 2κ_mol
+            if use_kader
+                # Tangential speed parallel to wall face q at halfway distance y = dx/2
+                axis = (q + 1) ÷ 2
+                vi = velocity_m_s[i]
+                ut = axis == 1 ? hypot(vi[2], vi[3]) :
+                     axis == 2 ? hypot(vi[1], vi[3]) :
+                                 hypot(vi[1], vi[2])
+                yp = _spalding_yplus(ut * (0.5 * dx_m) / ν_mol)
+                max_yplus = max(max_yplus, yp)
+                walls[i] += 2κ_mol * _kader_wall_factor(yp, Pr_mol)
+            else
+                walls[i] += 2κ_mol
+            end
             weight[q,i] = 0
             nbr[q,i] = i
         elseif j == i
@@ -198,5 +263,5 @@ function periodic_heat(mask::AbstractArray{Bool,3}, flow; water::FluidProps,
     h = converged ? heat_W/(wet_area_m2*bulk) : missing
     (; converged, iterations, residual, energy_error, h_W_m2K=h, Nu=h*Dh_m/water.k,
        heat_W, bulk_deficit_K=bulk, deficit_K=θ, flow_m3_s=mean(vz)*length(sites)*dx_m^2/size(mask,3),
-       flux_correction=correction, max_cell_Pe=max_pe, scheme, Pr_t)
+       flux_correction=correction, max_cell_Pe=max_pe, max_yplus, scheme, Pr_t, wall_model)
 end
