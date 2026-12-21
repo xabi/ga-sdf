@@ -31,7 +31,12 @@ include("voxelizer.jl")
 include("mesh_export.jl")
 include("dfm.jl")
 include(joinpath("physics", "physics.jl"))
+include(joinpath("physics", "lbm.jl"))
+include(joinpath("physics", "lbm_transport.jl"))
+include(joinpath("physics", "periodic_heat.jl"))
 include(joinpath("models", "compact_hx.jl"))
+include(joinpath("models", "tpms_cell.jl"))
+include(joinpath("models", "compact_hx_feedback.jl"))
 include(joinpath("models", "swirl_injector.jl"))
 include(joinpath("models", "regen_nozzle.jl"))
 include(joinpath("models", "rocket_engine.jl"))
@@ -129,9 +134,11 @@ export analyze_overhang, find_best_build_orientation, check_build_volume, export
 # Physics constants & fluid properties
 export R_univ, g0, σ_SB
 export fluid, FLUIDS
+export lbm_flow, lbm_mean_flow, periodic_heat
 
 # Turbulent flow
 export pipe_velocity, nozzle_radius, reynolds, blasius_friction, colebrook_friction
+export gyroid_lbm_friction
 export dittus_boelter, gnielinski, pipe_sizing, darcy_pressure_drop, channel_diameter_from_dp
 
 # Curved duct
@@ -144,6 +151,7 @@ export thrust_coefficient, specific_impulse, vandenkerckhove, nozzle_size, bartz
 
 # Coupled engineering models — Compact TPMS Heat Exchanger
 export CompactHXSpec, CompactHXSizing, CompactHXModel
+export measure_tpms_cell, solve_compact_hx
 export size_compact_hx, build_compact_hx, verify_hx_separation, export_compact_hx
 
 # Coupled engineering models — Bi-Propellant Coaxial Swirl Rocket Injector

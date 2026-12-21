@@ -99,6 +99,102 @@ julia -t auto --project=. examples/demo_aerospike_engine.jl
 
 Generated binary `.stl` and `.vtu` files are written to `output/` (gitignored) and can be opened directly in ParaView, MeshLab, Blender, or any slicer.
 
+### Check the heat exchanger geometry
+
+See the [5 kW gyroid study (in French)](docs/validation_hx.md) for what the
+geometry checks establish and why the predicted duty and pressure losses
+remain uncertain. The study includes the simulation results and commands.
+
+Run `julia --project=. examples/measure_tpms_cell.jl` to compare the sizing
+assumptions with measurements on a periodic Schwarz D or gyroid cell.
+
+```julia
+using GaSdf
+s = size_compact_hx(CompactHXSpec(tpms=:gyroid, wall_t_mm=1.2); verbose=false)
+m = measure_tpms_cell(s; samples_per_axis=256)
+@show s.porosity_fluid m.porosity_hot m.porosity_cold
+@show s.a_surf_m2_m3 m.a_mid_m2_m3 m.a_hot_m2_m3 m.a_cold_m2_m3
+```
+
+Each fluid fraction uses the full cell volume as its denominator. Compare the
+sizing area with the mid-surface. The hot and cold wetted faces are measured
+separately in m²/m³. This geometric check excludes seals, manifolds and shell
+and leaves the thermal and hydraulic predictions unchanged.
+
+### Resize the exchanger using geometric feedback
+
+Run `julia -t auto --project=. examples/demo_compact_hx_feedback.jl` for the
+iteration history of both 5 kW cases. To inspect one design in Julia, use
+
+```julia
+using GaSdf
+spec = CompactHXSpec(tpms=:gyroid, wall_t_mm=1.2)
+result = solve_compact_hx(spec; feedback=true, max_iterations=20, tolerance=0.01,
+                          samples_per_axis=128, resolution=0.6)
+@show result.status result.iterations
+if result.converged
+    @show result.sizing.Q_W result.sizing.core_vol_cm3 result.verification
+end
+```
+
+The solver starts with `size_compact_hx` and rechecks the proposed core using
+periodic cell measurements. It uses wetted areas for the hydraulic diameter
+and convection, and the mid-surface for wall conduction. Subsequent searches
+interpolate the measurements cached during this solve. Each selected pitch
+is checked against direct samples before acceptance.
+
+`result.history` records the proposal, measured cell, recalculated sizing and
+maximum relative discrepancy at each step. The tolerance controls agreement
+between predicted and recalculated properties. A zero residual can mean that
+the search reused an already measured pitch. It gives no estimate of physical
+accuracy. Duty, both pressure limits and geometric constraints still apply.
+
+`:converged` requires a final voxel check of both fluid paths and their separation.
+Inspect `result.verification` on `:topology_failed`. The statuses `:max_iterations`
+and `:infeasible` return no final model. The latter is limited to the search grid.
+Use `feedback=false` for a voxel-checked analytical baseline (`:analytical`).
+
+### Compare with a published water-to-water experiment
+
+Run `julia --project=. validation/dutkowski_2025/benchmark.jl` to reproduce
+the [Dutkowski et al. comparison](validation/dutkowski_2025/README.md).
+The script holds the test geometry fixed and writes three CSVs and a chart to
+`output/dutkowski_2025/`. The geometric area agrees closely with the published
+CAD area, but large thermal and hydraulic discrepancies remain. The hydraulic
+checks compare the core and port velocities with a circular reference area.
+
+### Check periodic viscous flow on CPU
+
+Run `julia -t auto --project=. validation/lbm/benchmark.jl` for the
+[Hagen–Poiseuille check and periodic gyroid](validation/lbm/README.md).
+The D3Q19 solver takes a prescribed pressure gradient and returns the flow
+rate and velocity field. The script writes CSVs, an SVG and a ParaView
+volume to `output/lbm/`. This low-flow case isolates one fluid passage.
+It has no ports, thermal coupling or feedback into HX sizing.
+
+Run `julia -t auto --project=. validation/lbm/reynolds.jl` to prescribe the four
+cold-side flow rates from the experiment. The solver adjusts the pressure
+gradient for each flow and compares the periodic core with the 1D model
+at reference Reynolds numbers from 35.7 to 103.4. The CSVs and the fastest
+flow field are in `output/lbm/reynolds/`.
+
+Run `julia -t 6 --project=. validation/lbm/hx5kw.jl` for the two operating
+points of the 5 kW gyroid (Re 1424 and 4030). The script estimates convection
+from the mean velocity fields and compares three grids. Pressure estimates
+disagree between methods at Re 105, and duty remains sensitive to grid spacing.
+These exploratory results are kept separate from the sizing calculations.
+
+### Estimate friction in a periodic gyroid
+
+`gyroid_lbm_friction(Re, wall_ratio)` returns a Darcy factor for the core alone.
+The [calibration and held-out comparisons](validation/lbm/friction.md) cover
+Re 35–105 and nominal wall thicknesses from 2.5% to 15% of the pitch.
+Both the geometry fit and the optional `model=:scaled` estimate are based on
+LBM simulations. HX sizing retains its existing law.
+
+Run `julia --project=. validation/lbm/friction.jl` to refit from the archived
+samples. Add `--simulate` after the script name to regenerate all 24 cases.
+
 ### Minimal Julia Example
 
 ```julia
@@ -140,6 +236,8 @@ src/GaSdf.jl                     ← Package entry point (~2–3 s warm load, pu
 ├── src/physics/                 ← FluidProps, turbulent & curved-duct correlations, compressible flow, Bartz HTC
 └── src/models/                  ← Standalone coupled models (Spec → size_* → build_* → verify_* → export_*)
     ├── compact_hx.jl
+    ├── tpms_cell.jl
+    ├── compact_hx_feedback.jl
     ├── swirl_injector.jl
     ├── regen_nozzle.jl
     ├── rocket_engine.jl

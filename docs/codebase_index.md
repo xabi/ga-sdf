@@ -86,6 +86,7 @@ Noyau léger 100 % CPU multithread (~2–3 s au chargement, sans dépendances lo
 - `fluid_properties.jl` : `FluidProps`, `FLUIDS`, `fluid(:water_20C | :water_80C | :air_20C | :lox | :rp1 | :lh2 | :ln2 | ...)`
 - `turbulent_flow.jl` : `pipe_velocity`, `nozzle_radius`, `reynolds`, `blasius_friction`, `colebrook_friction`, `darcy_pressure_drop`, `dittus_boelter`, `gnielinski`, `pipe_sizing`, `channel_diameter_from_dp`
 - `curved_duct.jl` : `curvature_ratio`, `dean_number`, `coil_nusselt_factor`, `coil_friction_factor`, `coil_heat_transfer`, `coil_length_from_constraints`
+- `lbm.jl` — `lbm_flow(mask; dx_m, gradient_Pa_m)` simule un circuit fluide connecté sur une grille périodique D3Q19, forcé suivant +z. Pour imposer le débit, remplacer `gradient_Pa_m` par `target_flow_m3_s`. Le paramètre optionnel `trt_tau` active la collision à deux temps de relaxation. Vérifier `converged` avant d’utiliser `flow_m3_s`, `resistance_Pa_s_m3` et les vecteurs `velocity_m_s` indexés par `sites`.
 - `compressible_flow.jl` : `prandtl_meyer`, `mach_from_pm`, `area_mach_ratio`, `mach_from_area_ratio`, `thrust_coefficient`, `specific_impulse`, `vandenkerckhove`, `nozzle_size`, `bartz_htc`
 
 ---
@@ -95,6 +96,31 @@ Noyau léger 100 % CPU multithread (~2–3 s au chargement, sans dépendances lo
 ### `compact_hx.jl` — Échangeur de chaleur compact TPMS (`Schwartz-D` / `Gyroid`)
 - `CompactHXSpec`, `size_compact_hx`, `build_compact_hx`, `verify_hx_separation`, `export_compact_hx`
 - Étanchéité chaud/froid par champ level-set biaisé continu + coque `sparse_offset`/`sparse_subtract` + berceau `Lattice` + flood-fill zéro fuite.
+
+### `tpms_cell.jl` — Mesures géométriques du cœur périodique
+- `measure_tpms_cell(sizing; samples_per_axis=128)` ou `measure_tpms_cell(:gyroid; L_cell_mm=8, wall_t_mm=1.2)` pour mesurer une période du champ de l’échangeur, hors collecteurs, transitions et coque.
+- Les fractions `porosity_hot`, `porosity_cold`, `porosity_total` et `solid_fraction` sont rapportées au volume total de la cellule. Le comptage utilise les centres de N³ voxels.
+- Marching Cubes mesure la surface médiane `a_mid_m2_m3` et les deux surfaces mouillées `a_hot_m2_m3` et `a_cold_m2_m3` en m²/m³, sans fermer les faces périodiques. Comparer la médiane à `sizing.a_surf_m2_m3` et chaque porosité à `sizing.porosity_fluid`.
+- `julia --project=. examples/measure_tpms_cell.jl` compare le dimensionnement et la géométrie de Schwarz D (`:schwartz_d`) et du gyroïde (`:gyroid`) à 256³ points. Le calcul ne modifie pas le dimensionnement.
+
+### `compact_hx_feedback.jl` — Dimensionnement avec rétroaction géométrique
+- `solve_compact_hx(spec; feedback=true, max_iterations=20, tolerance=0.01, samples_per_axis=128, resolution=0.6f0, verbose=true)` réutilise la recherche de `size_compact_hx`. Avec `feedback=false`, il construit et vérifie la référence analytique.
+- Les deux passages périodiques sont supposés symétriques. Le calcul emploie la porosité moyenne par circuit, la surface mouillée moyenne pour le diamètre hydraulique et la convection, et la surface médiane pour la conduction. La table locale interpole la porosité et les surfaces adimensionnelles en fonction du rapport épaisseur/période. Chaque période retenue est évaluée directement et mémorisée.
+- `history` contient à chaque tour `proposed`, `cell`, `checked` et `residual`. Le résidu est le plus grand écart relatif entre estimation et recalcul pour la porosité, la surface médiane, le diamètre hydraulique, la puissance et les deux pertes de charge. Il mesure la cohérence interne du calcul. Les seuils de faisabilité restent stricts.
+- `status` vaut `:converged` après validation des circuits sur la grille finale, `:analytical` en mode de référence, `:topology_failed` en cas d’échec du contrôle voxel, `:max_iterations` à la limite des itérations ou `:infeasible` si la recherche discrète ne trouve aucune solution admissible. Les deux derniers cas ne fournissent aucun modèle final.
+- Démonstration sans export avec `julia -t auto --project=. examples/demo_compact_hx_feedback.jl`.
+
+### `validation/dutkowski_2025/` — Comparaison avec les essais eau/eau sur gyroïde
+- `julia --project=. validation/dutkowski_2025/benchmark.jl` produit trois CSV et un SVG dans `output/dutkowski_2025/`. Le fichier `hydraulics.csv` détaille les sections, vitesses et pertes de charge pour chaque hypothèse. Les coordonnées des points, les sources et les hypothèses figurent dans le dossier du cas.
+- `_hx_performance` dans `compact_hx.jl` est commun à la recherche cylindrique et à la comparaison sur cœur rectangulaire fixe. Le calcul à Reynolds imposés réutilise `_hx_htc` et `_hx_overall_U` indépendamment des débits.
+
+### `validation/lbm/` — Écoulement périodique sur CPU
+- [Bilan du gyroïde de 5 kW](validation_hx.md) et [résultats archivés](../validation/lbm/hx5kw_results/). Lancer `julia -t 6 --project=. validation/lbm/hx5kw.jl` pour simuler séparément les deux circuits et comparer trois grilles.
+- `lbm_mean_flow` dans `src/physics/lbm_transport.jl` calcule le champ moyen à débit imposé et contrôle la dérive de pression. `periodic_heat` dans `src/physics/periodic_heat.jl` en déduit la convection par volumes finis. Le script réutilise `_hx_thermal_duty` pour estimer la puissance sans modifier la recherche de dimensions.
+- `gyroid_lbm_friction(Re, wall_ratio; model=:geometry)` dans `src/physics/turbulent_flow.jl` renvoie un facteur de Darcy pour le gyroïde périodique seul. Variante `:scaled` pour le multiplicateur ajusté. Domaine limité à Re 35–105 et épaisseur/période 0,025–0,15.
+- `julia --project=. validation/lbm/friction.jl` ajuste deux lois sur 12 simulations puis les compare aux deux géométries réservées. Ajouter `--simulate` pour refaire les simulations. Voir [le protocole](../validation/lbm/friction.md).
+- `julia -t auto --project=. validation/lbm/benchmark.jl` vérifie le débit et le profil de Poiseuille, puis évalue un seul circuit du gyroïde de 20 mm. La géométrie réutilise `_tpms_cell_parameters` et `_tpms_scalar`. Le script écrit trois CSV, un SVG et le champ de vitesse VTI dans `output/lbm/`.
+- `julia -t auto --project=. validation/lbm/reynolds.jl` compare le cœur périodique seul au modèle 1D pour les quatre débits froids de Dutkowski. Les résultats par maillage et le champ de vitesse au débit maximal vont dans `output/lbm/reynolds/`.
 
 ### `swirl_injector.jl` — Tête d’injecteur fusée bi-ergol à tourbillon coaxial
 - `SwirlInjectorSpec`, `size_swirl_injector`, `build_swirl_injector`, `verify_injector_integrity`, `export_swirl_injector`

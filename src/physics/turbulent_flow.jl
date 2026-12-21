@@ -65,6 +65,32 @@ Valid for Re ∈ [4 000, 100 000].
 blasius_friction(Re) = 0.316 * Re^(-0.25)
 
 """
+    gyroid_lbm_friction(Re, wall_ratio; model=:geometry) → Darcy friction factor
+
+LBM-based estimate for one periodic gyroid passage, without ports.
+Use the nominal wall thickness divided by the cell pitch as `wall_ratio`.
+Compute Re with the mean passage velocity and hydraulic diameter from the
+measured wetted area. The fit covers 35 ≤ Re ≤ 105 and 0.025 ≤ wall_ratio ≤ 0.15.
+
+Use `model=:geometry` for the four-parameter fit or `model=:scaled` for the
+single multiplier fitted to the same cases. Both are numerical estimates
+(validation/lbm/friction.jl). Neither changes compact HX sizing.
+"""
+function gyroid_lbm_friction(Re::Real, wall_ratio::Real; model::Symbol=:geometry)
+    35 <= Re <= 105 || throw(DomainError(Re, "gyroid fit requires 35 ≤ Re ≤ 105"))
+    0.025 <= wall_ratio <= 0.15 ||
+        throw(DomainError(wall_ratio, "gyroid fit requires 0.025 ≤ thickness/pitch ≤ 0.15"))
+    if model === :scaled
+        # Freeze the 1D law used for calibration even if the sizer changes.
+        return 3.633447607404539 * (48.0 / Re + 1.65 * Re^(-0.18))
+    elseif model === :geometry
+        return (227.04766164548553 - 255.54046359486864 * wall_ratio) / Re +
+               1.9840846174566245 + 3.932279631487681 * wall_ratio
+    end
+    throw(ArgumentError("expected :geometry or :scaled"))
+end
+
+"""
     colebrook_friction(Re, ε_D; f0=blasius_friction(Re)) → f [-]
 
 Colebrook-White equation (implicit, solved by fixed-point iteration).

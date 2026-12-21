@@ -172,12 +172,87 @@ function _tpms_constants(tpms::Symbol)
     end
 end
 
+# The two periodic passages are symmetric. Areas are per total cell volume [m²/m³].
+struct _HXCell
+    porosity::Float64
+    mid::Float64
+    wet::Float64
+end
+
+function _analytical_hx_cell(spec, L_cell_mm)
+    a = _tpms_constants(spec.tpms).C_a / (L_cell_mm * 1e-3)
+    _HXCell(0.5 * (1.0 - a * (spec.wall_t_mm * 1e-3)), a, a)
+end
+
+function _hx_htc(tc, fl, Re, Dh_m)
+    Nu = max(4.5, tc.C_nu * Re^0.62 * fl.Pr^0.36)
+    Nu * fl.k / Dh_m
+end
+
+function _hx_overall_U(spec, cell, h_hot, h_cold)
+    # Reference U to the mid-surface. Each convective resistance uses its
+    # wetted area, while conduction uses the mid-surface once.
+    area_ratio = cell.mid / cell.wet
+    1.0 / (area_ratio / h_hot + spec.wall_t_mm * 1e-3 / spec.k_wall_W_mK + area_ratio / h_cold)
+end
+
+# Common physics for the cylindrical design search and fixed-core comparisons.
+_hx_diameter_m(cell::_HXCell) = 4.0 * cell.porosity / cell.wet
+
+function _hx_pressure_losses(tc, Re, L_path, Dh_m, ρ, v; v_header=v)
+    f = 48.0 / Re + tc.C_f * Re^(-0.18)
+    core = darcy_pressure_drop(f, L_path, Dh_m, ρ, v)
+    header = 2.5 * 0.5 * ρ * v_header^2
+    (; core, header)
+end
+
+function _hx_performance(spec::CompactHXSpec, cell::_HXCell, area_m2, active_m,
+                         hot_length_m, cold_length_m)
+    tc = _tpms_constants(spec.tpms)
+    eps_f = cell.porosity
+    Dh_m = _hx_diameter_m(cell)
+    A_heat_m2 = cell.mid * area_m2 * active_m
+
+    # Fluid-side convection + pressure drop (TPMS Nu & Ergun/Darcy friction)
+    function side_perf(fl::FluidProps, m_dot::Float64, L_path::Float64)
+        v  = m_dot / (fl.ρ * eps_f * area_m2)
+        Re = max(reynolds(fl.ρ, v, Dh_m, fl.μ), 1.0)
+        h = _hx_htc(tc, fl, Re, Dh_m)
+        losses = _hx_pressure_losses(tc, Re, L_path, Dh_m, fl.ρ, v)
+        (v=v, Re=Re, h=h, dp=losses.core + losses.header)
+    end
+
+    hot  = side_perf(spec.fluid_hot,  spec.m_dot_hot_kg_s,  hot_length_m)
+    cold = side_perf(spec.fluid_cold, spec.m_dot_cold_kg_s, cold_length_m)
+
+    U = _hx_overall_U(spec, cell, hot.h, cold.h)
+    duty = _hx_thermal_duty(spec, U, A_heat_m2)
+    (; hot, cold, A_heat_m2, U, duty...)
+end
+
+function _hx_thermal_duty(spec, U, A_heat_m2)
+    C_hot  = spec.m_dot_hot_kg_s  * spec.fluid_hot.cp
+    C_cold = spec.m_dot_cold_kg_s * spec.fluid_cold.cp
+    C_min  = min(C_hot, C_cold)
+    C_max  = max(C_hot, C_cold)
+    C_r    = C_min / C_max
+    NTU    = U * A_heat_m2 / C_min
+    eff    = abs(1.0 - C_r) < 1e-6 ?
+             NTU / (1.0 + NTU) :
+             (1.0 - exp(-NTU * (1.0 - C_r))) / (1.0 - C_r * exp(-NTU * (1.0 - C_r)))
+
+    dT_in = spec.T_hot_in_K - spec.T_cold_in_K
+    Q_W   = eff * C_min * dT_in
+    T_hot_out  = spec.T_hot_in_K  - Q_W / C_hot
+    T_cold_out = spec.T_cold_in_K + Q_W / C_cold
+
+    (; eff, NTU, Q_W, T_hot_out, T_cold_out)
+end
+
 # Evaluate coupled thermo-hydraulic performance for candidate (L_cell, R_core, L_core).
 function _eval_hx_candidate(spec::CompactHXSpec, L_cell_mm::Float64,
-                            R_core_mm::Float64, L_core_mm::Float64)
-    tc = _tpms_constants(spec.tpms)
-    L_cell_m = L_cell_mm * 1e-3
-    t_w_m    = spec.wall_t_mm * 1e-3
+                            R_core_mm::Float64, L_core_mm::Float64,
+                            cell::_HXCell = _analytical_hx_cell(spec, L_cell_mm))
     R_m      = R_core_mm * 1e-3
 
     # Seal transition and cold manifold allocation along Z:
@@ -200,52 +275,16 @@ function _eval_hx_candidate(spec::CompactHXSpec, L_cell_mm::Float64,
     L_active_mm < 1.5 * L_cell_mm && return nothing
 
     # TPMS micro-geometry
-    a_s    = tc.C_a / L_cell_m                   # [m²/m³]
-    phi_s  = a_s * t_w_m                         # solid volume fraction
-    eps_f  = 0.5 * (1.0 - phi_s)                 # porosity per fluid side
-    eps_f < 0.22 && return nothing
-    Dh_m   = 4.0 * eps_f / a_s                   # [m]
-    Dh_mm  = Dh_m * 1e3
+    a_s    = cell.mid
+    eps_f  = cell.porosity
+    (eps_f >= 0.22 && cell.wet > 0) || return nothing
+    Dh_mm  = _hx_diameter_m(cell) * 1e3
     Dh_mm < spec.Dh_min_mm && return nothing
 
-    # Core cross-section and effective heat-transfer surface area
-    A_core_m2 = π * R_m^2
-    L_eff_m   = L_active_mm * 1e-3               # counter-flow active length
-    L_flow_m  = L_core_mm * 1e-3                 # full pressure-drop path length
-    A_heat_m2 = a_s * A_core_m2 * L_eff_m
-
-    # Fluid-side convection + pressure drop (TPMS Nu & Ergun/Darcy friction)
-    function side_perf(fl::FluidProps, m_dot::Float64, L_path::Float64)
-        v  = m_dot / (fl.ρ * eps_f * A_core_m2)
-        Re = max(reynolds(fl.ρ, v, Dh_m, fl.μ), 1.0)
-        Nu = max(4.5, tc.C_nu * Re^0.62 * fl.Pr^0.36)
-        h  = Nu * fl.k / Dh_m
-        f  = 48.0 / Re + tc.C_f * Re^(-0.18)
-        # Add minor losses (~2.5 velocity heads for inlet/outlet headers)
-        dp_core = darcy_pressure_drop(f, L_path, Dh_m, fl.ρ, v)
-        dp_hdr  = 2.5 * 0.5 * fl.ρ * v^2
-        (v=v, Re=Re, h=h, dp=dp_core + dp_hdr)
-    end
-
-    hot  = side_perf(spec.fluid_hot,  spec.m_dot_hot_kg_s,  L_flow_m)
-    cold = side_perf(spec.fluid_cold, spec.m_dot_cold_kg_s, L_eff_m + 0.5 * R_m)
-
-    # Overall U and counter-flow ε-NTU
-    U = 1.0 / (1.0 / hot.h + t_w_m / spec.k_wall_W_mK + 1.0 / cold.h)
-    C_hot  = spec.m_dot_hot_kg_s  * spec.fluid_hot.cp
-    C_cold = spec.m_dot_cold_kg_s * spec.fluid_cold.cp
-    C_min  = min(C_hot, C_cold)
-    C_max  = max(C_hot, C_cold)
-    C_r    = C_min / C_max
-    NTU    = U * A_heat_m2 / C_min
-    eff    = abs(1.0 - C_r) < 1e-6 ?
-             NTU / (1.0 + NTU) :
-             (1.0 - exp(-NTU * (1.0 - C_r))) / (1.0 - C_r * exp(-NTU * (1.0 - C_r)))
-
-    dT_in = spec.T_hot_in_K - spec.T_cold_in_K
-    Q_W   = eff * C_min * dT_in
-    T_hot_out  = spec.T_hot_in_K  - Q_W / C_hot
-    T_cold_out = spec.T_cold_in_K + Q_W / C_cold
+    area_m2 = π * R_m^2
+    active_m = L_active_mm * 1e-3
+    (; hot, cold, A_heat_m2, U, eff, NTU, Q_W, T_hot_out, T_cold_out) =
+        _hx_performance(spec, cell, area_m2, active_m, L_core_mm * 1e-3, active_m + 0.5 * R_m)
 
     # Collector and nozzle sizing
     r_annulus_mm = max(r_cold_mm * 0.85, 3.0)
@@ -275,6 +314,13 @@ find the minimum-volume manufacturable TPMS core meeting `Q ≥ Q_target_W` and
 both pressure-drop budgets `ΔP ≤ dp_max`.
 """
 function size_compact_hx(spec::CompactHXSpec; verbose::Bool = true)
+    sol = _search_compact_hx(spec, L -> _analytical_hx_cell(spec, L))
+    sol === nothing && error("size_compact_hx: no valid geometry within [R_min, R_max] / [cell_min, cell_max]")
+    verbose && println(sol)
+    sol
+end
+
+function _search_compact_hx(spec::CompactHXSpec, cell_at)
     best_feas = nothing
     best_any  = nothing
     best_pen  = Inf
@@ -288,7 +334,7 @@ function size_compact_hx(spec::CompactHXSpec; verbose::Bool = true)
         # Require at least 2.5 TPMS unit cells across diameter for good flow distribution
         2.0 * R < 2.5 * L_cell && continue
         L_core = 2.0 * R * spec.aspect_ratio * arm
-        cand = _eval_hx_candidate(spec, L_cell, R, L_core)
+        cand = _eval_hx_candidate(spec, L_cell, R, L_core, cell_at(L_cell))
         cand === nothing && continue
 
         if cand.feasible
@@ -318,7 +364,7 @@ function size_compact_hx(spec::CompactHXSpec; verbose::Bool = true)
             Rc = clamp(r0 + dr, spec.R_min_mm, spec.R_max_mm)
             Ll = max(l0 + dl, 3.0 * Lc)
             2.0 * Rc < 2.5 * Lc && continue
-            cand = _eval_hx_candidate(spec, Lc, Rc, Ll)
+            cand = _eval_hx_candidate(spec, Lc, Rc, Ll, cell_at(Lc))
             cand === nothing && continue
             if cand.feasible && cand.core_vol_cm3 < best_feas.core_vol_cm3
                 best_feas = cand
@@ -326,10 +372,7 @@ function size_compact_hx(spec::CompactHXSpec; verbose::Bool = true)
         end
     end
 
-    sol = best_feas !== nothing ? best_feas : best_any
-    sol === nothing && error("size_compact_hx: no valid geometry within [R_min, R_max] / [cell_min, cell_max]")
-    verbose && println(sol)
-    sol
+    best_feas !== nothing ? best_feas : best_any
 end
 
 # ─────────────────────────────────────────────────────────────
@@ -368,18 +411,19 @@ end
     end
 end
 
-# Build the biased TPMS SDF + domain fluid SDFs for a given sizing.
-# Returns (tpms_wall_sdf, psi_fn, geometry_constants).
+# Shared by the HX builder and the periodic cell measurements, before sealing.
+function _tpms_cell_parameters(tpms::Symbol, L_cell_mm::Real, wall_t_mm::Real)
+    k = Float32(2π) / Float32(L_cell_mm)
+    g_base = Float32(_tpms_constants(tpms).grad_norm) * k
+    tau = 0.5f0 * Float32(wall_t_mm) * g_base
+    (; k, g_base, tau, is_sd = tpms === :schwartz_d)
+end
+
+# Build the biased TPMS SDF and signed field for a given sizing.
 function _make_tpms_field(s::CompactHXSizing)
     p  = s.spec
-    tc = _tpms_constants(p.tpms)
-    is_sd = (p.tpms === :schwartz_d)
-
-    L_cell = Float32(s.L_cell_mm)
-    k      = Float32(2π) / L_cell
-    g_base = Float32(tc.grad_norm) * k
+    (; k, g_base, tau, is_sd) = _tpms_cell_parameters(p.tpms, s.L_cell_mm, p.wall_t_mm)
     t_w    = Float32(p.wall_t_mm)
-    tau    = 0.5f0 * t_w * g_base          # dimensionless half-wall thickness
     A_seal = 1.0f0 + 2.5f0 * tau           # guarantees |s ± A_seal| > tau everywhere
 
     R_core  = Float32(s.R_core_mm)
