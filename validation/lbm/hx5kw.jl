@@ -8,14 +8,14 @@ include("benchmark.jl")
 
 const OUTPUT = normpath(@__DIR__, "../../output/lbm/hx5kw")
 
-function pipe_check(n)
+function pipe_check(n; collision::Symbol=:trt)
     water = fluid(:water_20C)
     diameter = 0.010
     speed = 8*water.μ/(water.ρ*diameter)
     mask = [(i-(n+3)/2)^2+(j-(n+3)/2)^2 < (n/2)^2
             for i=1:n+2, j=1:n+2, k=1:1]
     r = lbm_mean_flow(mask; dx_m=diameter/n, water, warmup=32, periods=24,
-                      target_flow_m3_s=speed*π*diameter^2/4)
+                      collision, target_flow_m3_s=speed*π*diameter^2/4)
     h = periodic_heat(mask,r; water,wet_area_m2=π*diameter*r.dx_m,Dh_m=diameter)
     exact = 32*water.μ*speed*r.dx_m/diameter^2
     (; r,h,pressure_error=r.dp_Pa/exact-1,Nu_error=h.Nu/(48/11)-1)
@@ -29,16 +29,16 @@ function design()
 end
 
 # Check the boundary of the earlier TRT dataset before interpreting new runs.
-function overlap_check(; lattice_speed=0.009, smagorinsky=0.17)
+function overlap_check(; lattice_speed=0.009, smagorinsky=0.17, collision::Symbol=:trt)
     lines = readlines(joinpath(@__DIR__, "friction_samples.csv"))
     names = Tuple(Symbol.(split(first(lines), ',')))
     rows = [NamedTuple{names}(Tuple(parse.(Float64,split(line,',')))) for line in lines[2:end]]
     ref = only(filter(r -> r.pitch_mm == 8 && r.wall_mm == 1.2 && r.Re == 105 && r.n == 32, rows))
     mask = LBMValidation.gyroid_mask(Int(ref.n); pitch_mm=ref.pitch_mm,wall_mm=ref.wall_mm)
     r = lbm_mean_flow(mask; dx_m=ref.pitch_mm*1e-3/ref.n,target_flow_m3_s=ref.target,
-                      lattice_speed, smagorinsky)
+                      lattice_speed, smagorinsky, collision)
     r.settled || error("unstable overlap point")
-    (; trt_Pa=ref.dp_lbm, regularized_Pa=r.dp_Pa, relative_change=r.dp_Pa/ref.dp_lbm-1)
+    (; trt_Pa=ref.dp_lbm, transport_Pa=r.dp_Pa, collision, relative_change=r.dp_Pa/ref.dp_lbm-1)
 end
 
 function operating_point(s, side)
@@ -58,17 +58,18 @@ function operating_point(s, side)
     (; water, target, Re, path, pitch)
 end
 
-function hydraulics(s, dir=OUTPUT; grids=(24,32,40))
+function hydraulics(s, dir=OUTPUT; grids=(24,32,40), collision::Symbol=:trt)
     mkpath(dir)
     open(joinpath(dir,"hydraulics.csv"), "w") do io
         println(io,"n,side,Re_reference,Re_grid,dp_cell_Pa,dp_core_Pa,flow_error,drift,Ma,mass_error,density_error,settled")
         for n in grids, side in (:cold,:hot)
             (; water,target,Re,path,pitch) = operating_point(s,side)
             mask = LBMValidation.gyroid_mask(n; pitch_mm=s.L_cell_mm, wall_mm=s.spec.wall_t_mm)
-            # The first 40³ pilot had >5% pressure drift on both sides.
-            warmup, periods = n >= 40 ? (24,32) : (12,16)
+            # TRT+Smagorinsky has less artificial damping than regularized LBM, so
+            # 32³+ needs a 32-period warmup to let the unsteady gyroid flow settle.
+            warmup, periods = n >= 32 ? (32,32) : (12,16)
             r = lbm_mean_flow(mask; dx_m=pitch/n, target_flow_m3_s=target, water,
-                              warmup, periods)
+                              collision, warmup, periods)
             Re_grid = reynolds(water.ρ, mean(v->v[3], r.velocity_m_s),s.Dh_mm/1000,water.μ)
             dp_core = r.dp_Pa * path/pitch
             r.settled || @warn "Sampling checks failed. Treat this point as unresolved." n side r.drift
@@ -155,8 +156,8 @@ if abspath(PROGRAM_FILE) == @__FILE__
         max(abs(check.pressure_error),abs(check.Nu_error)) < 0.05 || error("tube check failed")
     @printf("Tube Re 8: Δp error %+.2f%%, Nu %.4f\n",100check.pressure_error,check.h.Nu)
     overlap = overlap_check()
-    @printf("Gyroid Re 105: TRT %.3f Pa, regularized %.3f Pa (%+.1f%%)\n",
-            overlap.trt_Pa,overlap.regularized_Pa,100overlap.relative_change)
+    @printf("Gyroid Re 105 (%s): TRT ref %.3f Pa, transport %.3f Pa (%+.1f%%)\n",
+            overlap.collision, overlap.trt_Pa, overlap.transport_Pa, 100overlap.relative_change)
     s = design()
     println(s)
     hydraulics(s)

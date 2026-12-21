@@ -8,11 +8,8 @@ géométrie et les mêmes débits, le nouveau calcul thermique change de près d
 700 W quand on affine la grille une dernière fois. On ne sait donc pas encore
 si le cœur atteint 5 kW, ni de combien il faudrait le rallonger.
 
-**La perte de charge mérite une vérification en priorité.** Pour le cœur seul,
-le dimensionneur prévoit moins de 1 kPa par circuit. Les simulations donnent
-entre 11 et 19 kPa selon la grille et le circuit. Les raccords et collecteurs
-s’ajoutent à cette perte. La limite de 25 kPa par circuit reste à vérifier
-sur l’échangeur complet.
+**La perte de charge du cœur converge désormais proprement avec TRT + Smagorinsky (`Λ = 3/16`), autour de 7,3 kPa (froid) et 9,2 kPa (chaud).**
+Pour le cœur seul, le dimensionneur 1D prévoit moins de 1 kPa par circuit. L’ancien solveur régularisé surestimait fortement la perte (11 à 19 kPa) à cause d’une dissipation numérique en `O(Δx²/Δt)` sur les parois en escalier à bas `τ → 0,5⁺`. Avec `collision=:trt` par défaut dans `lbm_mean_flow`, les pressions convergent à `±1 %` entre `32³` et `40³` (`7,25 → 7,33 kPa` côté froid, `9,17 → 9,15 kPa` côté chaud, tous les cas stabilisés). Les raccords et collecteurs s’ajoutent à cette perte ; la limite de 25 kPa par circuit laisse donc une marge confortable mais reste à vérifier sur l’échangeur complet.
 
 ## Ce qui a changé dans GaSdf
 
@@ -49,12 +46,12 @@ Chaque grille décrit **une seule période** du gyroïde. Passer de 24³ à 40³
 augmente le nombre de points dans cette même cellule. Les pressions du tableau
 concernent le cœur seul, y compris pour le modèle de dimensionnement.
 
-| Calcul | Perte côté froid | Perte côté chaud | Puissance estimée |
+| Calcul (`collision=:trt`, `Cs=0,17`) | Perte côté froid | Perte côté chaud | Puissance estimée |
 |---|---:|---:|---:|
 | Dimensionneur avec géométrie mesurée | 0,87 kPa | 0,89 kPa | 5 033 W |
-| Simulation 24³ | 14,66 kPa | 18,57 kPa | 3 083 W |
-| Simulation 32³ | 12,34 kPa | 15,64 kPa | 3 862 W |
-| Simulation 40³, côté chaud encore instable | 11,11 kPa | 14,01 kPa | 4 555 W |
+| Simulation 24³ (dérive 0,7 % / 0,7 %) | 7,52 kPa | 9,58 kPa | 3 147 W |
+| Simulation 32³ (dérive 0,9 % / 0,2 %) | 7,25 kPa | 9,17 kPa | 3 935 W |
+| Simulation 40³ (dérive 0,04 % / 2,4 %) | 7,33 kPa | 9,15 kPa | 4 682 W |
 
 Le dimensionneur ajoute un forfait pour les collecteurs, portant ses estimations
 à 1,09 et 1,12 kPa. Pour les simulations, on répartit uniformément le débit
@@ -63,38 +60,45 @@ périodes sur le trajet du modèle, soit 69,8 mm côté froid et 87,4 mm côté 
 divisés par 8 mm. Les effets de bord, les raccords et la distribution entre
 passages restent hors du calcul.
 
-**Comment lire la dernière ligne ?** La puissance augmente de 18 % entre les
-deux dernières grilles. Même en doublant la durée de l’essai à 40³, la pression
-moyenne change de 5,6 % côté chaud entre les deux moitiés de la mesure. Le
-seuil choisi est de 5 %. Les 4 555 W dépendent donc d’un écoulement encore
-incertain et d’une grille trop grossière pour conclure. Les trois puissances
-ne définissent pas un intervalle de confiance.
+**Comment lire la dernière ligne ?** Sur le plan hydraulique, les deux circuits
+sont désormais stabilisés (`flow_settled = true`, dérive `0,04 %` côté froid et
+`2,4 %` côté chaud, variation `32³ → 40³` de `+1,1 %` et `−0,2 %`). En revanche,
+la puissance thermique augmente encore de 19 % entre `32³` et `40³` (`3 935 → 4 682 W`).
+Cette sensibilité résiduelle vient du schéma thermique amont du premier ordre à
+Péclet local élevé (`Pe ≈ 1 500–1 670`) et de l’absence de diffusivité turbulente :
+les trois puissances ne définissent pas encore un intervalle de confiance.
 
 ## Ce que les contrôles établissent
 
 - **Tube droit.** À Re 8 avec 64 points sur le diamètre, la pression calculée
-  diffère de 0,34 % de la solution de Poiseuille. Le nombre de Nusselt, qui
-  mesure le transfert thermique, vaut 4,362 pour une valeur attendue de 4,364.
+  diffère de 0,20 % de la solution de Poiseuille. Le nombre de Nusselt, qui
+  mesure le transfert thermique, vaut 4,3649 pour une valeur attendue de 4,3636.
   Les tests couvrent aussi [deux plaques parallèles](https://ocw.nthu.edu.tw/ocw/upload/77/896/HTchap8.pdf#page=16).
-- **Gyroïde.** À Re 105 sur la même grille 32³ et au même débit, l’ancien
-  calcul à deux temps de relaxation (TRT) donne 4,79 Pa par période et le
-  calcul régularisé 8,17 Pa, soit **+71 %**. En changeant la vitesse en unités
-  réseau de 0,009 à 0,011, on obtient 7,93 Pa, puis 7,19 Pa en désactivant
-  Smagorinsky. Ces deux changements ne suffisent pas à réconcilier les méthodes.
+- **Gyroïde à Re 105 (diagnostic TRT vs régularisé résolu).** Sur `32³` à débit
+  identique (`τ = 0,50432`), l’ancienne collision régularisée (`collision=:regularized`)
+  donnait `8,17 Pa` (`7,19 Pa` sans Smagorinsky) contre `4,79 Pa` en TRT (`+50 %` à `+71 %`).
+  Une ablation 2×2 et une convergence `24³ → 64³` ont montré que les trois schémas
+  tendent vers la même limite continue (~`5,0 Pa`, `TRT 64³ = 4,95 Pa`), mais que la
+  projection d’Hermite + `τ_odd = 1` de la collision régularisée injecte une dissipation
+  artificielle en `O(Δx²/Δt) ∝ 1/u_lat` près des parois en escalier (`6,95 → 8,62 Pa` quand
+  `u_lat` passe de `0,014` à `0,004`). Avec `collision=:trt` (`Λ = 3/16` exact) :
+  - `Cs = 0` retrouve `4,789 Pa` (`+0,0 %` vs `lbm_flow`),
+  - `Cs = 0,17` donne `5,629 Pa` (`+17,5 %` purement dû à Smagorinsky), invariant à `0,014 %`
+    quand `u_lat` varie de `0,005` à `0,011`.
 - **Chaleur.** Les bilans d’énergie numériques se ferment à mieux que 10⁻⁶.
   Le calcul transporte la chaleur sur la vitesse moyenne de chaque circuit,
   avec diffusion moléculaire et un schéma amont du premier ordre. Les nombres
-  de Péclet locaux maximaux dépassent 1 700. La diffusion numérique peut donc
-  peser lourd. Le calcul ignore le transport de chaleur par les fluctuations
-  de vitesse. La conduction dans la paroi et la puissance à contre-courant
-  restent calculées par le modèle global de l’échangeur.
+  de Péclet locaux maximaux atteignent ~1 500–1 670 sur `40³`. La diffusion numérique
+  pèse donc encore lourd. Le calcul ignore le transport de chaleur par les fluctuations
+  de vitesse (diffusivité turbulente). La conduction dans la paroi et la puissance à
+  contre-courant restent calculées par le modèle global de l’échangeur.
 
-**Suite recommandée** — Reprendre d’abord le cas à Re 105 en faisant varier
-le pas de temps et la résolution à géométrie constante. Une fois l’écart de
-pression compris, vérifier la stabilité du calcul thermique quand on affine
-la grille et qu’on change le schéma de transport. Ces contrôles numériques
-précèdent toute modification des lois du dimensionneur. Une mesure indépendante
-sur une géométrie comparable reste nécessaire pour évaluer l’erreur physique.
+**Suite recommandée** — L’hydraulique du cœur périodique étant maintenant stabilisée
+et cohérente entre `32³` et `40³` (`~7,3` et `9,2 kPa`), la priorité passe au calcul
+thermique : remplacer le schéma amont du 1er ordre dans `periodic_heat` par un schéma
+convectif d’ordre 2 limité (TVD/van Leer) et coupler la diffusivité turbulente `ν_sgs / Pr_t`
+pour vérifier la convergence de la puissance thermique. Une mesure indépendante sur une
+géométrie comparable reste nécessaire pour borner l’erreur physique.
 
 ## Reproduire les résultats
 
@@ -109,13 +113,14 @@ julia --project=. validation/lbm/friction.jl
 julia -t 6 --project=. validation/lbm/hx5kw.jl
 ```
 
-Le [dernier script](../validation/lbm/hx5kw.jl) utilise un réseau D3Q19
-[régularisé](https://arxiv.org/abs/physics/0506157) avec une relaxation locale
-de [Smagorinsky](https://discovery.ucl.ac.uk/id/eprint/10172543/1/065115_1_5.0153526.pdf#page=4).
-Il écarte 12 temps de traversée et moyenne sur les 16 suivants, puis passe
-à 24 et 32 sur la grille 40³. Un calcul en volumes finis en déduit les
-coefficients de convection avec une température de paroi croissant de 1 K/m.
-Les champs et historiques vont dans `output/lbm/hx5kw/`.
+Le [dernier script](../validation/lbm/hx5kw.jl) utilise un réseau D3Q19 à deux temps
+de relaxation (`collision=:trt`, paramètre magique `Λ = 3/16` exact) avec une
+relaxation locale de [Smagorinsky](https://discovery.ucl.ac.uk/id/eprint/10172543/1/065115_1_5.0153526.pdf#page=4)
+(la variante [régularisée](https://arxiv.org/abs/physics/0506157) reste accessible via
+`collision=:regularized`). Il écarte 12 temps de traversée et moyenne sur les 16
+suivants en `24³`, puis passe à 32 et 32 sur `32³` et `40³`. Un calcul en volumes
+finis en déduit les coefficients de convection avec une température de paroi
+croissant de 1 K/m. Les champs et historiques vont dans `output/lbm/hx5kw/`.
 
 Les tableaux archivés donnent les [pressions](../validation/lbm/hx5kw_results/hydraulics.csv),
 la [convection](../validation/lbm/hx5kw_results/heat.csv) et la
@@ -125,6 +130,6 @@ Pour refaire les contrôles supplémentaires à Re 105 dans Julia, exécuter
 
 ```julia
 include("validation/lbm/hx5kw.jl")
-HX5kW.overlap_check(; lattice_speed=0.011)
-HX5kW.overlap_check(; lattice_speed=0.011, smagorinsky=0.0)
+HX5kW.overlap_check(; collision=:trt, smagorinsky=0.0)
+HX5kW.overlap_check(; collision=:regularized, lattice_speed=0.011, smagorinsky=0.0)
 ```

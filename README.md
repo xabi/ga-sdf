@@ -179,10 +179,11 @@ at reference Reynolds numbers from 35.7 to 103.4. The CSVs and the fastest
 flow field are in `output/lbm/reynolds/`.
 
 Run `julia -t 6 --project=. validation/lbm/hx5kw.jl` for the two operating
-points of the 5 kW gyroid (Re 1424 and 4030). The script estimates convection
-from the mean velocity fields and compares three grids. Pressure estimates
-disagree between methods at Re 105, and duty remains sensitive to grid spacing.
-These exploratory results are kept separate from the sizing calculations.
+points of the 5 kW gyroid (Re 1424 and 4030). Using TRT (`Λ = 3/16`) with local
+Smagorinsky (`collision=:trt` default; `:regularized` kept as option), core
+pressure drops converge within ~1% between `32³` and `40³` (~7.3 kPa cold,
+~9.2 kPa hot), while thermal duty remains sensitive to grid spacing (1st-order
+upwind at high Péclet). These exploratory results are kept separate from sizing.
 
 ### Estimate friction in a periodic gyroid
 

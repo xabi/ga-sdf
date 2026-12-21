@@ -35,11 +35,36 @@ include(joinpath(@__DIR__, "..", "validation", "lbm", "hx5kw.jl"))
     @test_throws ArgumentError heat(.!mask)
     @test_throws ArgumentError lbm_mean_flow(mask; dx_m=dx,target_flow_m3_s=1e-9,periods=3)
     @test_throws ArgumentError lbm_mean_flow(mask; dx_m=dx,target_flow_m3_s=-1e-9)
+    @test_throws ArgumentError lbm_mean_flow(mask; dx_m=dx,target_flow_m3_s=1e-9,collision=:unknown)
     @test_throws ArgumentError lbm_mean_flow(trues(3,3,3); dx_m=dx,target_flow_m3_s=1e-9)
+
+    # Regularized option remains available and accurate on Poiseuille
+    c_reg = HX5kW.pipe_check(32; collision=:regularized)
+    @test c_reg.r.settled && c_reg.r.collision === :regularized
+    @test abs(c_reg.pressure_error) < 0.05 && abs(c_reg.Nu_error) < 0.01
+
+    # Default TRT+Smagorinsky (Λ=3/16) matches steady TRT at Cs=0 and is timestep-invariant on a gyroid
+    gm = HX5kW.LBMValidation.gyroid_mask(24; pitch_mm=8.0, wall_mm=1.2)
+    dx_g = 8e-3 / 24
+    q_g = 6.0e-7
+    r_trt0 = lbm_mean_flow(gm; dx_m=dx_g, target_flow_m3_s=q_g, smagorinsky=0.0,
+                           lattice_speed=0.008, warmup=10, periods=12)
+    r_ref  = lbm_flow(gm; dx_m=dx_g, target_flow_m3_s=q_g, trt_tau=r_trt0.tau,
+                      check_every=48, max_steps=40000)
+    @test r_trt0.settled && r_trt0.collision === :trt
+    @test r_ref.converged
+    @test isapprox(r_trt0.dp_Pa, r_ref.dp_Pa; rtol=5e-3)
+    r_u1 = lbm_mean_flow(gm; dx_m=dx_g, target_flow_m3_s=q_g, smagorinsky=0.17,
+                         lattice_speed=0.005, warmup=10, periods=12)
+    r_u2 = lbm_mean_flow(gm; dx_m=dx_g, target_flow_m3_s=q_g, smagorinsky=0.17,
+                         lattice_speed=0.009, warmup=10, periods=12)
+    @test r_u1.settled && r_u2.settled
+    @test isapprox(r_u1.dp_Pa, r_u2.dp_Pa; rtol=5e-3)
+
     # A real non-axial flow exercises face projection and heat conservation.
     g = HX5kW.LBMValidation.gyroid(16)
-    gm = HX5kW.LBMValidation.gyroid_mask(16)
-    h = periodic_heat(gm,g; water,wet_area_m2=0.0012,Dh_m=0.012)
+    gm20 = HX5kW.LBMValidation.gyroid_mask(16)
+    h = periodic_heat(gm20,g; water,wet_area_m2=0.0012,Dh_m=0.012)
     @test h.converged && h.Nu > 0
     @test h.flow_m3_s ≈ g.flow_m3_s
     @test h.heat_W ≈ water.ρ * water.cp * g.flow_m3_s * 0.020 rtol=1e-6
