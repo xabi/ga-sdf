@@ -29,16 +29,17 @@ function design()
 end
 
 # Check the boundary of the earlier TRT dataset before interpreting new runs.
-function overlap_check(; lattice_speed=0.009, smagorinsky=0.17, collision::Symbol=:trt)
+function overlap_check(; lattice_speed=0.009, smagorinsky=0.17, sgs::Symbol=:shear_improved,
+                       collision::Symbol=:trt)
     lines = readlines(joinpath(@__DIR__, "friction_samples.csv"))
     names = Tuple(Symbol.(split(first(lines), ',')))
     rows = [NamedTuple{names}(Tuple(parse.(Float64,split(line,',')))) for line in lines[2:end]]
     ref = only(filter(r -> r.pitch_mm == 8 && r.wall_mm == 1.2 && r.Re == 105 && r.n == 32, rows))
     mask = LBMValidation.gyroid_mask(Int(ref.n); pitch_mm=ref.pitch_mm,wall_mm=ref.wall_mm)
     r = lbm_mean_flow(mask; dx_m=ref.pitch_mm*1e-3/ref.n,target_flow_m3_s=ref.target,
-                      lattice_speed, smagorinsky, collision)
+                      lattice_speed, smagorinsky, sgs, collision)
     r.settled || error("unstable overlap point")
-    (; trt_Pa=ref.dp_lbm, transport_Pa=r.dp_Pa, collision, relative_change=r.dp_Pa/ref.dp_lbm-1)
+    (; trt_Pa=ref.dp_lbm, transport_Pa=r.dp_Pa, collision, sgs=r.sgs, relative_change=r.dp_Pa/ref.dp_lbm-1)
 end
 
 function operating_point(s, side)
@@ -65,8 +66,8 @@ function hydraulics(s, dir=OUTPUT; grids=(24,32,40), collision::Symbol=:trt)
         for n in grids, side in (:cold,:hot)
             (; water,target,Re,path,pitch) = operating_point(s,side)
             mask = LBMValidation.gyroid_mask(n; pitch_mm=s.L_cell_mm, wall_mm=s.spec.wall_t_mm)
-            # TRT+Smagorinsky has less artificial damping than regularized LBM, so
-            # 32³+ needs a 32-period warmup to let the unsteady gyroid flow settle.
+            # TRT + shear-improved Smagorinsky has less artificial damping than regularized
+            # LBM, so 32³+ needs a 32-period warmup to let the unsteady gyroid flow settle.
             warmup, periods = n >= 32 ? (32,32) : (12,16)
             r = lbm_mean_flow(mask; dx_m=pitch/n, target_flow_m3_s=target, water,
                               collision, warmup, periods)
@@ -96,7 +97,8 @@ function hydraulics(s, dir=OUTPUT; grids=(24,32,40), collision::Symbol=:trt)
     end
 end
 
-function thermal_case(s, cell, dir, n, side; scheme::Symbol=:tvd, Pr_t=nothing)
+function thermal_case(s, cell, dir, n, side; scheme::Symbol=:tvd, Pr_t=nothing,
+                      wall_model::Symbol=:molecular)
     (; water,pitch,target) = operating_point(s,side)
     mask = LBMValidation.gyroid_mask(n; pitch_mm=s.L_cell_mm, wall_mm=s.spec.wall_t_mm)
     sites = findall(mask)
@@ -119,12 +121,13 @@ function thermal_case(s, cell, dir, n, side; scheme::Symbol=:tvd, Pr_t=nothing)
     flow = has_nu ? (; sites, velocity_m_s=velocity, nu_sgs_m2_s=nu_sgs, dx_m=pitch/n) :
                     (; sites, velocity_m_s=velocity, dx_m=pitch/n)
     h = periodic_heat(mask,flow; water,wet_area_m2=cell.wet*pitch^3,Dh_m=s.Dh_mm/1000,
-                      scheme, Pr_t)
+                      scheme, Pr_t, wall_model)
     h.converged || error("heat solve failed at $n $side, residual $(h.residual)")
     (; h, flow_error=h.flow_m3_s/target-1)
 end
 
-function thermal(s, dir=OUTPUT; grids=(24,32,40), scheme::Symbol=:tvd, Pr_t=nothing)
+function thermal(s, dir=OUTPUT; grids=(24,32,40), scheme::Symbol=:tvd, Pr_t=nothing,
+                 wall_model::Symbol=:molecular)
     cell = GaSdf._measured_hx_cell(measure_tpms_cell(s))
     # Keep unresolved cases visible even when the thermal solve converges.
     settled = Dict{Tuple{Int,Symbol},Bool}()
@@ -137,7 +140,7 @@ function thermal(s, dir=OUTPUT; grids=(24,32,40), scheme::Symbol=:tvd, Pr_t=noth
         println(io,"n,side,Nu,h_W_m2K,flow_error,energy_error,residual,max_cell_Pe,iterations,flux_correction,flow_settled")
         for n in grids
             cold, hot = map((:cold,:hot)) do side
-                (; h,flow_error) = thermal_case(s,cell,dir,n,side; scheme, Pr_t)
+                (; h,flow_error) = thermal_case(s,cell,dir,n,side; scheme, Pr_t, wall_model)
                 row = (n,side,h.Nu,h.h_W_m2K,flow_error,h.energy_error,h.residual,
                        h.max_cell_Pe,h.iterations,h.flux_correction,settled[(n,side)])
                 println(io,join(row,','))
@@ -167,8 +170,8 @@ if abspath(PROGRAM_FILE) == @__FILE__
         max(abs(check.pressure_error),abs(check.Nu_error)) < 0.05 || error("tube check failed")
     @printf("Tube Re 8: Δp error %+.2f%%, Nu %.4f\n",100check.pressure_error,check.h.Nu)
     overlap = overlap_check()
-    @printf("Gyroid Re 105 (%s): TRT ref %.3f Pa, transport %.3f Pa (%+.1f%%)\n",
-            overlap.collision, overlap.trt_Pa, overlap.transport_Pa, 100overlap.relative_change)
+    @printf("Gyroid Re 105 (%s, %s): TRT ref %.3f Pa, transport %.3f Pa (%+.1f%%)\n",
+            overlap.collision, overlap.sgs, overlap.trt_Pa, overlap.transport_Pa, 100overlap.relative_change)
     s = design()
     println(s)
     hydraulics(s)

@@ -1,5 +1,6 @@
 using Test
 using GaSdf
+using Statistics: mean
 include(joinpath(@__DIR__, "..", "validation", "lbm", "hx5kw.jl"))
 
 @testset "Periodic hydraulic and thermal transport" begin
@@ -54,16 +55,31 @@ include(joinpath(@__DIR__, "..", "validation", "lbm", "hx5kw.jl"))
     @test r_trt0.settled && r_trt0.collision === :trt
     @test r_ref.converged
     @test isapprox(r_trt0.dp_Pa, r_ref.dp_Pa; rtol=5e-3)
-    r_u1 = lbm_mean_flow(gm; dx_m=dx_g, target_flow_m3_s=q_g, smagorinsky=0.17,
+    r_u1 = lbm_mean_flow(gm; dx_m=dx_g, target_flow_m3_s=q_g, smagorinsky=0.17, sgs=:smagorinsky,
                          lattice_speed=0.005, warmup=10, periods=12)
-    r_u2 = lbm_mean_flow(gm; dx_m=dx_g, target_flow_m3_s=q_g, smagorinsky=0.17,
+    r_u2 = lbm_mean_flow(gm; dx_m=dx_g, target_flow_m3_s=q_g, smagorinsky=0.17, sgs=:smagorinsky,
                          lattice_speed=0.009, warmup=10, periods=12)
-    @test r_u1.settled && r_u2.settled
+    @test r_u1.settled && r_u2.settled && r_u2.sgs === :smagorinsky
     @test isapprox(r_u1.dp_Pa, r_u2.dp_Pa; rtol=5e-3)
     @test length(r_u2.nu_sgs_m2_s) == length(r_u2.sites)
     @test all(>=(0.0), r_u2.nu_sgs_m2_s)
     @test maximum(r_u2.nu_sgs_m2_s) > 0.0
     @test all(==(0.0), r_trt0.nu_sgs_m2_s)
+    @test r_trt0.sgs === :none
+
+    # Laminar steady flow: the default shear-improved Smagorinsky (Lévêque et al. 2007)
+    # subtracts the mean shear, so it switches off and recovers Cs = 0, while plain
+    # Smagorinsky adds a spurious eddy viscosity and pressure drop.
+    r_sism = lbm_mean_flow(gm; dx_m=dx_g, target_flow_m3_s=q_g,
+                           lattice_speed=0.008, warmup=10, periods=12)
+    ν_w = water.μ / water.ρ
+    @test r_sism.settled && r_sism.sgs === :shear_improved
+    @test isapprox(r_sism.dp_Pa, r_trt0.dp_Pa; rtol=2e-3)
+    @test r_u2.dp_Pa > 1.05 * r_trt0.dp_Pa
+    @test all(>=(0.0), r_sism.nu_sgs_m2_s)
+    @test maximum(r_sism.nu_sgs_m2_s) < 1e-2 * ν_w
+    @test mean(r_u2.nu_sgs_m2_s) > 0.05 * ν_w
+    @test_throws ArgumentError lbm_mean_flow(gm; dx_m=dx_g, target_flow_m3_s=q_g, sgs=:wale)
 
     # 2nd-order TVD vs 1st-order upwind, turbulent Pr_t & Kader wall model on gyroid
     h_upw   = periodic_heat(gm, r_u2; water, wet_area_m2=2.0e-4, Dh_m=3.4e-3, scheme=:upwind)

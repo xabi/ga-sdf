@@ -179,10 +179,12 @@ at reference Reynolds numbers from 35.7 to 103.4. The CSVs and the fastest
 flow field are in `output/lbm/reynolds/`.
 
 Run `julia -t 6 --project=. validation/lbm/hx5kw.jl` for the two operating
-points of the 5 kW gyroid (Re 1424 and 4030). Using TRT (`Λ = 3/16`) with local
-Smagorinsky (`collision=:trt` default; `:regularized` kept as option), core
-pressure drops converge within ~1% between `32³` and `40³` (~7.3 kPa cold,
-~9.2 kPa hot). `periodic_heat` uses a 2nd-order van Leer TVD scheme by default
+points of the 5 kW gyroid (Re 1424 and 4030). Using TRT (`Λ = 3/16`,
+`collision=:trt` default; `:regularized` kept as option) with the shear-improved
+Smagorinsky sub-grid model (`sgs=:shear_improved` default, Lévêque et al. 2007),
+which vanishes in steady laminar flow (classic `sgs=:smagorinsky` added +17.5 %
+pressure drop on a laminar gyroid at Re 105), core pressure drops reach ~7.1 kPa
+cold and ~9.2 kPa hot at `40³`, still changing by 4–6 % between `32³` and `40³`. `periodic_heat` uses a 2nd-order van Leer TVD scheme by default
 (`scheme=:tvd`, optional `Pr_t` turbulent diffusivity via `nu_sgs_m2_s`), cutting
 thermal grid sensitivity in half while highlighting the thin thermal boundary
 layer (`δ_T < Δx/2`). These exploratory results are kept separate from sizing.
