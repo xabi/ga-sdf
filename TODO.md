@@ -1,5 +1,20 @@
 # TODO — ga-sdf
 
+## 🥇 Échangeur gyroïde de 5 kW — [dimensionnement et validation](docs/validation_hx.md)
+
+- [x] **Rétroaction géométrique.** Réinjecter la porosité et les surfaces mesurées sur la cellule TPMS dans le dimensionnement.
+- [x] **Dimensionnement hydraulique par LBM.** Utiliser les pertes de charge simulées dans les deux circuits pour redimensionner le cœur (`friction=:lbm`).
+- [x] **Boucle thermo-hydraulique.** Coupler convection et pertes de charge dans [`solve_compact_hx`](src/models/compact_hx_feedback.jl) avec `thermal=:periodic`, puis vérifier la continuité et la séparation des circuits.
+- [x] **Comparaison expérimentale.** Comparer les prédictions aux [mesures de Dutkowski et al.](validation/dutkowski_2025/README.md) à géométrie imposée, sans ajuster les coefficients.
+- [ ] **Convergence thermique en maillage.** Poursuivre le raffinement à géométrie fixe avec `check_compact_hx_grid`. La puissance du candidat de 141,0 cm³ varie encore de +8,5 % entre 32³ et 40³.
+- [ ] **Validation indépendante des pertes de charge.** Comparer la simulation à des mesures sur le cœur seul pour isoler les pertes des raccords et des collecteurs.
+- [ ] **Recherche du volume minimal.** Comparer plusieurs points de départ et retenir le plus petit candidat vérifié sous les mêmes contraintes. Deux recherches à 32³ ont trouvé 141,0 et 129,9 cm³.
+
+## Pistes à reprendre après la validation de l’échangeur
+
+- [ ] 🥈 **Généraliser la boucle de conception couplée.** Comparer [la boucle de l’échangeur](src/models/compact_hx_feedback.jl) à un deuxième modèle pour identifier les étapes communes entre proposition, construction, mesure, simulation et révision de la géométrie. Mutualiser progressivement l’historique des itérations, le suivi des contraintes et les indicateurs de convergence et de validation.
+- [ ] 🥉 **Associer des champs physiques à la grille voxel.** Représenter des champs scalaires (température, pression, épaisseur) et vectoriels (vitesse) dans le même repère que `SparseGrid`. Tester sur l’échangeur comment un champ de température peut guider une modification locale de la géométrie, puis en mesurer l’effet par une nouvelle simulation.
+
 ## Noyau géométrique (`SparseGrid` + `Lattice`)
 
 - [x] Stockage block-sparse `16³` avec `bg_blocks` (`src/sparse_grid.jl`)
