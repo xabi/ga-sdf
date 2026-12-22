@@ -28,8 +28,10 @@ docs/build/
 #*#
 .#*
 
-# Temp
+# Temp & Python bytecode
 tmp/
+__pycache__/
+*.py[cod]
 
 # Generated outputs
 *.stl
