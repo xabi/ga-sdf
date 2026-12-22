@@ -146,11 +146,12 @@ Noyau léger 100 % CPU multithread (~2–3 s au chargement, sans dépendances lo
 
 ### `aerospike_engine.jl` — Moteur-fusée Aérospike toroïdal bi-régénératif (Prandtl-Meyer + LPBF `-Z`)
 - `AerospikeSpec`, `size_aerospike_engine`, `build_aerospike_engine`, `verify_aerospike_engine`, `export_aerospike_engine`
-- Contour isentropique d’Angelino (1964) (`prandtl_meyer`, `ε=10`, `Me=3,28`, troncature `42 %`) + Bartz + Gnielinski × Dean (**spike CH₄** : `T_wall = 898 K`, `ΔP = 318 kPa` ; **carénage externe LOX** : `T_cowl = 884 K`, `ΔP_lox = 755 kPa`).
+- Contour isentropique d’Angelino (1964) (`prandtl_meyer`, `ε=10`, `Me=3,28`, troncature `42 %`) + Bartz + Gnielinski × Dean (**spike CH₄** : `T_wall = 898 K`, `ΔP = 308 kPa` ; **carénage externe LOX** : `T_cowl = 884 K`, `ΔP_lox = 717 kPa`).
+- **Lèvre de carénage inclinée sur la ligne sonique d’Angelino** (profil intérieur de Bézier quadratique, paroi extérieure cylindrique) ; `verify_aerospike_engine` audite la section annulaire minimale (`throat_area_ratio` ≈ `100,1 % A_t`, `throat_unpinched`) pour exclure tout étranglement en amont du col.
 - **Double refroidissement régénératif monolithique** (façon Pangea DemoP1) :
   - **CH₄ (pointe interne)** : admission axiale `+Z` → cavité d’impact base du *spike* → `24` canaux hélicoïdaux suivant la normale intérieure du *spike* → plénum Fuel V-vault `47°` → `18` anneaux coaxiaux.
   - **LOX (carénage externe & lèvre sonique)** : port radial `-X` *teardrop* → tore externe d’alimentation LOX → `24` canaux descendants → tore de retournement de lèvre sonique (`z ≈ 6,2 mm`) → `24` canaux remontants → plénum LOX V-vault `47°` → `18` postes coaxiaux.
-- 6 poches d’allègement ventilées en `z_top` ; imprimable en LPBF inversé (`build_dir = -Z`, pointe vers le haut) : `0,6 %` `> 45°` / `0,2 %` `> 60°`, compatible EOS M290 (`237 × 229 × 270 mm`), flood-fill 3D zéro fuite et zéro court-circuit LOX (`24/24` + `48/48` canaux ouverts).
+- 6 poches d’allègement ventilées en `z_top` ; imprimable en LPBF inversé (`build_dir = -Z`, pointe vers le haut) : `1,3 %` `> 45°` / `0,5 %` `> 60°`, compatible EOS M290 (`243 × 235 × 263 mm`), flood-fill 3D zéro fuite et zéro court-circuit LOX (`24/24` + `48/48` canaux ouverts).
 
 ---
 
