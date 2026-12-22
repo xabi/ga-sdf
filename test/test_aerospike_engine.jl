@@ -25,8 +25,10 @@ using GaSdf
     @test length(model.bolt_centers)      == spec.n_bolts
     @test sparse_volume_mm3(model.solid)  > 200_000.0
 
-    # 3. End-to-end 3D flood-fill topological verification (BOTH CH₄ spike & LOX cowl!)
+    # 3. End-to-end 3D flood-fill topological & sonic throat verification (BOTH CH₄ spike & LOX cowl!)
     verif = verify_aerospike_engine(model; verbose = true)
+    @test verif.throat_unpinched
+    @test 0.95 <= verif.throat_area_ratio <= 1.05
     @test verif.fuel_spike_loop_to_plenum
     @test verif.channels_open_throat == spec.n_channels
     @test verif.ox_cowl_loop_to_plenum

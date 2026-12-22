@@ -317,9 +317,11 @@ function size_aerospike_engine(spec::AerospikeSpec; verbose::Bool = true)
     m_dot_fuel = m_dot_tot / (1.0 + spec.OF_ratio)
     m_dot_ox   = m_dot_tot - m_dot_fuel
 
-    # 2. Annular toroidal combustion chamber geometry (LPBF-safe ≤ 41° inner convergent!)
+    # 2. Annular toroidal combustion chamber geometry (LPBF-safe ≤ 41° inner convergent,
+    #    and Angelino-tilted outer cowl lip so minimum annular throat area = 100% A_t!)
     R_ch_in  = clamp(0.74 * R_e_mm, r_base + 24.0, r_t_in - 14.0)
-    R_ch_out = R_e_mm + 6.5
+    dR_cowl  = max(2.4 * throat_gap, 9.5)
+    R_ch_out = R_e_mm + dR_cowl
     A_ch_mm2 = π * (R_ch_out^2 - R_ch_in^2)
 
     # Smooth cosine convergent from R_ch_in → r_t_in with max slope ≤ 41° (1.82× Δr)
@@ -452,6 +454,79 @@ function size_aerospike_engine(spec::AerospikeSpec; verbose::Bool = true)
 end
 
 # ─────────────────────────────────────────────────────────────
+# 2b. SHARED INNER SPIKE & ANGELINO-TILTED COWL PROFILE HELPERS
+# ─────────────────────────────────────────────────────────────
+
+function _aerospike_spike_r(a::AerospikeSizing, z::Float64)
+    z_tip   = a.z_tip_mm
+    z_t_in  = a.z_throat_in_mm
+    r_t_in  = a.r_throat_in_mm
+    L_conv  = a.L_conv_mm
+    R_ch_in = a.R_ch_in_mm
+    if z <= z_t_in
+        zc = clamp(z, z_tip, z_t_in)
+        u  = (zc - z_tip) / max(z_t_in - z_tip, 1e-6) * (length(a.spike_zs) - 1) + 1.0
+        i  = clamp(floor(Int, u), 1, length(a.spike_zs) - 1)
+        t  = u - i
+        return a.spike_rs[i] * (1.0 - t) + a.spike_rs[i + 1] * t
+    elseif z <= z_t_in + L_conv
+        u = (z - z_t_in) / L_conv
+        return r_t_in + 0.5 * (R_ch_in - r_t_in) * (1.0 - cos(π * u))
+    else
+        return R_ch_in
+    end
+end
+
+# Quadratic Bezier outer cowl inner profile tangent to Angelino's tilted sonic throat
+# angle `ν_exit_deg` at the sonic lip (z=0, r=R_e) and vertical (dr/dz=0) at z=z_cowl_conv.
+# Guarantees zero upstream throat pinch (A_min ≈ 100% A_t right on the Angelino sonic line!).
+function _aerospike_cowl_in_r(a::AerospikeSizing, z::Float64)
+    R_e      = a.R_e_mm
+    R_ch_out = a.R_ch_out_mm
+    z <= 0.0 && return R_e
+    dR = R_ch_out - R_e
+    m0 = tan(deg2rad(a.ν_exit_deg))
+    z_p = dR / m0
+    z1  = max(2.55 * a.throat_gap_mm, 2.2 * z_p, 10.0)
+    z >= z1 && return R_ch_out
+    A = z1 - 2.0 * z_p
+    B = 2.0 * z_p
+    C = -z
+    t = abs(A) < 1e-9 ? z / B : (-B + sqrt(max(B * B - 4.0 * A * C, 0.0))) / (2.0 * A)
+    R_e + dR * (2.0 * t - t * t)
+end
+
+"""
+    _aerospike_min_throat_area(a::AerospikeSizing) → NamedTuple
+
+Exact geometric audit of the global minimum annular flow cross-section between the
+Angelino spike profile and the outer cowl inner wall (detects any upstream throat pinch!).
+"""
+function _aerospike_min_throat_area(a::AerospikeSizing)
+    zs_s = range(a.z_tip_mm, a.z_face_mm; length = 2000)
+    rs_s = [_aerospike_spike_r(a, z) for z in zs_s]
+    best_A = Inf
+    best_zc = 0.0; best_zs = 0.0; best_d = 0.0
+    z_hi = min(a.z_throat_in_mm + a.L_conv_mm, a.z_face_mm)
+    for zc in range(0.0, z_hi; length = 400)
+        rc = _aerospike_cowl_in_r(a, zc)
+        d_min = Inf; idx_min = 1
+        @inbounds for i in eachindex(zs_s)
+            d = hypot(zs_s[i] - zc, rs_s[i] - rc)
+            if d < d_min
+                d_min = d; idx_min = i
+            end
+        end
+        A = π * (rc + rs_s[idx_min]) * d_min
+        if A < best_A
+            best_A = A; best_zc = zc; best_zs = zs_s[idx_min]; best_d = d_min
+        end
+    end
+    (A_min_mm2 = best_A, ratio_to_At = best_A / a.A_throat_mm2,
+     gap_min_mm = best_d, z_cowl_mm = best_zc, z_spike_mm = best_zs)
+end
+
+# ─────────────────────────────────────────────────────────────
 # 3. MONOLITHIC SPARSEGRID + PGA + LPBF (-Z) AEROSPIKE BUILDER
 # ─────────────────────────────────────────────────────────────
 
@@ -537,34 +612,9 @@ function build_aerospike_engine(a::AerospikeSizing;
     r_cout_tab  = Vector{Float32}(undef, n_tab)
     sec_cin_tab = Vector{Float32}(undef, n_tab)
 
-    function eval_spike_r(z::Float64)
-        if z <= z_t_in
-            zc = clamp(z, z_tip, z_t_in)
-            u  = (zc - z_tip) / max(z_t_in - z_tip, 1e-6) * (length(a.spike_zs) - 1) + 1.0
-            i  = clamp(floor(Int, u), 1, length(a.spike_zs) - 1)
-            t  = u - i
-            return a.spike_rs[i] * (1.0 - t) + a.spike_rs[i + 1] * t
-        elseif z <= z_t_in + L_conv
-            u = (z - z_t_in) / L_conv
-            return r_t_in + 0.5 * (R_ch_in - r_t_in) * (1.0 - cos(π * u))
-        else
-            return R_ch_in
-        end
-    end
+    eval_spike_r(z::Float64)   = _aerospike_spike_r(a, z)
+    eval_cowl_in_r(z::Float64) = _aerospike_cowl_in_r(a, z)
 
-    function eval_cowl_in_r(z::Float64)
-        z_conv_hi = z_t_in + L_conv
-        if z <= 0.0
-            return R_e
-        elseif z <= z_conv_hi
-            u = z / z_conv_hi
-            return R_e + 0.5 * (R_ch_out - R_e) * (1.0 - cos(π * u))
-        else
-            return R_ch_out
-        end
-    end
-
-    t_cowl_wall = R_cowl_o - R_ch_out
     for idx in 1:n_tab
         z = z_tab_lo + (idx - 1) * (z_tab_hi - z_tab_lo) / (n_tab - 1)
         rs = eval_spike_r(z)
@@ -578,9 +628,9 @@ function build_aerospike_engine(a::AerospikeSizing;
         sl_c = (eval_cowl_in_r(min(z + eps, z_face)) - eval_cowl_in_r(max(z - eps, 0.0))) /
                max(min(z + eps, z_face) - max(z - eps, 0.0), 1e-4)
         r_cin_tab[idx]   = Float32(rc)
-        # Keep full cowl pressure-shell thickness all the way to z = 0 to house
-        # the 48 alternating LOX cooling channels + Cowl Lip Turnaround Ring!
-        r_cout_tab[idx]  = Float32(rc + t_cowl_wall * sqrt(1.0 + sl_c * sl_c))
+        # Keep straight vertical cylindrical outer cowl (0% LPBF overhang & uniform lip strength
+        # without flaring outward on the 71° inner sonic bevel!)
+        r_cout_tab[idx]  = Float32(R_cowl_o)
         sec_cin_tab[idx] = Float32(sqrt(1.0 + sl_c * sl_c))
     end
 
@@ -717,8 +767,9 @@ function build_aerospike_engine(a::AerospikeSizing;
         d_spike = max((r - rs) / ssp, max(z_tip_f - z, z - (z_face_f + 4f0)))
 
         # (b) Hollow outer combustion chamber cowl wall (z ∈ [0, z_face + 4])
+        #     Inner wall is Angelino-tilted (scaled by sec_cin); outer wall is vertical cylinder R_cowl_o!
         d_cowl_in  = (rcin - r) / scin
-        d_cowl_out = (r - rcot) / scin
+        d_cowl_out = r - rcot
         d_cowl = max(max(d_cowl_in, d_cowl_out), max(0f0 - z, z - (z_face_f + 4f0)))
 
         # (c) Solid cylindrical head manifold above z_face (z ∈ [z_face, z_top], radius R_cowl_o_f)
@@ -1203,9 +1254,15 @@ function verify_aerospike_engine(model::AerospikeModel; verbose::Bool = true)
               (bmin_s[2] > g.ys[1] + res) && (bmax_s[2] < g.ys[end] - res) &&
               (bmin_s[3] > g.zs[1] + res) && (bmax_s[3] < g.zs[end] - res)
 
+    # Exact geometric throat audit (guarantees zero upstream cowl pinch!)
+    th_audit   = _aerospike_min_throat_area(a)
+    throat_ok  = 0.95 <= th_audit.ratio_to_At <= 1.05
+
     n_cowl_tot = 2 * a.spec.n_cowl_pairs
     if verbose
-        println("\n=== Dual-Regen Toroidal Aerospike Verification (3D flood-fill) ===")
+        println("\n=== Dual-Regen Toroidal Aerospike Verification (3D flood-fill + throat) ===")
+        @printf("  Annular sonic throat area (no pinch)   : %.1f mm² (%.1f%% of A_t)  %s\n",
+                th_audit.A_min_mm2, 100.0 * th_audit.ratio_to_At, throat_ok ? "PASS" : "FAIL (PINCHED!)")
         println("  CH4 core → spike base → 24 ch → plenum : $(fuel_to_plenum  ? "PASS" : "FAIL")  ($(n_fuel_int) vox)")
         println("  Spike CH4 channels open at throat      : $(n_open_throat) / $(a.spec.n_channels)  $(n_open_throat == a.spec.n_channels ? "PASS" : "FAIL")")
         println("  LOX port → cowl lip → 48 ch → plenum   : $(ox_cowl_to_pl   ? "PASS" : "FAIL")  ($(n_ox_int) vox)")
@@ -1218,7 +1275,10 @@ function verify_aerospike_engine(model::AerospikeModel; verbose::Bool = true)
         println("  All 6 domain faces unclipped           : $(no_clip         ? "PASS" : "FAIL (CLIPPED!)")")
     end
 
-    (fuel_spike_loop_to_plenum = fuel_to_plenum,
+    (throat_area_ratio         = th_audit.ratio_to_At,
+     throat_min_gap_mm         = th_audit.gap_min_mm,
+     throat_unpinched          = throat_ok,
+     fuel_spike_loop_to_plenum = fuel_to_plenum,
      channels_open_throat      = n_open_throat,
      n_channels                = a.spec.n_channels,
      ox_cowl_loop_to_plenum    = ox_cowl_to_pl,
