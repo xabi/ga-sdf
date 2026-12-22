@@ -84,6 +84,11 @@ struct AerospikeSpec
     # Top test-stand mounting flange (flat on build plate in -Z LPBF print!)
     n_bolts            :: Int
     r_bolt_mm          :: Float64
+    # Coolant inlet states for the station-by-station march (real CH₄ / O₂ properties)
+    T_ox_in_K          :: Float64
+    p_fuel_cool_in_Pa  :: Float64     # CH₄ pressure at the spike channel inlet
+    p_ox_cool_in_Pa    :: Float64     # LOX pressure at the cowl channel inlet
+    roughness_um       :: Float64     # channel sand-grain roughness (LPBF) [µm]
 end
 
 function AerospikeSpec(;
@@ -91,7 +96,7 @@ function AerospikeSpec(;
         p_c_Pa            = 3.0e6,
         OF_ratio          = 3.2,
         fluid_ox          = fluid(:lox),
-        fluid_fuel        = fluid(:ln2),     # LNG / CH₄ @ 111 K
+        fluid_fuel        = fluid(:lch4),    # liquid CH₄ @ 114 K (injector sizing only)
         γ_gas             = 1.20,
         T_c_K             = 3550.0,
         M_mol             = 0.020,
@@ -125,7 +130,14 @@ function AerospikeSpec(;
         gap_min_mm        = 1.2,
         recess_mm         = 1.5,
         n_bolts           = 12,
-        r_bolt_mm         = 2.6)
+        r_bolt_mm         = 2.6,
+        T_ox_in_K         = 90.0,
+        # Default inlet pressures: injector ΔP + the full regen ΔP budget above p_c.
+        p_fuel_cool_in_Pa = nothing,
+        p_ox_cool_in_Pa   = nothing,
+        roughness_um      = 15.0)
+    p_fuel_cool_in_Pa = something(p_fuel_cool_in_Pa, p_c_Pa * (1 + dp_frac_fuel_inj) + dp_regen_max_Pa)
+    p_ox_cool_in_Pa   = something(p_ox_cool_in_Pa,   p_c_Pa * (1 + dp_frac_ox) + dp_regen_max_Pa)
     n_channels >= 8 || error("AerospikeSpec: n_channels must be ≥ 8")
     n_elements >= 6 || error("AerospikeSpec: n_elements must be ≥ 6")
     0.20 <= trunc_frac <= 0.85 || error("AerospikeSpec: trunc_frac must be in [0.20, 0.85]")
@@ -144,7 +156,9 @@ function AerospikeSpec(;
         Float64(dp_frac_ox), Float64(dp_frac_fuel_inj),
         Float64(Cd_ox), Float64(Cd_fuel),
         Float64(sleeve_t_mm), Float64(gap_min_mm), Float64(recess_mm),
-        Int(n_bolts), Float64(r_bolt_mm))
+        Int(n_bolts), Float64(r_bolt_mm),
+        Float64(T_ox_in_K), Float64(p_fuel_cool_in_Pa), Float64(p_ox_cool_in_Pa),
+        Float64(roughness_um))
 end
 
 """
@@ -181,14 +195,15 @@ struct AerospikeSizing
     R_cowl_out_mm     :: Float64       # outer pressure shell radius of cowl
     L_conv_mm         :: Float64       # LPBF-safe (≤41°) inner convergent length
     z_face_mm         :: Float64       # injector hot face Z
-    # Regenerative cooling performance (CH₄ spike + LOX outer cowl)
+    # Regenerative cooling performance (CH₄ spike + LOX outer cowl), from the march.
+    # Peaks are NaN-free only for marched stations: check `cooling.fuel.status`.
     r_core_supply_mm  :: Float64       # central axial CH₄ supply bore radius
-    h_g_W_m2K         :: Float64
-    h_cool_W_m2K      :: Float64
-    T_wall_hot_K      :: Float64
-    q_flux_MW_m2      :: Float64
-    v_throat_m_s      :: Float64
-    dp_regen_Pa       :: Float64
+    h_g_W_m2K         :: Float64       # hot-gas HTC at the spike's hottest station
+    h_cool_W_m2K      :: Float64       # CH₄ HTC at the spike's hottest station
+    T_wall_hot_K      :: Float64       # peak CH₄-cooled spike hot-wall temperature [K]
+    q_flux_MW_m2      :: Float64       # peak spike heat flux [MW/m²]
+    v_throat_m_s      :: Float64       # CH₄ velocity at the spike's hottest station
+    dp_regen_Pa       :: Float64       # CH₄ spike loop pressure drop [Pa]
     T_wall_cowl_K     :: Float64       # LOX-cooled outer cowl peak wall temperature [K]
     dp_lox_regen_Pa   :: Float64       # LOX outer cowl 2-pass pressure drop [Pa]
     R_lox_sup_mm      :: Float64       # Outer LOX supply torus radius [mm]
@@ -214,6 +229,8 @@ struct AerospikeSizing
     R_bolt_circle_mm  :: Float64
     z_top_mm          :: Float64
     total_height_mm   :: Float64
+    # Station-by-station cooling march (`aerospike_cooling`): profiles and summaries
+    cooling           :: NamedTuple
 end
 
 function Base.show(io::IO, a::AerospikeSizing)
@@ -225,10 +242,13 @@ function Base.show(io::IO, a::AerospikeSizing)
             a.R_e_mm, a.r_throat_in_mm, a.throat_gap_mm, 100*p.trunc_frac, a.z_tip_mm, a.r_base_mm)
     @printf(io, "  Envelope   : Ø_flange=%.1f mm  H_total=%.1f mm (z∈[%.1f, %.1f])\n",
             2*a.R_mount_flange_mm, a.total_height_mm, a.z_tip_mm, a.z_top_mm)
-    @printf(io, "  Spike Cool : %d CH4 helical ch (r=%.2f mm)  T_wall=%.0f K  q''=%.1f MW/m²  ΔP=%.0f kPa\n",
-            p.n_channels, p.r_ch_throat_mm, a.T_wall_hot_K, a.q_flux_MW_m2, a.dp_regen_Pa/1e3)
-    @printf(io, "  Cowl Cool  : %d+%d LOX hairpin ch (r=%.2f mm)  T_cowl=%.0f K  ΔP_lox=%.0f kPa\n",
-            p.n_cowl_pairs, p.n_cowl_pairs, p.r_ch_cowl_mm, a.T_wall_cowl_K, a.dp_lox_regen_Pa/1e3)
+    for (label, c, n, r, Q) in (("Spike CH4", a.cooling.fuel, p.n_channels, p.r_ch_throat_mm, a.cooling.Q_fuel_W),
+                                ("Cowl  LOX", a.cooling.ox, 2 * p.n_cowl_pairs, p.r_ch_cowl_mm, a.cooling.Q_ox_W))
+        @printf(io, "  %s : %d ch (r=%.2f mm)  status=%s  T_wall,max=%.0f K @ z=%.1f mm  q''max=%.1f MW/m²\n",
+                label, n, r, c.status, c.T_wall_hot_max_K, c.z_peak_mm, c.q_max_MW_m2)
+        @printf(io, "               T %.0f → %.0f K  p %.2f → %.2f MPa (ΔP=%.0f kPa)  Q=%.0f kW  subcooling,min=%.1f K\n",
+                c.T_in_K, c.T_out_K, c.p_in_Pa/1e6, c.p_out_Pa/1e6, c.dp_Pa/1e3, Q/1e3, c.min_subcooling_K)
+    end
     @printf(io, "  Injector   : %d coaxial elems on R=%.1f mm  r_ox=%.2f  gap_fuel=%.2f mm\n",
             p.n_elements, a.R_inj_ring_mm, a.r_ox_mm, a.gap_fuel_mm)
 end
@@ -336,51 +356,22 @@ function size_aerospike_engine(spec::AerospikeSpec; verbose::Bool = true)
     t_cowl  = max(t_lame, spec.t_hot_mm + 2.0 * spec.r_ch_cowl_mm + spec.t_cold_mm + 1.6, 7.2)
     R_cowl_out = R_ch_out + t_cowl
 
-    # 3. Regenerative spike cooling (Bartz @ annular throat + Gnielinski × Dean)
-    D_h_throat_m = 2.0 * throat_gap * 1e-3
-    h_g, T_aw = bartz_htc(spec.p_c_Pa, D_h_throat_m, c_star,
-                          spec.mu_g, spec.cp_g, spec.Pr_g, spec.T_c_K, spec.γ_gas)
+    # 3. Station-by-station regenerative cooling of both loops (real CH₄ / O₂ properties,
+    #    full Bartz with σ and local A/A_t, Gnielinski × Dean, saturation check)
     fl = spec.fluid_fuel
-    D_ch = 2.0 * spec.r_ch_throat_mm * 1e-3
-    A_ch_one = π * (spec.r_ch_throat_mm * 1e-3)^2
-    m_ch = m_dot_fuel / spec.n_channels
-    v_th = m_ch / (fl.ρ * A_ch_one)
-    Re_th = reynolds(fl.ρ, v_th, D_ch, fl.μ)
-    h_st  = gnielinski(Re_th, fl.Pr, fl.k, D_ch)
-    # Effective helical curvature around average spike radius
-    R_curv_m = max(0.5 * (r_base + r_t_in) * 1e-3, 0.025)
-    κ_ch  = curvature_ratio(D_ch, 2.0 * R_curv_m)
-    h_cool = h_st * coil_nusselt_factor(κ_ch)
-    R_tot = 1.0 / h_g + (spec.t_hot_mm * 1e-3) / spec.λ_wall_W_mK + 1.0 / h_cool
-    q_flux = (T_aw - spec.T_fuel_in_K) / R_tot
-    T_wall = T_aw - q_flux / h_g
-
-    # Helical channel arc length from spike base to annular fuel plenum
-    # Pressure drop integrates using the tapered average diameter (pinched only at throat!)
-    z_span = (z_face - z_tip) * 1e-3
-    L_ch_m = sqrt(z_span^2 + (2π * spec.spiral_turns * R_curv_m)^2)
-    r_ch_avg = 0.35 * spec.r_ch_throat_mm + 0.65 * spec.r_ch_base_mm
-    D_avg  = 2.0 * r_ch_avg * 1e-3
-    v_avg  = m_ch / (fl.ρ * π * (r_ch_avg * 1e-3)^2)
-    Re_avg = reynolds(fl.ρ, v_avg, D_avg, fl.μ)
-    κ_avg  = curvature_ratio(D_avg, 2.0 * R_curv_m)
-    f_ch   = colebrook_friction(Re_avg, 15e-6 / D_avg) * coil_friction_factor(κ_avg)
-    dp_reg = f_ch * (L_ch_m / D_avg) * 0.5 * fl.ρ * v_avg^2
-
-    # 3b. Outer Cowl LOX Regenerative Cooling Jacket (2-pass alternating hairpins: DOWN → lip → UP!)
-    fl_ox = spec.fluid_ox
-    D_cowl_ch = 2.0 * spec.r_ch_cowl_mm * 1e-3
-    m_ox_ch   = m_dot_ox / spec.n_cowl_pairs
-    v_ox_ch   = m_ox_ch / (fl_ox.ρ * π * (spec.r_ch_cowl_mm * 1e-3)^2)
-    Re_ox     = reynolds(fl_ox.ρ, v_ox_ch, D_cowl_ch, fl_ox.μ)
-    h_ox_cool = gnielinski(Re_ox, fl_ox.Pr, fl_ox.k, D_cowl_ch)
-    R_tot_ox  = 1.0 / h_g + (spec.t_hot_mm * 1e-3) / spec.λ_wall_W_mK + 1.0 / h_ox_cool
-    q_flux_ox = (T_aw - 95.0) / R_tot_ox
-    T_wall_cowl = T_aw - q_flux_ox / h_g
-    L_cowl_2pass = 2.0 * (z_face + 40.0) * 1e-3
-    f_ox_ch   = colebrook_friction(Re_ox, 15e-6 / D_cowl_ch)
-    dp_lox_reg = f_ox_ch * (L_cowl_2pass / D_cowl_ch) * 0.5 * fl_ox.ρ * v_ox_ch^2 +
-                 1.5 * 0.5 * fl_ox.ρ * v_ox_ch^2   # lip turnaround loss (K=1.5)
+    contour = (; z_tip_mm = z_tip, z_throat_in_mm = z_t_in, r_throat_in_mm = r_t_in,
+                 L_conv_mm, R_ch_in_mm = R_ch_in, R_ch_out_mm = R_ch_out, R_e_mm,
+                 spike_zs = sp.zs, spike_rs = sp.rs, ν_exit_deg = rad2deg(sp.ν_e),
+                 M_exit = noz.M_e, throat_gap_mm = throat_gap, A_throat_mm2 = noz.A_t * 1e6,
+                 z_face_mm = z_face, m_dot_fuel_kg_s = m_dot_fuel, m_dot_ox_kg_s = m_dot_ox)
+    cooling = aerospike_cooling(contour, spec, c_star)
+    fuel_c, ox_c = cooling.fuel, cooling.ox
+    i_pk = isempty(fuel_c.profile) ? 0 : argmax([st.T_wall_hot_K for st in fuel_c.profile])
+    pk = i_pk == 0 ? (h_g = NaN, h_c = NaN, v_m_s = NaN) : fuel_c.profile[i_pk]
+    h_g, h_cool, v_th = pk.h_g, pk.h_c, pk.v_m_s
+    T_wall, q_flux = fuel_c.T_wall_hot_max_K, fuel_c.q_max_MW_m2 * 1e6
+    dp_reg = fuel_c.dp_Pa
+    T_wall_cowl, dp_lox_reg = ox_c.T_wall_hot_max_K, ox_c.dp_Pa
 
     # Central axial CH₄ supply bore sized for low velocity (~3–5 m/s)
     Q_fuel = m_dot_fuel / fl.ρ
@@ -434,8 +425,13 @@ function size_aerospike_engine(spec::AerospikeSpec; verbose::Bool = true)
     z_top = z_face + t_face_mm + h_fpl_vault + t_bulkhead_mm + h_lox_vault + t_top_plate_mm
     total_height = z_top - z_tip
 
-    feasible = (T_wall <= spec.T_wall_max_K) && (T_wall_cowl <= spec.T_wall_max_K) &&
-               (dp_reg <= spec.dp_regen_max_Pa) && (dp_lox_reg <= spec.dp_regen_max_Pa)
+    # Both loops must finish single-phase, under the wall limit and the ΔP budget, and
+    # still feed their injector (outlet ≥ p_c + injector ΔP).
+    feasible = fuel_c.status === :ok && ox_c.status === :ok &&
+               (T_wall <= spec.T_wall_max_K) && (T_wall_cowl <= spec.T_wall_max_K) &&
+               (dp_reg <= spec.dp_regen_max_Pa) && (dp_lox_reg <= spec.dp_regen_max_Pa) &&
+               fuel_c.p_out_Pa >= spec.p_c_Pa + dp_fuel_inj &&
+               ox_c.p_out_Pa   >= spec.p_c_Pa + dp_ox_Pa
 
     sizing = AerospikeSizing(
         spec, feasible,
@@ -448,7 +444,8 @@ function size_aerospike_engine(spec::AerospikeSpec; verbose::Bool = true)
         R_inj_ring, r_ox_mm, r_slot_mm, r_post_out_mm, gap_fuel_mm, r_fuel_out_mm,
         dp_ox_Pa, dp_fuel_inj,
         t_face_mm, h_fpl_vault, t_bulkhead_mm, h_lox_vault, t_top_plate_mm,
-        r_ox_port_mm, x_ox_port_mm, R_mount_flange, R_bolt_circle, z_top, total_height)
+        r_ox_port_mm, x_ox_port_mm, R_mount_flange, R_bolt_circle, z_top, total_height,
+        cooling)
     verbose && println(sizing)
     sizing
 end
@@ -457,7 +454,7 @@ end
 # 2b. SHARED INNER SPIKE & ANGELINO-TILTED COWL PROFILE HELPERS
 # ─────────────────────────────────────────────────────────────
 
-function _aerospike_spike_r(a::AerospikeSizing, z::Float64)
+function _aerospike_spike_r(a, z::Float64)
     z_tip   = a.z_tip_mm
     z_t_in  = a.z_throat_in_mm
     r_t_in  = a.r_throat_in_mm
@@ -480,7 +477,7 @@ end
 # Quadratic Bezier outer cowl inner profile tangent to Angelino's tilted sonic throat
 # angle `ν_exit_deg` at the sonic lip (z=0, r=R_e) and vertical (dr/dz=0) at z=z_cowl_conv.
 # Guarantees zero upstream throat pinch (A_min ≈ 100% A_t right on the Angelino sonic line!).
-function _aerospike_cowl_in_r(a::AerospikeSizing, z::Float64)
+function _aerospike_cowl_in_r(a, z::Float64)
     R_e      = a.R_e_mm
     R_ch_out = a.R_ch_out_mm
     z <= 0.0 && return R_e

@@ -83,7 +83,9 @@ Noyau léger 100 % CPU multithread (~2–3 s au chargement, sans dépendances lo
 ## src/physics/ — Physique fluide, thermique et propulsion (unités SI)
 
 - `constants.jl` : `R_univ`, `g0`, `σ_SB`
-- `fluid_properties.jl` : `FluidProps`, `FLUIDS`, `fluid(:water_20C | :water_80C | :air_20C | :lox | :rp1 | :lh2 | :ln2 | ...)`
+- `fluid_properties.jl` : `FluidProps`, `FLUIDS`, `fluid(:water_20C | :water_80C | :air_20C | :lox | :rp1 | :lh2 | :ln2 | :lch4 | ...)` (`:ln2` est l’azote liquide, encore utilisé comme substitut du CH₄ par `regen_nozzle` / `rocket_engine`)
+- `cryo_props.jl` : propriétés réelles du CH₄ et de l’O₂ entre 1 et 12 MPa (`cryo_props(:ch4|:o2, p, T)`, `cryo_saturation`, `cryo_temperature` (h → T), `cryo_critical`), tables CoolProp `src/physics/data/cryo_*.csv` générées par `scripts/cryo_tables.py`
+- `compressible_flow.jl` : `bartz_htc_local(...; area_ratio, M, T_wall_K)` — Bartz complet avec σ et `(A_t/A)^0.9`
 - `turbulent_flow.jl` : `pipe_velocity`, `nozzle_radius`, `reynolds`, `blasius_friction`, `colebrook_friction`, `darcy_pressure_drop`, `dittus_boelter`, `gnielinski`, `pipe_sizing`, `channel_diameter_from_dp`
 - `curved_duct.jl` : `curvature_ratio`, `dean_number`, `coil_nusselt_factor`, `coil_friction_factor`, `coil_heat_transfer`, `coil_length_from_constraints`
 - `lbm.jl` — `lbm_flow(mask; dx_m, gradient_Pa_m)` simule un circuit fluide connecté sur une grille périodique D3Q19, forcé suivant +z. Pour imposer le débit, remplacer `gradient_Pa_m` par `target_flow_m3_s`. Le paramètre optionnel `trt_tau` active la collision à deux temps de relaxation. Vérifier `converged` avant d’utiliser `flow_m3_s`, `resistance_Pa_s_m3` et les vecteurs `velocity_m_s` indexés par `sites`.
@@ -149,7 +151,8 @@ Noyau léger 100 % CPU multithread (~2–3 s au chargement, sans dépendances lo
 
 ### `aerospike_engine.jl` — Moteur-fusée Aérospike toroïdal bi-régénératif (Prandtl-Meyer + LPBF `-Z`)
 - `AerospikeSpec`, `size_aerospike_engine`, `build_aerospike_engine`, `verify_aerospike_engine`, `export_aerospike_engine`
-- Contour isentropique d’Angelino (1964) (`prandtl_meyer`, `ε=10`, `Me=3,28`, troncature `42 %`) + Bartz + Gnielinski × Dean (**spike CH₄** : `T_wall = 898 K`, `ΔP = 308 kPa` ; **carénage externe LOX** : `T_cowl = 884 K`, `ΔP_lox = 717 kPa`).
+- Contour isentropique d’Angelino (1964) (`prandtl_meyer`, `ε=10`, `Me=3,28`, troncature `42 %`).
+- **Refroidissement calculé pas à pas** (`aerospike_cooling(contour, spec, c_star)` dans `src/models/aerospike_cooling.jl`, appelé par `size_aerospike_engine`, résultat dans `sizing.cooling`) : Bartz complet avec σ (`bartz_htc_local`), A/A_t et Mach locaux (Prandtl-Meyer d’Angelino sur le *spike*, subsonique isentropique dans la chambre annulaire, sonique au bec), conduction 1D dans `t_hot`, Gnielinski × Dean sur le périmètre π·D pour une bande de paroi chaude `2π r / N`, Colebrook × Dean, propriétés réelles du CH₄ et de l’O₂ (`cryo_props`), arrêt à la saturation du caloporteur sous la pression critique. Spécification : `T_ox_in_K`, `p_fuel_cool_in_Pa`, `p_ox_cool_in_Pa` (défaut : `p_c` + ΔP injecteur + budget ΔP régénératif), `roughness_um`. **Design par défaut non faisable** : CH₄ et LOX atteignent la saturation (CH₄ vers `z ≈ −12 mm`, LOX au bec, paroi `1 121 K`). Avec des circuits supercritiques à 8 MPa, ils restent monophasiques mais la paroi du *spike* dépasse `1 700 K` près du col et ΔP atteint 2–3 MPa.
 - **Lèvre de carénage inclinée sur la ligne sonique d’Angelino** (profil intérieur de Bézier quadratique, paroi extérieure cylindrique) ; `verify_aerospike_engine` audite la section annulaire minimale (`throat_area_ratio` ≈ `100,1 % A_t`, `throat_unpinched`) pour exclure tout étranglement en amont du col.
 - **Double refroidissement régénératif monolithique** (façon Pangea DemoP1) :
   - **CH₄ (pointe interne)** : admission axiale `+Z` → cavité d’impact base du *spike* → `24` canaux hélicoïdaux suivant la normale intérieure du *spike* → plénum Fuel V-vault `47°` → `18` anneaux coaxiaux.

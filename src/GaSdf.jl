@@ -43,6 +43,7 @@ include(joinpath("models", "rocket_engine.jl"))
 include(joinpath("models", "centrifugal_pump.jl"))
 include(joinpath("models", "propulsion_assembly.jl"))
 include(joinpath("models", "aerospike_engine.jl"))
+include(joinpath("models", "aerospike_cooling.jl"))
 
 # ── Exports ───────────────────────────────────────────────────
 
@@ -133,7 +134,7 @@ export analyze_overhang, find_best_build_orientation, check_build_volume, export
 
 # Physics constants & fluid properties
 export R_univ, g0, σ_SB
-export fluid, FLUIDS
+export fluid, FLUIDS, cryo_props, cryo_saturation, cryo_temperature, cryo_critical
 export lbm_flow, lbm_mean_flow, periodic_heat
 
 # Turbulent flow
@@ -147,7 +148,7 @@ export coil_heat_transfer, coil_length_from_constraints
 
 # Compressible flow
 export prandtl_meyer, mach_from_pm, area_mach_ratio, mach_from_area_ratio
-export thrust_coefficient, specific_impulse, vandenkerckhove, nozzle_size, bartz_htc
+export thrust_coefficient, specific_impulse, vandenkerckhove, nozzle_size, bartz_htc, bartz_htc_local
 
 # Coupled engineering models — Compact TPMS Heat Exchanger
 export CompactHXSpec, CompactHXSizing, CompactHXModel
@@ -177,6 +178,6 @@ export verify_propulsion_assembly, export_propulsion_assembly
 
 # Coupled engineering models — Regeneratively-Cooled Toroidal Aerospike Rocket Engine (Prandtl-Meyer + LPBF)
 export AerospikeSpec, AerospikeSizing, AerospikeModel
-export size_aerospike_engine, build_aerospike_engine, verify_aerospike_engine, export_aerospike_engine
+export size_aerospike_engine, build_aerospike_engine, verify_aerospike_engine, export_aerospike_engine, aerospike_cooling
 
 end # module GaSdf

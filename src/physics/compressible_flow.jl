@@ -161,7 +161,8 @@ Simplified Bartz (1957) hot-gas convective HTC at the throat + adiabatic wall te
     h_g  = 0.026 / D_t^0.2 × (μ^0.2 × cp / Pr^0.6) × G^0.8
     T_aw = T_c × (2 + r·(γ−1)) / (γ+1)               (M=1, r = Pr^(1/3) turbulent)
 
-Correction factor σ = 1 (conservative / simplified).
+Correction factor σ = 1. With a cold wall (T_wg/T_c ≈ 0.25) the full Bartz σ is
+≈ 1.3 at the throat, so this form underestimates h_g; see `bartz_htc_local`.
 """
 function bartz_htc(p_c_Pa::Float64, D_t_m::Float64, c_star_m_s::Float64,
                    mu_g_Pa_s::Float64, cp_g_J_kgK::Float64, Pr_g::Float64,
@@ -216,4 +217,28 @@ function nozzle_size(F_N::Float64, p_c::Float64;
      C_F       = C_F,
      Isp       = Isp_s,
      Γ         = vandenkerckhove(γ))
+end
+
+"""
+    bartz_htc_local(p_c_Pa, D_t_m, c_star_m_s, mu_g_Pa_s, cp_g_J_kgK, Pr_g, T_c_K, gamma_c;
+                    area_ratio, M, T_wall_K) → (h_g [W/(m²·K)], T_aw [K], σ)
+
+Full Bartz (1957) hot-gas HTC at a station of local area ratio `A/A_t` and Mach `M`:
+
+    h_g  = 0.026/D_t^0.2 · (μ^0.2 cp / Pr^0.6) · (p_c/c*)^0.8 · (A_t/A)^0.9 · σ
+    σ    = [ (½ T_wg/T_c · (1 + (γ−1)/2 M²) + ½)^0.68 · (1 + (γ−1)/2 M²)^0.12 ]⁻¹
+    T_aw = T_c · (1 + r (γ−1)/2 M²) / (1 + (γ−1)/2 M²),   r = Pr^(1/3)
+
+The throat-curvature term `(D_t/R_c)^0.1` is taken as 1.
+"""
+function bartz_htc_local(p_c_Pa::Real, D_t_m::Real, c_star_m_s::Real, mu_g_Pa_s::Real,
+                         cp_g_J_kgK::Real, Pr_g::Real, T_c_K::Real, gamma_c::Real;
+                         area_ratio::Real, M::Real, T_wall_K::Real)
+    area_ratio >= 1 || throw(DomainError(area_ratio, "A/A_t must be ≥ 1"))
+    G   = p_c_Pa / c_star_m_s
+    h0  = (0.026 / D_t_m^0.2) * (mu_g_Pa_s^0.2 * cp_g_J_kgK / Pr_g^0.6) * G^0.8
+    s   = 1.0 + 0.5 * (gamma_c - 1.0) * M^2
+    σ   = 1.0 / ((0.5 * T_wall_K / T_c_K * s + 0.5)^0.68 * s^0.12)
+    T_aw = T_c_K * (1.0 + Pr_g^(1/3) * 0.5 * (gamma_c - 1.0) * M^2) / s
+    (h_g = h0 * area_ratio^(-0.9) * σ, T_aw = T_aw, σ = σ)
 end
