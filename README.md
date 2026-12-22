@@ -218,6 +218,13 @@ LBM simulations. HX sizing retains its existing law.
 Run `julia --project=. validation/lbm/friction.jl` to refit from the archived
 samples. Add `--simulate` after the script name to regenerate all 24 cases.
 
+### External CFD validation with OpenFOAM (`v2406`)
+
+Reproducible Docker scripts (`opencfd/openfoam-run:2406`) live in [`validation/openfoam/`](validation/openfoam/README.md) (all heavy meshes and fields stay in gitignored `output/openfoam/`):
+
+- **Supersonic 2D axisymmetric aerospike (`rhoCentralFoam`, `k-ω SST`)**: `./validation/openfoam/aerospike/run.sh` builds a 10-block `polyLine` wedge directly from `size_aerospike_engine` — caught and validated the Angelino-tilted cowl fix (`1.12 → 3.16 kg/s`, `3 120 → 8 850 N`, `Isp = 286.1 s`, altitude compensation at sea level with positive base thrust).
+- **5 kW periodic gyroid (`snappyHexMesh` + `simpleFoam`)**: `python3 validation/openfoam/gyroid/run.py` builds a body-fitted 4-prism-layer mesh from `GaSdf` — agrees within `1–3%` with the internal TRT LBM at laminar `Re = 105` (`4.63–4.77` vs `4.79–4.95 Pa`) and confirms `4–6×` higher turbulent core pressure drop (`3.6–5.9 kPa`) than the 1D correlation (`0.87–0.89 kPa`).
+
 ### Minimal Julia Example
 
 ```julia

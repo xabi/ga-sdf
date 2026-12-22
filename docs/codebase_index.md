@@ -127,6 +127,11 @@ Noyau léger 100 % CPU multithread (~2–3 s au chargement, sans dépendances lo
 - `julia -t auto --project=. validation/lbm/benchmark.jl` vérifie le débit et le profil de Poiseuille, puis évalue un seul circuit du gyroïde de 20 mm. La géométrie réutilise `_tpms_cell_parameters` et `_tpms_scalar`. Le script écrit trois CSV, un SVG et le champ de vitesse VTI dans `output/lbm/`.
 - `julia -t auto --project=. validation/lbm/reynolds.jl` compare le cœur périodique seul au modèle 1D pour les quatre débits froids de Dutkowski. Les résultats par maillage et le champ de vitesse au débit maximal vont dans `output/lbm/reynolds/`.
 
+### `validation/openfoam/` — Validation CFD externe (Docker `opencfd/openfoam-run:2406`)
+- [Protocole, tableaux et limites](../validation/openfoam/README.md) — toutes les sorties lourdes vont dans `output/openfoam/` (ignoré par git).
+- **Aérospike supersonique 2D axisymétrique** : `validation/openfoam/aerospike/gen_case.jl` (modes `fixed_code`, `tilted_cowl`, `as_built_legacy`), `run.sh` (`blockMesh` 10 blocs `polyLine` + `rhoCentralFoam` `k-ω SST`), `postprocess.py` (bilan de poussée intégral + figure `PolyCollection` exacte).
+- **Gyroïde 5 kW body-fitted 3D** : `validation/openfoam/gyroid/export_gyroid_stl.jl` (surface analytique `ψ + τ = 0` en mètres) + `run.py` (`snappyHexMesh` 4 couches prismatiques + `simpleFoam` laminaire `Re = 105` et `k-ω SST` 5 kW froid/chaud).
+
 ### `swirl_injector.jl` — Tête d’injecteur fusée bi-ergol à tourbillon coaxial
 - `SwirlInjectorSpec`, `size_swirl_injector`, `build_swirl_injector`, `verify_injector_integrity`, `export_swirl_injector`
 - Double plénum LOX/Fuel, couronnes PGA `radial_copies`, 3 fentes tangentielles tournées par `make_rotor`/`apply_rotor`, treillis interne `Lattice` + flood-fill zéro fuite interne.
