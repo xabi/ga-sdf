@@ -152,6 +152,7 @@ function cryo_temperature(name::Symbol, p::Real, h::Real)
         end
     end
     cryo_props(name, p, T_lo).h <= h || throw(DomainError(h, "enthalpy below the table"))
+    sat === nothing && (h <= cryo_props(name, p, T_hi).h || throw(DomainError(h, "enthalpy above the table ($(T_hi) K)")))
     for _ in 1:60
         T = 0.5 * (T_lo + T_hi)
         cryo_props(name, p, T).h < h ? (T_lo = T) : (T_hi = T)

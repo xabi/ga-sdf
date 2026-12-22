@@ -21,7 +21,7 @@ import CoolProp
 from CoolProp.CoolProp import PropsSI
 
 OUT = Path(__file__).resolve().parent.parent / "src" / "physics" / "data"
-FLUIDS = {"ch4": ("Methane", 96.0, 420.0), "o2": ("Oxygen", 70.0, 400.0)}
+FLUIDS = {"ch4": ("Methane", 96.0, 520.0), "o2": ("Oxygen", 70.0, 400.0)}
 PRESSURES_MPA = [1.0, 2.0, 3.0, 4.0, 4.5, 5.0, 6.0, 8.0, 10.0, 12.0]
 
 

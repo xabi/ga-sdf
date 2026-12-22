@@ -16,16 +16,21 @@ function run_aerospike_demo(; resolution::Float32 = 0.35f0,
     model  = build_aerospike_engine(sizing; resolution = resolution, verbose = true)
     verif  = verify_aerospike_engine(model; verbose = true)
 
-    @assert verif.fuel_spike_loop_to_plenum "CH4 central core → spike base → 24 ch → plenum blocked!"
-    @assert verif.channels_open_throat == verif.n_channels "Blocked spike cooling channel at throat!"
-    @assert verif.ox_cowl_loop_to_plenum    "LOX port → cowl lip → 48 ch → plenum blocked!"
+    @assert verif.throat_unpinched          "Sonic throat pinched upstream of Angelino lip!"
+    @assert verif.fuel_spike_loop_to_plenum "CH4 central core → spokes → split → base → plenum blocked!"
+    @assert verif.channels_open_throat == verif.n_channels "Blocked upper spike cooling channel at throat!"
+    @assert verif.lower_channels_open  == verif.n_lower_channels "Blocked lower spike cooling channel!"
+    @assert verif.return_risers_open   == 6 "Blocked CH4 return riser in structural ribs!"
+    @assert verif.ox_cowl_loop_to_plenum    "LOX port → downcomers → lip → $(verif.n_cowl_channels) ch → plenum blocked!"
     @assert verif.cowl_channels_open == verif.n_cowl_channels "Blocked LOX outer cowl cooling channel!"
     @assert verif.zero_lox_bypass           "LOX bypassed outer cowl jacket directly into Upper LOX Plenum!"
     @assert verif.fuel_reaches_chamber      "CH4 cannot reach toroidal chamber & throat!"
     @assert verif.ox_reaches_chamber        "LOX cannot reach toroidal chamber & throat!"
     @assert verif.zero_internal_cross_leak  "Internal LOX ↔ CH4 cross-leak detected!"
     @assert verif.zero_wall_burn_through    "Hot spike skin or cowl burn-through detected!"
-    @assert verif.zero_exterior_leak        "Outer pressure shell leak detected!"
+    @assert verif.zero_exterior_leak        "Outer pressure shell or pocket leak detected!"
+    @assert verif.zero_pocket_leak          "Coolant leaked into vented weight-saving core bays!"
+    @assert verif.pockets_depowderable      "Vented core bays have trapped LPBF powder!"
     @assert verif.no_bbox_clipping          "Aerospike clipped against domain bounding box!"
 
     # LPBF additive manufacturing DFM audit (inverted build: manifold flat on plate, spike tip UP!)

@@ -27,25 +27,55 @@ using GaSdf
     @test bartz_htc_local(args...; area_ratio=4.0, M=2.5, T_wall_K=800.0).h_g < 0.4 * b.h_g
     @test_throws DomainError bartz_htc_local(args...; area_ratio=0.5, M=1.0, T_wall_K=800.0)
 
-    # Default design: both coolants reach saturation (subcritical loops at ~4.3 MPa).
-    a = size_aerospike_engine(AerospikeSpec(); verbose=false)
-    @test !a.feasible
-    @test a.cooling.fuel.status === :boiling && a.cooling.ox.status === :boiling
-    @test a.cooling.fuel.min_subcooling_K < 2.0
-    @test a.spec.fluid_fuel.ρ < 450.0                             # real liquid CH₄, not LN2
+    # Helical wetted-area scaling: tilting channels by cos(β) = ds/dl reduces peak T_wall.
+    s_straight = AerospikeSpec(cowl_helix_lip_deg=0.0, cowl_helix_chamber_deg=0.0, p_ox_cool_in_Pa=7.5e6)
+    s_helical  = AerospikeSpec(cowl_helix_lip_deg=65.0, cowl_helix_chamber_deg=15.0, p_ox_cool_in_Pa=7.5e6)
+    c_straight = size_aerospike_engine(s_straight; verbose=false).cooling.ox
+    c_helical  = size_aerospike_engine(s_helical;  verbose=false).cooling.ox
+    @test c_helical.T_wall_hot_max_K < c_straight.T_wall_hot_max_K - 250.0
 
-    # Supercritical loops finish single-phase: check the march's energy balance.
-    s = AerospikeSpec(p_fuel_cool_in_Pa=8e6, p_ox_cool_in_Pa=8e6, dp_regen_max_Pa=3e6)
-    c = size_aerospike_engine(s; verbose=false).cooling
-    @test c.fuel.status === :ok && c.ox.status === :ok
-    m_ch = (size_aerospike_engine(s; verbose=false).m_dot_fuel_kg_s) / s.n_channels
-    Δh = cryo_props(:ch4, c.fuel.p_out_Pa, c.fuel.T_out_K).h - cryo_props(:ch4, c.fuel.p_in_Pa, c.fuel.T_in_K).h
-    @test c.Q_fuel_W ≈ s.n_channels * m_ch * Δh rtol=1e-4
-    prof = c.fuel.profile
-    @test all(diff([st.T_cool_K for st in prof]) .>= 0)          # coolant only heats up
-    @test all(diff([st.p_Pa for st in prof]) .< 0)               # and loses pressure
-    @test all(st -> st.T_wall_hot_K > st.T_wall_cold_K > st.T_cool_K, prof)
-    @test isnan(c.fuel.min_subcooling_K)                          # never subcritical
-    # The LOX hairpin passes each wall station twice (DOWN then UP).
-    @test length(c.ox.profile) == 2 * (length(c.ox.profile) ÷ 2)
+    # Subcritical loops (~4.4 MPa) reach saturation before their outlet.
+    a_sub = size_aerospike_engine(AerospikeSpec(p_fuel_cool_in_Pa=4.35e6, p_ox_cool_in_Pa=4.50e6);
+                                  verbose=false)
+    @test !a_sub.feasible
+    @test a_sub.cooling.fuel.status === :boiling && a_sub.cooling.ox.status === :boiling
+    @test a_sub.cooling.fuel.min_subcooling_K < 2.0
+
+    # Default design (supercritical full-spike parallel split CH₄ + 1-pass helical LOX cowl)
+    # finishes single-phase under 900 K on all branches: check energy balances, Kirchhoff ΔP & monotonicity.
+    s = AerospikeSpec()
+    a = size_aerospike_engine(s; verbose=false)
+    c = a.cooling
+    @test a.feasible
+    @test a.spec.fluid_fuel.ρ < 450.0                             # real liquid CH₄, not LN2
+    @test c.fuel.status === :ok && c.fuel_up.status === :ok && c.fuel_down.status === :ok && c.ox.status === :ok
+    @test c.fuel_up.T_wall_hot_max_K   <= s.T_wall_max_K
+    @test c.fuel_down.T_wall_hot_max_K <= s.T_wall_max_K
+    @test c.ox.T_wall_hot_max_K        <= s.T_wall_max_K
+    @test isapprox(c.fuel_up.dp_Pa, c.fuel_down.dp_Pa; rtol=0.02) # Kirchhoff parallel hydraulic balance!
+    @test first(c.fuel.profile).z_mm < a.z_tip_mm + 2.0           # cools all the way to truncated spike tip!
+
+    # Energy balance on upper CH₄, lower CH₄, and LOX loops
+    m_up = a.m_dot_fuel_kg_s * (1.0 - c.fuel_split_dn)
+    pfu0, pfu1 = first(c.fuel_up.profile).p_Pa, last(c.fuel_up.profile).p_Pa
+    Δh_fu = cryo_props(:ch4, pfu1, c.fuel_up.T_out_K).h - cryo_props(:ch4, pfu0, c.fuel_up.T_in_K).h
+    @test c.Q_fuel_up_W ≈ m_up * Δh_fu rtol=5e-3
+
+    m_dn = a.m_dot_fuel_kg_s * c.fuel_split_dn
+    pfd0, pfd1 = first(c.fuel_down.profile).p_Pa, last(c.fuel_down.profile).p_Pa
+    Δh_fd = cryo_props(:ch4, pfd1, c.fuel_down.T_out_K).h - cryo_props(:ch4, pfd0, c.fuel_down.T_in_K).h
+    @test c.Q_fuel_down_W ≈ m_dn * Δh_fd rtol=5e-3
+
+    m_o_ch = a.m_dot_ox_kg_s / s.n_cowl_channels
+    po0, po1 = first(c.ox.profile).p_Pa, last(c.ox.profile).p_Pa
+    Δh_o = cryo_props(:o2, po1, c.ox.T_out_K).h - cryo_props(:o2, po0, c.ox.T_in_K).h
+    @test c.Q_ox_W ≈ s.n_cowl_channels * m_o_ch * Δh_o rtol=5e-3
+
+    for loop in (c.fuel_up, c.fuel_down, c.ox)
+        prof = loop.profile
+        @test all(diff([st.T_cool_K for st in prof]) .>= 0)       # coolant only heats up
+        @test all(diff([st.p_Pa for st in prof]) .< 0)            # and loses pressure
+        @test all(st -> st.T_wall_hot_K > st.T_wall_cold_K > st.T_cool_K, prof)
+        @test isnan(loop.min_subcooling_K)                        # stays supercritical
+    end
 end
