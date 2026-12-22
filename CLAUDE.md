@@ -9,7 +9,7 @@ This file provides guidance to coding agents working in this repository.
 - **PicoGK-style Block-Sparse Voxel Kernel** (`src/sparse_grid.jl`, `src/lattice.jl`, `src/voxelizer.jl`, `src/mesh_export.jl`, `src/dfm.jl`) for low-RAM narrow-band booleans, Eikonal re-distanciation, morphology (`Offset`, `Shell`, `Fillet`), first-class `Lattice` rasterization, parallel sparse Marching Cubes → binary `.stl` / native multi-body `.3mf` (`export_3mf`, `weld_mesh`) / `.vtu`, and native LPBF overhang DFM auditing (`analyze_overhang`, `find_best_build_orientation`, `check_build_volume`, `export_overhang_vtk`)
 - **Physics Library** (`src/physics/`) for fluid properties, turbulent/curved-duct correlations, and compressible rocket flow (Bartz HTC, nozzle sizing)
 - **Coupled Engineering Models** (`src/models/`) — standalone, physics-driven components without abstract CEM pipeline layers:
-  - `compact_hx.jl` — Two-fluid TPMS compact heat exchanger (`Schwartz-D` / `Gyroid`) with smooth level-set hot/cold sealing
+  - `compact_hx.jl` — Two-fluid TPMS compact heat exchanger (`Schwartz-D` / `Gyroid`) with smooth level-set hot/cold sealing; `solve_compact_hx(spec; friction=:lbm)` sizes core friction with the periodic LBM (`compact_hx_feedback.jl`)
   - `swirl_injector.jl` — Bi-propellant coaxial swirl rocket injector head (stacked LOX/Fuel plenums, PGA rings, GA-rotated swirl slots, internal `Lattice` dome truss)
   - `regen_nozzle.jl` — Regeneratively-cooled Rao bell rocket nozzle with tapered helical wall channels and integral toroidal manifolds
   - `rocket_engine.jl` — Monolithic 10 kN Methalox rocket engine coupling the regen nozzle directly into the swirl injector's Fuel plenum (zero external transfer lines)

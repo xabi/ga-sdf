@@ -154,6 +154,24 @@ Inspect `result.verification` on `:topology_failed`. The statuses `:max_iteratio
 and `:infeasible` return no final model. The latter is limited to the search grid.
 Use `feedback=false` for a voxel-checked analytical baseline (`:analytical`).
 
+### Size the core friction with the periodic LBM
+
+The 1D friction law underestimates the gyroid core drop by ~3.6× at Re 35–105 and
+~8–11× at the 5 kW operating points (Re 1 424 / 4 030). By default the sizer warns
+about this (`audit_hx_friction`). To size with the LBM instead:
+
+```julia
+result = solve_compact_hx(spec; friction=:lbm)   # lbm_grid=32, lbm_warmup=16, lbm_periods=16
+result.friction_correction.hot.k                 # f_LBM / f_1D at the sized operating point
+```
+
+Each checked cell is simulated on both labyrinths (`hx_lbm_friction`, TRT +
+shear-improved Smagorinsky) at its own flow. The 1D core friction of each circuit is
+multiplied by the measured ratio and the search is repeated until the design is
+stable. Heat transfer keeps the 1D Nusselt correlation. With a 5 kPa budget per
+circuit, the 5 kW gyroid grows from 81.7 to 101.2 cm³ (R 17.3 → 20.1 mm) in four
+iterations (~2.5 min on CPU); the correlation design would actually run at ~9.9 kPa.
+
 ### Compare with a published water-to-water experiment
 
 Run `julia --project=. validation/dutkowski_2025/benchmark.jl` to reproduce

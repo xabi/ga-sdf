@@ -1,6 +1,6 @@
 # Frottement dans un gyroïde périodique
 
-Sur les six points réservés à 48³, l’erreur relative absolue moyenne par rapport au LBM passe de 73,10 % avec le modèle 1D à 3,08 % avec la loi géométrique. Un multiplicateur unique ajusté sur les mêmes données atteint 2,88 %. L’écart entre ces deux estimations est faible devant la sensibilité au maillage. Le dimensionneur conserve sa loi actuelle.
+Sur les six points réservés à 48³, l’erreur relative absolue moyenne par rapport au LBM passe de 73,10 % avec le modèle 1D à 3,08 % avec la loi géométrique. Un multiplicateur unique ajusté sur les mêmes données atteint 2,88 %. L’écart entre ces deux estimations est faible devant la sensibilité au maillage. Le dimensionneur conserve par défaut sa loi actuelle (`solve_compact_hx(spec; friction=:lbm)` la remplace par une LBM périodique au point de fonctionnement), et `audit_hx_friction` (émis en avertissement par `size_compact_hx` et `solve_compact_hx`) signale l’écart à cette loi dans son domaine, et l’absence de validation en dehors.
 
 ## Utilisation
 

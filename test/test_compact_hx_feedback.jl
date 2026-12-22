@@ -52,9 +52,10 @@ using GaSdf
     @test !only(short.history).checked.feasible
 
     # A grid too coarse to resolve the wall must not report success.
-    coarse = @test_logs (:warn, r"TPMS sheet may alias") solve_compact_hx(
+    coarse = @test_logs (:warn, r"1D friction law") (:warn, r"TPMS sheet may alias") solve_compact_hx(
         spec; resolution=1.5, samples_per_axis=64, verbose=false)
     @test coarse.status === :topology_failed && !coarse.converged
+    @test coarse.friction_audit.hot.status === :out_of_range
     @test coarse.sizing.feasible && !coarse.verification.leak_free
 
     # A binding Dh limit makes the search select and remeasure an interior pitch.

@@ -123,6 +123,29 @@ une grille `48³–64³` sur la cellule, un domaine de `2×2×2` périodes pour 
 l’indépendance à la taille du domaine, puis une comparaison à une CFD externe résolue
 en paroi et à une mesure expérimentale indépendante sur le cœur seul.
 
+## Dimensionner avec la LBM
+
+Depuis le 22 décembre 2026, `solve_compact_hx(spec; friction=:lbm)` remplace la loi de
+frottement 1D par la LBM périodique. À chaque itération, chaque labyrinthe de la cellule
+candidate est simulé à `32³` à son propre débit, et le facteur de frottement 1D du
+circuit est multiplié par le rapport mesuré `k = Δp_LBM / Δp_1D`. La recherche est
+relancée jusqu’à ce que le design, donc le point LBM, ne bouge plus. La chaleur garde la
+corrélation de Nusselt 1D, faute de convergence de la thermique LBM.
+
+| Budget par circuit | Mode | Cœur | `k` chaud / froid | Perte chaud / froid | Itérations |
+|---|---|---|---:|---:|---:|
+| 25 kPa | corrélation | R 17,3 mm, 81,7 cm³ | 1 / 1 | 1,12 / 1,09 kPa | 2 |
+| 25 kPa | LBM | R 17,3 mm, 81,7 cm³ | 10,9 / 8,5 | 9,93 / 7,59 kPa | 3 |
+| 5 kPa | corrélation | R 17,3 mm, 81,7 cm³ | 1 / 1 | 1,12 / 1,09 kPa | 2 |
+| 5 kPa | LBM | R 20,1 mm, 101,2 cm³ | 10,2 / 7,7 | 4,97 / 3,75 kPa | 4 |
+
+Avec 25 kPa, la perte de charge ne contraint pas le design : la géométrie ne change pas,
+seules les pertes affichées deviennent réalistes. Avec 5 kPa, la corrélation accepte un
+cœur qui fonctionnerait en réalité vers 9,9 kPa ; la LBM l’agrandit de 24 % pour tenir le
+budget. Comptez 1 à 3 minutes sur CPU, les simulations étant mises en cache par design.
+Les limites restent celles de la LBM périodique : `±6 %` en maillage à ces Reynolds,
+une seule période, ni raccords, ni extrémités, ni rugosité d’impression.
+
 ## Reproduire les résultats
 
 Depuis la racine du dépôt, ces commandes lancent respectivement la boucle

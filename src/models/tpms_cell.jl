@@ -65,3 +65,21 @@ function measure_tpms_cell(tpms::Symbol; L_cell_mm::Real, wall_t_mm::Real,
        a_mid_m2_m3=mid_area * scale, a_hot_m2_m3=hot_area * scale,
        a_cold_m2_m3=cold_area * scale)
 end
+
+"""
+    tpms_cell_mask(tpms; L_cell_mm, wall_t_mm, n, side=:cold) → BitArray{3}
+
+Voxel mask (`n³`, cell centres) of one labyrinth of a periodic TPMS cell:
+`side=:hot` selects `ψ ≥ τ`, `side=:cold` selects `ψ ≤ -τ`. The wall is always
+excluded, even on grids coarser than the sheet. Used as the fluid domain of the
+periodic LBM (`lbm_mean_flow`).
+"""
+function tpms_cell_mask(tpms::Symbol; L_cell_mm::Real, wall_t_mm::Real, n::Int, side::Symbol=:cold)
+    tpms in (:schwartz_d, :gyroid) || throw(ArgumentError("unknown TPMS: $tpms"))
+    side in (:hot, :cold) || throw(ArgumentError("side must be :hot or :cold (got :$side)"))
+    n >= 8 && L_cell_mm > 0 && wall_t_mm > 0 || throw(ArgumentError("invalid cell geometry"))
+    (; k, tau, is_sd) = _tpms_cell_parameters(tpms, L_cell_mm, wall_t_mm)
+    axis = Float32[L_cell_mm * ((i + 0.5) / n - 0.5) for i in 0:n-1]
+    sgn = side === :hot ? 1f0 : -1f0
+    BitArray(sgn * _tpms_scalar(Vec3(x, y, z), k, is_sd) >= tau for x in axis, y in axis, z in axis)
+end

@@ -173,11 +173,17 @@ function _tpms_constants(tpms::Symbol)
 end
 
 # The two periodic passages are symmetric. Areas are per total cell volume [m²/m³].
+# `k_hot`/`k_cold` multiply the 1D core friction factor (1 = correlation; set from
+# the periodic LBM by `solve_compact_hx(...; friction=:lbm)`).
 struct _HXCell
     porosity::Float64
     mid::Float64
     wet::Float64
+    k_hot::Float64
+    k_cold::Float64
 end
+_HXCell(porosity, mid, wet) = _HXCell(porosity, mid, wet, 1.0, 1.0)
+_with_friction(c::_HXCell, k_hot, k_cold) = _HXCell(c.porosity, c.mid, c.wet, k_hot, k_cold)
 
 function _analytical_hx_cell(spec, L_cell_mm)
     a = _tpms_constants(spec.tpms).C_a / (L_cell_mm * 1e-3)
@@ -199,11 +205,76 @@ end
 # Common physics for the cylindrical design search and fixed-core comparisons.
 _hx_diameter_m(cell::_HXCell) = 4.0 * cell.porosity / cell.wet
 
-function _hx_pressure_losses(tc, Re, L_path, Dh_m, ρ, v; v_header=v)
-    f = 48.0 / Re + tc.C_f * Re^(-0.18)
+_hx_friction_1d(tc, Re) = 48.0 / Re + tc.C_f * Re^(-0.18)
+
+function _hx_pressure_losses(tc, Re, L_path, Dh_m, ρ, v; v_header=v, k=1.0)
+    f = k * _hx_friction_1d(tc, Re)
     core = darcy_pressure_drop(f, L_path, Dh_m, ρ, v)
     header = 2.5 * 0.5 * ρ * v_header^2
     (; core, header)
+end
+
+# ── Validity of the 1D core friction law against the periodic LBM study ──
+# (validation/lbm/friction.md, docs/validation_hx.md). The sizer keeps its 1D law;
+# this audit only reports how far that law can be trusted for a given design.
+const _HX_LBM_RE_RANGE    = (35.0, 105.0)
+const _HX_LBM_RATIO_RANGE = (0.025, 0.15)
+
+function _hx_friction_check(tpms::Symbol, Re::Real, wall_ratio::Real)
+    f_1d = _hx_friction_1d(_tpms_constants(tpms), Re)
+    tpms === :gyroid || return (; status=:no_data, covered=false, Re, f_1d, f_lbm=missing)
+    if _HX_LBM_RE_RANGE[1] <= Re <= _HX_LBM_RE_RANGE[2] &&
+       _HX_LBM_RATIO_RANGE[1] <= wall_ratio <= _HX_LBM_RATIO_RANGE[2]
+        return (; status=:lbm_fit, covered=true, Re, f_1d, f_lbm=gyroid_lbm_friction(Re, wall_ratio))
+    end
+    (; status=:out_of_range, covered=false, Re, f_1d, f_lbm=missing)
+end
+
+"""
+    audit_hx_friction(s::CompactHXSizing) → NamedTuple
+
+Compare the 1D core friction law used by the sizer with the periodic LBM study.
+For each circuit (`hot`, `cold`): `status` is `:lbm_fit` (gyroid inside the fit,
+`35 ≤ Re ≤ 105`, `0.025 ≤ wall_t/L_cell ≤ 0.15`), `:out_of_range` or `:no_data`
+(Schwartz-D). When covered, `dp_lbm_Pa` rescales the core part of the 1D drop by
+`f_lbm / f_1d` (the header loss `1.25 ρ v²` is kept) and `within_budget` compares
+it to `dp_max`. Fittings, ends and print roughness remain outside both estimates.
+The sizing itself is not modified.
+"""
+function audit_hx_friction(s::CompactHXSizing)
+    p = s.spec
+    ratio = p.wall_t_mm / s.L_cell_mm
+    function side(fl, Re, v, dp, dp_max)
+        c = _hx_friction_check(p.tpms, Re, ratio)
+        header = 1.25 * fl.ρ * v^2
+        dp_lbm = c.covered ? header + (dp - header) * c.f_lbm / c.f_1d : missing
+        (; c..., dp_1d_Pa=dp, dp_lbm_Pa=dp_lbm, dp_max_Pa=dp_max,
+           within_budget = c.covered ? dp_lbm <= dp_max : missing)
+    end
+    hot  = side(p.fluid_hot,  s.Re_hot,  s.v_hot_m_s,  s.dp_hot_Pa,  p.dp_max_hot_Pa)
+    cold = side(p.fluid_cold, s.Re_cold, s.v_cold_m_s, s.dp_cold_Pa, p.dp_max_cold_Pa)
+    (; hot, cold, wall_ratio=ratio, covered=hot.covered && cold.covered)
+end
+
+function _warn_hx_friction(s::CompactHXSizing, audit=audit_hx_friction(s))
+    lines = String[]
+    for (name, a) in (("hot", audit.hot), ("cold", audit.cold))
+        if a.status === :lbm_fit
+            push!(lines, @sprintf("%s: the 1D law underestimates the LBM core friction ×%.2f at Re=%.0f → ΔP ≈ %.0f Pa instead of %.0f Pa (budget %.0f Pa%s)",
+                                  name, a.f_lbm / a.f_1d, a.Re, a.dp_lbm_Pa, a.dp_1d_Pa, a.dp_max_Pa,
+                                  a.within_budget ? "" : ", EXCEEDED"))
+        elseif a.status === :out_of_range
+            push!(lines, @sprintf("%s: ΔP = %.0f Pa is not validated at Re=%.0f, t/L=%.3f (LBM fit covers Re %.0f–%.0f, t/L %.3f–%.2f). The periodic LBM of the 5 kW gyroid found a core ΔP about 8× the 1D value (docs/validation_hx.md)",
+                                  name, a.dp_1d_Pa, a.Re, audit.wall_ratio, _HX_LBM_RE_RANGE...,
+                                  _HX_LBM_RATIO_RANGE...))
+        else
+            push!(lines, @sprintf("%s: ΔP = %.0f Pa is not validated: no LBM friction data for %s",
+                                  name, a.dp_1d_Pa, s.spec.tpms))
+        end
+    end
+    @warn "Compact HX pressure drop from the 1D friction law\n  " * join(lines, "\n  ") *
+          "\n  Size with solve_compact_hx(spec; friction=:lbm) to use the periodic LBM friction."
+    audit
 end
 
 function _hx_performance(spec::CompactHXSpec, cell::_HXCell, area_m2, active_m,
@@ -214,16 +285,16 @@ function _hx_performance(spec::CompactHXSpec, cell::_HXCell, area_m2, active_m,
     A_heat_m2 = cell.mid * area_m2 * active_m
 
     # Fluid-side convection + pressure drop (TPMS Nu & Ergun/Darcy friction)
-    function side_perf(fl::FluidProps, m_dot::Float64, L_path::Float64)
+    function side_perf(fl::FluidProps, m_dot::Float64, L_path::Float64, k::Float64)
         v  = m_dot / (fl.ρ * eps_f * area_m2)
         Re = max(reynolds(fl.ρ, v, Dh_m, fl.μ), 1.0)
         h = _hx_htc(tc, fl, Re, Dh_m)
-        losses = _hx_pressure_losses(tc, Re, L_path, Dh_m, fl.ρ, v)
+        losses = _hx_pressure_losses(tc, Re, L_path, Dh_m, fl.ρ, v; k)
         (v=v, Re=Re, h=h, dp=losses.core + losses.header)
     end
 
-    hot  = side_perf(spec.fluid_hot,  spec.m_dot_hot_kg_s,  hot_length_m)
-    cold = side_perf(spec.fluid_cold, spec.m_dot_cold_kg_s, cold_length_m)
+    hot  = side_perf(spec.fluid_hot,  spec.m_dot_hot_kg_s,  hot_length_m,  cell.k_hot)
+    cold = side_perf(spec.fluid_cold, spec.m_dot_cold_kg_s, cold_length_m, cell.k_cold)
 
     U = _hx_overall_U(spec, cell, hot.h, cold.h)
     duty = _hx_thermal_duty(spec, U, A_heat_m2)
@@ -311,12 +382,14 @@ end
 
 Coupled thermo-hydraulic sizing solver: searches `(L_cell, R_core, L_core)` to
 find the minimum-volume manufacturable TPMS core meeting `Q ≥ Q_target_W` and
-both pressure-drop budgets `ΔP ≤ dp_max`.
+both pressure-drop budgets `ΔP ≤ dp_max`. Warns how far the 1D pressure drops can
+be trusted against the periodic LBM study (see `audit_hx_friction`).
 """
 function size_compact_hx(spec::CompactHXSpec; verbose::Bool = true)
     sol = _search_compact_hx(spec, L -> _analytical_hx_cell(spec, L))
     sol === nothing && error("size_compact_hx: no valid geometry within [R_min, R_max] / [cell_min, cell_max]")
     verbose && println(sol)
+    _warn_hx_friction(sol)
     sol
 end
 
