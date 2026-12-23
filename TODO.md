@@ -6,7 +6,7 @@
 - [x] **Dimensionnement hydraulique par LBM.** Utiliser les pertes de charge simulées dans les deux circuits pour redimensionner le cœur (`friction=:lbm`).
 - [x] **Boucle thermo-hydraulique.** Coupler convection et pertes de charge dans [`solve_compact_hx`](src/models/compact_hx_feedback.jl) avec `thermal=:periodic`, puis vérifier la continuité et la séparation des circuits.
 - [x] **Comparaison expérimentale.** Comparer les prédictions aux [mesures de Dutkowski et al.](validation/dutkowski_2025/README.md) à géométrie imposée, sans ajuster les coefficients.
-- [ ] **Convergence thermique en maillage.** Poursuivre le raffinement à géométrie fixe avec `check_compact_hx_grid`. La puissance du candidat de 141,0 cm³ varie encore de +8,5 % entre 32³ et 40³.
+- [ ] **Convergence thermique en maillage.** Sur le cœur de 141,0 cm³, le calcul sur champ moyen varie de +8,5 % entre 32³ et 40³. Le [calcul instationnaire](validation/lbm/unsteady/README.md) varie de +15,8 % entre 48³ et 64³ puis de +8,6 % entre 64³ et 80³. Poursuivre au-delà de 80³ à géométrie fixe pour vérifier le seuil de 5 %.
 - [ ] **Validation indépendante des pertes de charge.** Comparer la simulation à des mesures sur le cœur seul pour isoler les pertes des raccords et des collecteurs.
 - [ ] **Recherche du volume minimal.** Comparer plusieurs points de départ et retenir le plus petit candidat vérifié sous les mêmes contraintes. Deux recherches à 32³ ont trouvé 141,0 et 129,9 cm³.
 
@@ -37,7 +37,9 @@
 - [ ] **Conduction 3D / effet d’ailette & détérioration supercritique sur l’aérospike** : ajouter une correction de propriété de film supercritique `(ρ_w/ρ_b)` (Jackson-Hall) et vérifier la conduction 2D/3D dans la paroi entre canaux et sur les `~4 mm` de pointe de lèvre sonique.
 - [ ] **CH₄ réel dans `regen_nozzle` / `rocket_engine`** : ils utilisent encore `fluid(:ln2)` (azote liquide) comme substitut.
 - [x] **Validation CFD externe (OpenFOAM `v2406`)** : scripts reproductibles + Docker dans [`validation/openfoam/`](validation/openfoam/README.md) — aérospike supersonique 2D axisymétrique (`rhoCentralFoam`, `k-ω SST` : détection et validation du correctif de lèvre inclinée Angelino, `F = 8 850 N` / `Isp = 286,1 s` à altitude nominale, auto-adaptation niveau mer) + gyroïde 5 kW body-fitted (`snappyHexMesh` + `simpleFoam` : accord laminaire `1–3 %` à `Re = 105`, pertes turbulentes `3,6–5,9 kPa`)
-- [ ] **CFD immergée 100 % Julia + GPU (`WaterLily.jl` BDIM)** : prototype isolé dans `validation/waterlily/` (hors `Project.toml` principal) pour passer directement nos SDF (`sdf_gyroid`, rouet tournant `sdf(x, t)` de la pompe centrifuge, injecteur swirl) en ordre 2 sans escalier ni `cyclicAMI` (idéal sur GPU Colab à `128³–256³`)
+- [x] **Prototype hydraulique WaterLily sur CPU.** [Comparer les deux circuits du gyroïde à 48³](validation/waterlily/README.md) à la LBM. Écarts sur les pertes de charge de −7,0 % côté chaud et +1,1 % côté froid.
+- [x] **WaterLily à 80³ sur RX 6400.** [Comparer les pertes à la LBM](validation/waterlily/results/comparison_80.csv) sur les deux circuits et chronométrer le démarrage sur CPU et GPU.
+- [ ] **CFD immergée avec WaterLily.** Comparer les pertes à 64³, étudier l’écart côté chaud et tester le couplage thermique. Étudier ensuite les SDF du rouet tournant et de l’injecteur swirl sur GPU Colab à 128³–256³.
 - [ ] **Validation FEA externe (CalculiX)** : couplage thermo-mécanique sur les géométries `.stl`/`.vtu` exportées (contraintes pression + gradients thermiques sur la tuyère / l’aérospike)
 
 ## Workflow & Qualité

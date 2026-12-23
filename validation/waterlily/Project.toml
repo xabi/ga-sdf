@@ -1,0 +1,11 @@
+[deps]
+GaSdf = "00754fff-64be-4ca6-8037-da085f949a5c"
+StaticArrays = "90137ffa-7385-5640-81b9-e52037218182"
+WaterLily = "ed894a53-35f9-47f1-b17f-85db9237eebd"
+
+[sources]
+GaSdf = {path = "../.."}
+
+[compat]
+julia = "1.11"
+WaterLily = "~1.13.0"

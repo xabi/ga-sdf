@@ -36,3 +36,53 @@ using GaSdf
     # Every iteration records the friction multipliers it used and measured.
     @test all(h -> hasproperty(h, :lbm), r.history)
 end
+
+@testset "Compact HX periodic convection feedback" begin
+    # Fixed pitch and radius isolate the effect of convection on the active length.
+    spec = CompactHXSpec(tpms=:gyroid, wall_t_mm=1.2, R_min_mm=26.0, R_max_mm=26.0,
+                         cell_max_mm=8.0)
+    opts = (; thermal=:periodic, lbm_grid=16, lbm_warmup=16, lbm_periods=16,
+             samples_per_axis=48, verbose=false)
+    r = solve_compact_hx(spec; opts...)
+    @test r.converged
+    if r.converged
+        s, t = r.sizing, r.thermal_correction
+        @test s.L_core_mm > r.analytical.L_core_mm
+        @test first(r.history).checked.Q_W < spec.Q_target_W <= s.Q_W
+        @test s.dp_hot_Pa <= spec.dp_max_hot_Pa && s.dp_cold_Pa <= spec.dp_max_cold_Pa
+        @test s.h_hot_W_m2K ≈ t.hot.h_W_m2K
+        @test s.h_cold_W_m2K ≈ t.cold.h_W_m2K
+        @test all(x -> x.converged && x.energy_error < 1e-6, t)
+        @test s.Q_W ≈ spec.m_dot_hot_kg_s * spec.fluid_hot.cp * (spec.T_hot_in_K-s.T_hot_out_K)
+        @test s.Q_W ≈ spec.m_dot_cold_kg_s * spec.fluid_cold.cp * (s.T_cold_out_K-spec.T_cold_in_K)
+        @test s == r.model.sizing && r.verification.leak_free
+        @test_throws ArgumentError check_compact_hx_grid(r; n=16)
+    end
+    failed = solve_compact_hx(spec; opts..., heat_max_iters=1)
+    @test failed.status === :heat_unconverged
+    @test !failed.converged && failed.sizing === failed.model === nothing
+    @test ismissing(failed.thermal_correction.hot.h_W_m2K)
+    @test only(failed.history).checked === nothing
+    short = solve_compact_hx(spec; opts..., lbm_warmup=1, lbm_periods=2, thermal=:correlation,
+                             friction=:lbm, tolerance=100.0)
+    @test short.status === :flow_unsettled
+    @test !short.converged && short.model === short.sizing === nothing
+    @test !short.friction_correction.hot.settled || !short.friction_correction.cold.settled
+    @test_throws ArgumentError solve_compact_hx(spec; thermal=:unknown)
+    @test_throws ArgumentError solve_compact_hx(spec; thermal=:periodic, friction=:correlation)
+    @test_throws ArgumentError solve_compact_hx(spec; thermal=:periodic, feedback=false)
+    @test_throws ArgumentError solve_compact_hx(spec; wall_model=:kader)
+    @test_throws ArgumentError solve_compact_hx(spec; thermal=:periodic, Pr_t=0)
+end
+
+@testset "Periodic corrections stay local to each pitch" begin
+    initial = (1.0, 1.0, 1.0, 1.0)
+    a = (10.0, 8.0, 0.4, 0.5)
+    b = (8.0, 6.0, 0.6, 0.75)
+    points = Dict(8.0 => [(18.0, a), (22.0, b)])
+    estimate(L, R) = GaSdf._hx_transport_estimate(points, L, R, initial)
+    @test estimate(8.0, 20.0) == (9.0, 7.0, 0.5, 0.625)
+    @test estimate(8.0, 17.0) == estimate(8.0, 18.0) == a
+    @test estimate(8.0, 22.0) == estimate(8.0, 24.0) == b
+    @test estimate(9.0, 20.0) == initial
+end

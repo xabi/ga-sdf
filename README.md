@@ -119,7 +119,7 @@ m = measure_tpms_cell(s; samples_per_axis=256)
 Each fluid fraction uses the full cell volume as its denominator. Compare the
 sizing area with the mid-surface. The hot and cold wetted faces are measured
 separately in m²/m³. This geometric check excludes seals, manifolds and shell
-and leaves the thermal and hydraulic predictions unchanged.
+and leaves the thermal and hydraulic predictions unchanged when used on its own.
 
 ### Resize the exchanger using geometric feedback
 
@@ -168,9 +168,41 @@ result.friction_correction.hot.k                 # f_LBM / f_1D at the sized ope
 Each checked cell is simulated on both labyrinths (`hx_lbm_friction`, TRT +
 shear-improved Smagorinsky) at its own flow. The 1D core friction of each circuit is
 multiplied by the measured ratio and the search is repeated until the design is
-stable. Heat transfer keeps the 1D Nusselt correlation. With a 5 kPa budget per
+stable. Heat transfer defaults to the 1D Nusselt correlation. With a 5 kPa budget per
 circuit, the 5 kW gyroid grows from 81.7 to 101.2 cm³ (R 17.3 → 20.1 mm) in four
-iterations (~2.5 min on CPU); the correlation design would actually run at ~9.9 kPa.
+iterations (~2.5 min on CPU); the periodic model predicts ~9.9 kPa for the correlation design.
+
+### Resize for both heat transfer and pressure loss
+
+```julia
+spec = CompactHXSpec(tpms=:gyroid, wall_t_mm=1.2, Q_target_W=5000.0)
+r = solve_compact_hx(spec; thermal=:periodic)
+if r.converged
+    @show r.sizing r.thermal_correction
+    check = check_compact_hx_grid(r; n=40)
+    @show check.status check.changes
+else
+    @show r.status
+end
+```
+
+Run `julia -t 6 --project=. examples/demo_compact_hx_feedback.jl --periodic --refine`
+for a shorter 20³ sizing run and a fixed-geometry 24³ check. Omit `--refine` to skip
+the second grid. Expect several minutes of CPU time.
+
+The periodic thermal mode enables LBM friction and solves TVD heat transport
+on each circuit's own mean flow. The default uses molecular diffusion. To study
+model sensitivity, pass `wall_model=:kader` or `Pr_t=0.85`. Wall conduction and
+counterflow effectiveness still use the global model. The search interpolates
+local corrections between sampled radii for each pitch and checks the chosen
+geometry directly. A change of core length alone reuses the cell solution.
+
+`:flow_unsettled` and `:heat_unconverged` stop the solve without an accepted
+design. Inspect `r.history[end].lbm` for drift, flow error and thermal residuals.
+`:converged` applies to the sizing grid only. The optional finer grid compares
+duty and both pressure drops against the original values and constraints.
+Its default 5% threshold is a sensitivity criterion. For the comparison with
+published measurements, run `julia -t 3 --project=. validation/dutkowski_2025/periodic.jl`.
 
 ### Compare with a published water-to-water experiment
 
@@ -282,7 +314,7 @@ src/GaSdf.jl                     ← Package entry point (~2–3 s warm load, pu
 
 This is a **hobbyist sandbox and work-in-progress playground** built for curiosity and fun — **definitely not** flight-qualified aerospace hardware or a drop-in CAD replacement:
 
-- **1D textbook correlations only**: Thermal, hydraulic, compressible-flow, and Euler turbomachinery sizing relies on simplified steady-state correlations (`Bartz`, `Gnielinski × Dean`, `Wiesner`, `Lamé`), with no coupled 3D CFD or thermo-mechanical FEA.
+- **Model scope**: Thermal, hydraulic, compressible-flow, and Euler turbomachinery sizing relies on simplified steady-state correlations (`Bartz`, `Gnielinski × Dean`, `Wiesner`, `Lamé`), with no whole-device CFD or thermo-mechanical FEA. The compact exchanger can use periodic 3D flow and convection for its core.
 - **Cryogen properties**: the aerospike cooling march uses real CH₄ / O₂ properties (`cryo_props`, CoolProp tables in `src/physics/data/`) with supercritical full-spike split-flow CH₄ + 1-pass helical LOX loops (`6.8 / 6.8 MPa`, `881 / 885 K` CH₄ UP/DN, `856 K` LOX; 1D bulk-property Gnielinski without supercritical near-wall deterioration or 2D fin conduction). `regen_nozzle` and `rocket_engine` still use a constant-property proxy (`FLUIDS[:ln2]`, liquid nitrogen) for methane.
 - **Toy manufacturing clearances**: Pump rotor-stator running clearances default to `1.0 mm` to keep voxel resolution fast (real CNC-finished cryogenic pumps run `~0.15–0.30 mm`); machining stock on mating flanges, bearings, dynamic shaft seals, fasteners, and instrumentation bosses are omitted or simplified.
 - **Visualization vs. real fabrication**: The full `PropulsionAssembly` puts everything on one shared grid for fun and to test end-to-end PGA port routing; in the real world, the thrust chamber, impellers, volute casings, and commercial brushless motors are made separately and bolted together.

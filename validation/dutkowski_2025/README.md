@@ -58,3 +58,26 @@ Le rapport des vitesses raccord/cœur vaut 26,5. À coefficient égal, la contri
 **Contrôle de la longueur.** En combinant les pressions de la figure 7 et les coefficients de la figure 8, on peut inverser l’équation 8 avec la vitesse circulaire, `L = 2 Δp d_h / (f ρ w²)`. On trouve environ 0,60 m aux quatre débits. Le corps mesure 0,20 m. L’article définit L comme la distance parcourue entre les prises de pression et ne la chiffre pas. Comme f dérive de Δp, ce contrôle vérifie la cohérence des conventions sans fournir une mesure indépendante de L. Les chiffres seuls contraignent le produit `L × w²`. Aucune longueur déduite ne remplace la longueur du modèle.
 
 Avant de recalibrer le frottement, il faudrait obtenir la section et la température effectivement utilisées pour les Re, la longueur de l’équation 8 et le détail des passages entre les prises. Une mesure de pression sur le cœur seul permettrait d’isoler la contribution des extrémités. Le biais de +66,2 % sur U à Re imposés ne mesure pas l’erreur à débit égal.
+
+## Comparaison indépendante du modèle périodique
+
+Depuis la racine, `julia -t 3 --project=. validation/dutkowski_2025/periodic.jl`
+reproduit [les résultats archivés](periodic.csv) dans `output/dutkowski_2025/periodic.csv`.
+La géométrie et les propriétés reprennent les hypothèses ci-dessus. La simulation
+utilise une cellule 24³, une vitesse de réseau de 0,014, 12 périodes de mise en
+régime et 16 de mesure. Chaque débit donne un champ de vitesse TRT et une résolution
+thermique TVD avec diffusivité moléculaire. Les six champs servent aux huit couples
+de débits. Aucun coefficient n’est ajusté aux figures de l’article.
+
+| Froid (kg/h) | Q lue (W) | Q périodique à 8 et 25 kg/h chauds (W) | Δp lue (Pa) | Δp cœur seul (Pa) |
+|---:|---:|---:|---:|---:|
+| 7,94 | 256–327 | 224 et 289 | 316 | 0,58 |
+| 10,97 | 286–396 | 254 et 355 | 485 | 0,90 |
+| 18,87 | 316–473 | 288 et 460 | 1 126 | 1,88 |
+| 23,02 | 328–499 | 297 et 493 | 1 592 | 2,44 |
+
+Les calculs aux bornes du débit chaud se rapprochent des extrêmes observés
+par rapport au modèle 1D. Les débits chauds individuels restent inconnus.
+Les pressions entre prises et celles du cœur périodique restent très éloignées.
+Ce rapprochement thermique ne valide donc ni les pertes de charge ni le cas
+de 5 kW, qui fonctionne à des Reynolds beaucoup plus élevés.

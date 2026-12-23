@@ -2,7 +2,9 @@
 
 Point d’étape du 22 décembre 2026
 
-**On garde le cœur de 34,5 mm de diamètre et 87,4 mm de longueur comme candidat.**
+**Le cœur de 34,5 mm de diamètre et 87,4 mm de longueur reste le cas de référence 1D.**
+La [boucle thermo-hydraulique](#redimensionnement-thermo-hydraulique) permet maintenant
+de chercher une autre géométrie à partir des écoulements simulés.
 Le dimensionneur prévoit 5 033 W, soit seulement 33 W de marge. Avec le schéma
 convectif **van Leer TVD d’ordre 2** (`scheme=:tvd`, diffusion moléculaire seule),
 la puissance estimée évolue de `2 839 → 3 285 → 3 596 W` entre `24³`, `32³` et `40³`
@@ -30,7 +32,7 @@ laisse une marge confortable mais reste à vérifier sur l’échangeur complet.
    volume ouvert à chaque fluide et les surfaces de la paroi sur une période.
    Avec `solve_compact_hx`, ces mesures alimentent une nouvelle recherche de
    dimensions. On vérifie ensuite que les deux chemins sont ouverts et séparés
-   dans la géométrie discrétisée. C’est la boucle de rétroaction disponible.
+   dans la géométrie discrétisée. Cette première boucle utilise encore les corrélations 1D.
 2. **On a confronté les calculs à une expérience publiée.** Le gyroïde de
    [Dutkowski et al.](https://doi.org/10.3390/en18154134) a un pas de 20 mm et
    une paroi minimale de 0,5 mm. On retrouve sa surface CAO à 0,06 % près.
@@ -45,7 +47,7 @@ laisse une marge confortable mais reste à vérifier sur l’échangeur complet.
    à Re 35–105. Le cas de 5 kW se situe très au-delà de cette plage.
 4. **On a simulé les deux débits de fonctionnement puis le transport de chaleur.**
    Les résultats ci-dessous permettent d’évaluer la sensibilité du calcul.
-   Les lois de pression et de convection du dimensionneur restent inchangées.
+   Ce premier diagnostic conserve la géométrie du dimensionneur 1D.
 
 ## Même pièce, trois grilles
 
@@ -129,8 +131,8 @@ Depuis le 22 décembre 2026, `solve_compact_hx(spec; friction=:lbm)` remplace la
 frottement 1D par la LBM périodique. À chaque itération, chaque labyrinthe de la cellule
 candidate est simulé à `32³` à son propre débit, et le facteur de frottement 1D du
 circuit est multiplié par le rapport mesuré `k = Δp_LBM / Δp_1D`. La recherche est
-relancée jusqu’à ce que le design, donc le point LBM, ne bouge plus. La chaleur garde la
-corrélation de Nusselt 1D, faute de convergence de la thermique LBM.
+relancée jusqu’à ce que le design, donc le point LBM, ne bouge plus. Ce mode conserve la
+corrélation de Nusselt 1D par défaut.
 
 | Budget par circuit | Mode | Cœur | `k` chaud / froid | Perte chaud / froid | Itérations |
 |---|---|---|---:|---:|---:|
@@ -140,11 +142,146 @@ corrélation de Nusselt 1D, faute de convergence de la thermique LBM.
 | 5 kPa | LBM | R 20,1 mm, 101,2 cm³ | 10,2 / 7,7 | 4,97 / 3,75 kPa | 4 |
 
 Avec 25 kPa, la perte de charge ne contraint pas le design : la géométrie ne change pas,
-seules les pertes affichées deviennent réalistes. Avec 5 kPa, la corrélation accepte un
-cœur qui fonctionnerait en réalité vers 9,9 kPa ; la LBM l’agrandit de 24 % pour tenir le
+la simulation modifie les pertes prédites. Avec 5 kPa, la corrélation accepte un
+cœur pour lequel la LBM prédit environ 9,9 kPa ; la LBM l’agrandit de 24 % pour tenir le
 budget. Comptez 1 à 3 minutes sur CPU, les simulations étant mises en cache par design.
 Les limites restent celles de la LBM périodique : `±6 %` en maillage à ces Reynolds,
 une seule période, ni raccords, ni extrémités, ni rugosité d’impression.
+
+## Redimensionnement thermo-hydraulique
+
+Avec `thermal=:periodic`, les pertes de charge et la convection de chaque
+circuit proviennent du même champ de vitesse. Le solveur mesure la surface
+mouillée sur la cellule, puis calcule les deux coefficients de convection
+sur leurs labyrinthes respectifs. La résistance de la paroi et la relation
+efficacité–NTU restent celles du modèle global à contre-courant. Les
+collecteurs gardent une perte forfaitaire.
+
+La recherche utilise les rapports entre valeurs périodiques et corrélations
+1D. À pas fixé, elle interpole ces rapports entre les rayons déjà simulés.
+Elle recalcule chaque nouveau couple (pas, rayon) avant de le retenir.
+Changer uniquement la longueur réutilise les mêmes champs moyens via leurs
+coefficients enregistrés. La nouvelle longueur modifie la surface active et
+les pertes totales. La construction 3D et le contrôle de connectivité suivent
+la convergence du dimensionnement.
+
+### Cas de 5 kW avec les réglages par défaut
+
+```julia
+using GaSdf
+spec = CompactHXSpec(tpms=:gyroid, wall_t_mm=1.2)
+r = solve_compact_hx(spec; thermal=:periodic)
+if r.converged
+    @show r.sizing
+    audit = check_compact_hx_grid(r; n=40)
+    @show audit.status audit.changes
+end
+```
+
+La grille de dimensionnement est de 32³ par cellule, avec une vitesse de
+réseau de 0,009 et 16 périodes de mise en régime suivies de 16 de mesure.
+Les deux circuits ont chacun un budget de 25 kPa. Le pas retenu vaut 8 mm.
+
+| Itération | Volume (cm³) | Puissance vérifiée (W) | Δp chaud (Pa) | Δp froid (Pa) |
+|---:|---:|---:|---:|---:|
+| 1 | 58,4 | 2 418 | 15 798 | 11 784 |
+| 2 | 194,3 | 6 883 | 4 113 | 3 342 |
+| 3 | 141,0 | 5 022 | 3 743 | 2 896 |
+| 4 | 141,0 | 5 022 | 3 743 | 2 896 |
+
+Le candidat final (rayon 22,2 mm, longueur 91,088 mm) passe le contrôle
+voxel à 0,6 mm. Les résidus thermiques sont inférieurs à 10⁻⁶ et la dérive
+de pression vaut 1,65 % côté chaud et 3,34 % côté froid. La quatrième
+itération réutilise la simulation précédente. Son résidu nul indique
+que la recherche retrouve la même pièce.
+
+À géométrie fixe, le contrôle à 40³ donne **5 448 W** (+8,5 %), **3 605 Pa**
+côté chaud (−3,7 %) et **2 768 Pa** côté froid (−4,4 %). Les deux écoulements
+passent les contrôles temporels. La variation de puissance de 426 W dépasse
+la marge initiale de 22 W et le seuil de sensibilité de 5 %.
+
+La recherche reste locale. Lors d’un essai sans interpolation entre rayons,
+la même simulation à 32³ a aussi accepté un cœur de 129,9 cm³ (rayon
+19,8857 mm, longueur 104,5497 mm, 5 026 W, 6 714 et 5 340 Pa). Le résultat
+de 141,0 cm³ ne constitue donc pas un minimum global.
+
+### Sensibilité à la durée de mesure sur le cœur de 141 cm³
+
+Avec [16 périodes de mise en régime et 16 de mesure](../validation/lbm/hx5kw_results/feedback_141cm3_grids.csv),
+la puissance calculée sur le champ moyen atteint 5 486 W à 48³ puis
+5 302 W à 64³. À 64³, passer à 32 périodes de mise en régime et 64 de
+mesure sur **les deux circuits**
+ramène la puissance à **4 592 W**. La baisse de 710 W suffit à inverser la
+conclusion sur la cible de 5 kW. Ces deux essais changent à la fois le début
+et la durée de la mesure.
+
+Les pertes de charge passent de 3,31 à 3,22 kPa côté chaud et de 2,53 à
+2,46 kPa côté froid. Les contrôles hydrauliques ne suffisent donc pas à
+établir la stabilité de la prédiction thermique. Sur les mêmes 64 périodes,
+le [calcul instationnaire à 64³](../validation/lbm/unsteady/README.md)
+donne **8 337 W** en conservant les fluctuations de vitesse. Cette méthode
+expérimentale reste séparée du dimensionnement par défaut.
+
+### Raffinement du calcul instationnaire
+
+À protocole identique, la puissance passe de 7 198 W à 48³ à 8 337 W à 64³
+puis à **9 051 W à 80³**. Sur le dernier raffinement, les pertes de charge
+varient de −3,8 % côté chaud et de −2,4 % côté froid. La puissance varie
+encore de +8,6 %, au-delà du seuil de 5 %. Les [résultats par grille](../validation/lbm/unsteady/convergence.csv)
+montrent que cette sensibilité persiste sur les 32 dernières périodes.
+La convergence thermique et la validation physique restent ouvertes.
+
+### Comparaison hydraulique avec WaterLily
+
+À 48³, le [prototype WaterLily](../validation/waterlily/README.md) prédit
+3 291 Pa côté chaud et 2 705 Pa côté froid. Par rapport à la LBM sur la
+même grille, les écarts sont de −7,0 % et +1,1 %. À [80³ sur Radeon](../validation/waterlily/results/comparison_80.csv),
+les pertes WaterLily sont de 2 825 et 2 394 Pa, soit −8,9 % et −0,54 %
+par rapport à la LBM à 80³. L’écart côté chaud persiste. Les deux méthodes
+utilisent la même géométrie implicite et les mêmes débits. Le traitement
+des parois et de la turbulence diffère. Les collecteurs gardent le même
+forfait dans les deux modèles. Cette comparaison porte sur les pertes de
+charge et laisse ouverte la validation de la puissance thermique.
+
+### Exemple reproductible sur grille grossière
+
+```sh
+julia -t 6 --project=. examples/demo_compact_hx_feedback.jl --periodic --refine
+```
+
+Le gyroïde vise 5 kW avec 25 kPa disponibles par circuit. Le calcul utilise
+128³ échantillons géométriques, une vitesse de réseau de 0,0075, 16 périodes
+de mise en régime puis 16 de mesure et le schéma TVD avec diffusivité
+moléculaire. Le dimensionnement à 20³ prend cinq itérations. La pièce
+retenue (pas 8 mm, rayon 24,3 mm, longueur 103,2 mm) passe les contrôles
+de continuité et de séparation à 0,6 mm par voxel.
+
+| Même cœur de 191,9 cm³ | Q | Δp chaud | Δp froid |
+|---|---:|---:|---:|
+| Dimensionnement 20³ | 5 028 W | 3 747 Pa | 3 059 Pa |
+| Contrôle 24³ | 5 934 W | 3 567 Pa | 2 933 Pa |
+| Variation | +18,0 % | −4,8 % | −4,1 % |
+
+Les deux grilles satisfont les contraintes. La puissance varie de 906 W
+pour une marge initiale de 28 W. Le contrôle `check_compact_hx_grid` classe
+donc la pièce `:grid_sensitive` au seuil choisi de 5 %. Ce critère compare
+deux calculs. Il ne borne pas l’erreur physique.
+
+- `:flow_unsettled` arrête la recherche si la dérive de pression atteint 5 %,
+  l’erreur de débit atteint 0,5 %, la conservation de masse échoue ou la
+  pression calculée est non positive.
+- `:heat_unconverged` signale un échec du calcul thermique, dont les critères
+  incluent le résidu et le bilan énergétique. Les deux arrêts conservent
+  les diagnostics dans `history[end].lbm` et ne rendent aucun modèle final.
+- `:converged` concerne le dimensionnement à la grille choisie. Le contrôle
+  séparé sur grille plus fine indique `:constraints_failed` si la pièce manque
+  une cible, `:grid_sensitive` si la variation dépasse le seuil, ou
+  `:within_tolerance` si les deux conditions passent.
+
+Une [comparaison avec l’éprouvette de Dutkowski et al.](../validation/dutkowski_2025/README.md#comparaison-indépendante-du-modèle-périodique)
+applique ces mêmes calculs à une géométrie rectangulaire imposée, à faible
+débit et sans ajustement sur les données. Les écarts de pression restent
+inexpliqués. La validation expérimentale du dimensionnement à 5 kW reste ouverte.
 
 ## Reproduire les résultats
 

@@ -19,6 +19,12 @@ This file provides guidance to coding agents working in this repository.
 
 ## Running Code & Tests
 
+Agents evaluate code in the persistent Julia session exposed by Kaimon (`http://127.0.0.1:2828/mcp`). Do not start a fresh `julia -e` for each experiment. The server runs as the user service `kaimon.service`. If no session is connected, call `start_session` with `project_path=/home/xabi/work/julia/ga-sdf` (`-t auto`). The eval tool is `ex`, and the code goes in parameter `e`. An eval longer than 30 s becomes a job: poll it with `check_eval`. Tests go through `run_tests`, then `check_tests` if still running. Revise comes from the user Julia environment (`~/.julia/environments/v1.13` and `startup.jl`), not from this package, and reloads edited source in that session.
+
+An interactive Julia REPL started in this project connects on its own (`~/.julia/config/startup.jl`). Dashboard: `kaimon`.
+
+The shell commands below remain the fallback when Kaimon is stopped, and the way to run the full suite or a demo outside the session:
+
 ```bash
 # Run full test suite (all models include 3D flood-fill zero-leak checks)
 julia -t auto --project=. -e 'using Pkg; Pkg.test()'

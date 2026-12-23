@@ -114,7 +114,7 @@ end
 """
     lbm_mean_flow(mask; dx_m, target_flow_m3_s, water=fluid(:water_20C),
                   lattice_speed=0.009, smagorinsky=0.17, sgs=:shear_improved,
-                  sgs_window=1.0, collision=:trt, warmup=12, periods=16)
+                  sgs_window=1.0, collision=:trt, warmup=12, periods=16, on_sample=nothing)
 
 Periodic D3Q19 flow at prescribed mean volume flow with a local sub-grid model of
 coefficient `Cs = smagorinsky` (`smagorinsky=0` disables it):
@@ -129,11 +129,17 @@ Uses TRT (`collision=:trt`, default) preserving exact magic parameter `Λ = 3/16
 for timestep-invariant bounce-back walls, or `:regularized` (Latt & Chopard 2nd-order
 Hermite projection). Averages over an even number of axial crossing times after
 discarding the startup. Passing these checks does not demonstrate spatial convergence.
+
+An optional `on_sample` callback receives a named tuple at each flow check.
+`index` counts checks from the end of warmup (zero is the last warmup check).
+The borrowed `velocity_lattice` array is in `findall(mask)` order. Do not mutate
+or retain it. Multiply by `velocity_scale` for m/s. `interval_s` is the elapsed
+time between checks.
 """
 function lbm_mean_flow(mask::AbstractArray{Bool,3}; dx_m::Real, target_flow_m3_s::Real,
                        water::FluidProps=fluid(:water_20C), lattice_speed=0.009,
                        smagorinsky=0.17, sgs::Symbol=:shear_improved, sgs_window=1.0,
-                       collision::Symbol=:trt, warmup::Int=12, periods::Int=16)
+                       collision::Symbol=:trt, warmup::Int=12, periods::Int=16, on_sample=nothing)
     Base.require_one_based_indexing(mask)
     all(x -> isfinite(x) && x > 0, (dx_m,target_flow_m3_s,water.μ,water.ρ)) ||
         throw(ArgumentError("positive finite flow, spacing and properties required"))
@@ -190,6 +196,10 @@ function lbm_mean_flow(mask::AbstractArray{Bool,3}; dx_m::Real, target_flow_m3_s
         mass_error = max(mass_error,c.mass_error)
         density_error = max(density_error,c.density_error)
         speed = mean(v -> v[3],u)
+        if on_sample !== nothing
+            on_sample((; index=check-warmup*checks, checks_per_period=checks,
+                        velocity_lattice=u, velocity_scale=dx/dt, interval_s=interval*dt))
+        end
         if check > warmup*checks
             velocity_mean .+= u
             sgs === :none || (nu_sgs_mean .+= (model.tau .- τ) ./ 3.0)

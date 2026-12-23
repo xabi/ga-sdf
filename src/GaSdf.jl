@@ -152,7 +152,7 @@ export thrust_coefficient, specific_impulse, vandenkerckhove, nozzle_size, bartz
 
 # Coupled engineering models — Compact TPMS Heat Exchanger
 export CompactHXSpec, CompactHXSizing, CompactHXModel
-export measure_tpms_cell, solve_compact_hx, tpms_cell_mask, hx_lbm_friction
+export measure_tpms_cell, solve_compact_hx, check_compact_hx_grid, tpms_cell_mask, hx_lbm_friction
 export size_compact_hx, build_compact_hx, verify_hx_separation, export_compact_hx, audit_hx_friction
 
 # Coupled engineering models — Bi-Propellant Coaxial Swirl Rocket Injector

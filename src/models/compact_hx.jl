@@ -181,9 +181,13 @@ struct _HXCell
     wet::Float64
     k_hot::Float64
     k_cold::Float64
+    # Local ratios of periodic to correlated heat transfer coefficients.
+    h_ratio_hot::Float64
+    h_ratio_cold::Float64
 end
-_HXCell(porosity, mid, wet) = _HXCell(porosity, mid, wet, 1.0, 1.0)
-_with_friction(c::_HXCell, k_hot, k_cold) = _HXCell(c.porosity, c.mid, c.wet, k_hot, k_cold)
+_HXCell(porosity, mid, wet) = _HXCell(porosity, mid, wet, 1.0, 1.0, 1.0, 1.0)
+_with_transport(c::_HXCell, kh, kc, hh, hc) =
+    _HXCell(c.porosity, c.mid, c.wet, kh, kc, hh, hc)
 
 function _analytical_hx_cell(spec, L_cell_mm)
     a = _tpms_constants(spec.tpms).C_a / (L_cell_mm * 1e-3)
@@ -285,16 +289,16 @@ function _hx_performance(spec::CompactHXSpec, cell::_HXCell, area_m2, active_m,
     A_heat_m2 = cell.mid * area_m2 * active_m
 
     # Fluid-side convection + pressure drop (TPMS Nu & Ergun/Darcy friction)
-    function side_perf(fl::FluidProps, m_dot::Float64, L_path::Float64, k::Float64)
+    function side_perf(fl::FluidProps, m_dot::Float64, L_path::Float64, k::Float64, h_ratio::Float64)
         v  = m_dot / (fl.ρ * eps_f * area_m2)
         Re = max(reynolds(fl.ρ, v, Dh_m, fl.μ), 1.0)
-        h = _hx_htc(tc, fl, Re, Dh_m)
+        h = h_ratio * _hx_htc(tc, fl, Re, Dh_m)
         losses = _hx_pressure_losses(tc, Re, L_path, Dh_m, fl.ρ, v; k)
         (v=v, Re=Re, h=h, dp=losses.core + losses.header)
     end
 
-    hot  = side_perf(spec.fluid_hot,  spec.m_dot_hot_kg_s,  hot_length_m,  cell.k_hot)
-    cold = side_perf(spec.fluid_cold, spec.m_dot_cold_kg_s, cold_length_m, cell.k_cold)
+    hot  = side_perf(spec.fluid_hot,  spec.m_dot_hot_kg_s,  hot_length_m,  cell.k_hot, cell.h_ratio_hot)
+    cold = side_perf(spec.fluid_cold, spec.m_dot_cold_kg_s, cold_length_m, cell.k_cold, cell.h_ratio_cold)
 
     U = _hx_overall_U(spec, cell, hot.h, cold.h)
     duty = _hx_thermal_duty(spec, U, A_heat_m2)
@@ -386,7 +390,7 @@ both pressure-drop budgets `ΔP ≤ dp_max`. Warns how far the 1D pressure drops
 be trusted against the periodic LBM study (see `audit_hx_friction`).
 """
 function size_compact_hx(spec::CompactHXSpec; verbose::Bool = true)
-    sol = _search_compact_hx(spec, L -> _analytical_hx_cell(spec, L))
+    sol = _search_compact_hx(spec, (L, R) -> _analytical_hx_cell(spec, L))
     sol === nothing && error("size_compact_hx: no valid geometry within [R_min, R_max] / [cell_min, cell_max]")
     verbose && println(sol)
     _warn_hx_friction(sol)
@@ -407,7 +411,7 @@ function _search_compact_hx(spec::CompactHXSpec, cell_at)
         # Require at least 2.5 TPMS unit cells across diameter for good flow distribution
         2.0 * R < 2.5 * L_cell && continue
         L_core = 2.0 * R * spec.aspect_ratio * arm
-        cand = _eval_hx_candidate(spec, L_cell, R, L_core, cell_at(L_cell))
+        cand = _eval_hx_candidate(spec, L_cell, R, L_core, cell_at(L_cell, R))
         cand === nothing && continue
 
         if cand.feasible
@@ -437,7 +441,7 @@ function _search_compact_hx(spec::CompactHXSpec, cell_at)
             Rc = clamp(r0 + dr, spec.R_min_mm, spec.R_max_mm)
             Ll = max(l0 + dl, 3.0 * Lc)
             2.0 * Rc < 2.5 * Lc && continue
-            cand = _eval_hx_candidate(spec, Lc, Rc, Ll, cell_at(Lc))
+            cand = _eval_hx_candidate(spec, Lc, Rc, Ll, cell_at(Lc, Rc))
             cand === nothing && continue
             if cand.feasible && cand.core_vol_cm3 < best_feas.core_vol_cm3
                 best_feas = cand
