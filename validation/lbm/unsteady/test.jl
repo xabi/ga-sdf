@@ -1,7 +1,54 @@
 using Test, LinearAlgebra, GaSdf, StaticArrays
 include("transport.jl")
+include("mac.jl")
 include("convergence.jl")
 const TH = TransientHeat
+
+@testset "Staggered faces, periodic seam and wet area" begin
+    mask = falses(6,5,4)
+    mask[2:5,:,:] .= true
+    dx = 0.001
+    wet = 2*5*4*dx^2
+    g = TH.geometry(mask,dx,fluid(:water_20C),wet)
+    @test g.voxel_area ≈ wet
+    m = TH.geometry(mask,dx,fluid(:water_20C),0.7wet; match_area=true)
+    @test m.walls ≈ 0.7 .* g.walls
+    @test m.diag-m.walls ≈ g.diag-g.walls
+    indices = mac_indices(g,size(mask))
+    u = zeros(Float32,8,7,6,3)
+    for axis in 1:3, p in CartesianIndices(mask)
+        u[p+CartesianIndex(1,1,1),axis] = 1000axis + 100p[1] + 10p[2] + p[3]
+    end
+    buf = zeros(Float32,length(indices)+1)
+    mac_frame!(buf,indices,zero(u),u,0.25,2.0)
+    for axis in 1:3
+        expected = map(g.spans[axis]) do k
+            p = g.sites[g.faces[k].i]
+            q = Base.setindex(Tuple(p),mod1(p[axis]+1,size(mask,axis)),axis)
+            (1000axis + 100q[1] + 10q[2] + q[3])/2
+        end
+        @test buf[g.spans[axis]] == expected
+    end
+    @test buf[end] == sum(u[:,:,:,3])/2
+    @test_throws ArgumentError mac_frame!(buf,indices,u,u,1.1,1.)
+    fill!(u,0)
+    u[3:6,2:6,2:5,3] .= 2
+    mac_frame!(buf,indices,u,u,0.5,1.0)
+    a = TH.project_faces!(g,Float64.(buf[1:end-1]),buf[end])
+    b = TH.project(g,fill(SVector(0.,0.,2.),length(g.sites)))
+    @test a.f ≈ b.f
+    @test a.scale ≈ 1
+    @test a.vz ≈ b.vz
+    @test sum(a.vz) ≈ buf[end]
+    # A nonzero flux in the excluded transition band is part of the target.
+    u[2,2:6,2:5,3] .= 0.25
+    mac_frame!(buf,indices,u,u,0.5,1.0)
+    c = TH.project_faces!(g,Float64.(buf[1:end-1]),buf[end])
+    @test c.scale ≈ 1+0.25/(4*2)
+    @test sum(c.vz) ≈ buf[end]
+    @test c.f ≈ c.scale .* a.f
+    @test_throws DimensionMismatch TH.project_faces!(g,[1.],1.)
+end
 
 @testset "Grid comparison at fixed geometry" begin
     a = (; n=48, Q_W=6000., dp_hot_Pa=3000., dp_cold_Pa=2500.,

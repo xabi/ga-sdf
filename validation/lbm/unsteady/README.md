@@ -37,6 +37,80 @@ l’erreur sur les 9 051 W. Les trois puissances dépassent la cible de 5 kW
 dans ce modèle. Il reste à vérifier la prédiction sur une grille plus fine
 et par des mesures avant de réduire le volume.
 
+## Sensibilité à 48³ sur le même cœur
+
+**Le traitement de paroi est le premier point à vérifier.** Pondérer la
+conductance des faces par le rapport des aires réduit la puissance de 26,04 %
+avec les vitesses LBM et de 25,94 % avec les vitesses WaterLily. À paroi
+inchangée, remplacer les vitesses LBM par les vitesses WaterLily modifie la
+puissance de −2,33 % en référence et de −2,20 % avec pondération.
+
+| Vitesses | Conductance de paroi | h chaud (W/m²/K) | h froid (W/m²/K) | Q (W) | Q sur les 32 dernières périodes (W) |
+|---|---|---:|---:|---:|---:|
+| LBM | Référence | 9 454 | 8 543 | 7 198 | 7 202 |
+| LBM, Cs chaud à 0,15 | Référence | 9 500 | 8 543 | 7 210 | 7 212 |
+| WaterLily | Référence | 9 187 | 8 252 | 7 030 | 7 028 |
+| LBM | Pondérée | 6 414 | 5 777 | 5 323 | 5 328 |
+| WaterLily | Pondérée | 6 255 | 5 608 | 5 206 | 5 207 |
+
+Les [cinq calculs](sensitivity.csv) utilisent le même solveur thermique CPU.
+L’écart entre demi-fenêtres reste sous 0,2 % de la puissance moyenne et
+l’erreur relative du bilan avec stockage sous 8 × 10⁻¹⁵ par période.
+L’accord entre sources de vitesse laisse ouverte l’erreur commune de paroi.
+Les 5 206 W ne constituent donc pas une borne basse garantie. Pour tester
+la géométrie, on peut comparer un canal entre plaques aligné puis incliné
+à solution analytique identique, en traitant localement la surface de
+chaque portion de paroi et sa distance normale au centre du voxel.
+
+### Modèle sous-maille du circuit chaud
+
+À vitesse de réseau identique (0,009), abaisser le coefficient de Smagorinsky
+de 0,17 à 0,15 réduit la perte de charge de 303,49 à 293,36 Pa par cellule
+(−3,34 %). La moyenne de ν_SGS/ν sur les sites fluides passe de 6,01 à 5,43.
+Les quatre blocs successifs de 16 périodes donnent 302,71 / 303,82 / 302,23 /
+305,19 Pa à 0,17 et 294,22 / 291,06 / 292,59 / 295,57 Pa à 0,15.
+À 0,15, le Mach maximal vaut 0,0881 et la dérive de pression 0,49 %.
+Le froid garde son calcul de référence à 0,17.
+
+L’écart à WaterLily (281,77 Pa) passe de 21,72 à 11,58 Pa. La réduction
+représente 47 % de l’écart initial sur cette grille. On ne peut pas attribuer
+une fraction précise du biais au modèle sous-maille. Les tentatives à 0,085
+et 0,12 ont franchi le seuil de Mach 0,1 pendant la mise en régime
+(0,1213 et 0,1017). On les exclut de la comparaison.
+
+### Vitesses WaterLily et traitement thermique de la paroi
+
+La capture CPU vérifie le signe du champ implicite aux 110 592 centres de
+chaque circuit. Les deux masques coïncident et donnent chacun 33 712 voxels
+fluides et 95 904 faces ouvertes. Pour chaque liaison orientée de i vers j,
+la composante MAC de WaterLily est prise sur la face gauche de j, y compris
+au raccord périodique. Seule l’initialisation stationnaire utilise une
+reconstruction aux centres. La capture retrouve les pressions et nombres
+de pas du [calcul hydraulique à 48³](../../waterlily/README.md).
+
+On interpole les deux états qui encadrent chaque instant de capture.
+Une période WaterLily vaut une traversée à vitesse moyenne de pore, contre
+1,008 traversée en LBM. Les deux séries utilisent 56 champs par période.
+La projection annule la divergence sur le masque puis rétablit le débit
+instantané intégré sur toutes les faces axiales, bande BDIM comprise.
+Les colonnes `scale` et `correction` donnent les moyennes sur la mesure du
+facteur de remise au débit et de la norme L² de la modification totale
+rapportée à celle des vitesses initiales sur les faces ouvertes.
+La remise au débit multiplie les vitesses projetées par 1,0214 côté
+chaud et 1,0212 côté froid. Les corrections totales valent respectivement
+3,47 % et 3,41 %. Le débit moyen déduit de la chaleur et du stockage
+s’écarte de moins de 0,005 % de la cible sur chaque circuit.
+
+Chaque circuit présente 10 464 faces de paroi de surface Δx², soit 290,67 mm²
+contre 184,14 mm² d’aire mouillée mesurée sur la géométrie. L’option `--area`
+multiplie uniquement la conductance diffusive de ces faces par 0,63351 et
+adapte la borne de stabilité explicite. La demi-maille à la paroi, les pentes
+d’advection, les vitesses, l’état initial et la normalisation de h par
+l’aire mesurée restent inchangés. Cette pondération uniforme sert à tester
+la sensibilité. Elle ignore l’orientation et la distance locales à la paroi.
+Le rapport d’aires varie peu (0,63442 à 64³ et 0,63725 à 80³). Sa variation
+seule explique difficilement la hausse de puissance avec le raffinement.
+
 ## Résultats à 64³
 
 Avec des entrées à 80 °C et 20 °C, **la prédiction passe de 4 592 à
@@ -107,6 +181,33 @@ en m/s au format Float32 natif, dans l’ordre `findall(mask)` à chaque instant
 Les fichiers Julia `.jls` sont des caches locaux. Chaque nouvelle capture de
 l’un des circuits nécessite de rejouer la thermique sur cette grille pour ce circuit.
 
+### Comparaison des cinq variantes à 48³
+
+Après la référence LBM à 48³, utiliser le projet WaterLily pour la capture MAC
+et le projet principal pour le transport thermique. Les données supplémentaires
+occupent environ 5,3 Go dans `n48/cs0.15/` et `n48/mac/`. Chaque champ MAC
+contient les vitesses normales aux faces ouvertes dans l’ordre du graphe
+(axes x, y, z), puis la somme des vitesses axiales du domaine entier,
+en m/s au format Float32.
+
+```sh
+(
+    export HX_GRID=48
+    HX_CS=0.15 julia --project=. -t 3 validation/lbm/unsteady/capture.jl hot
+    HX_CS=0.15 julia --project=. validation/lbm/unsteady/replay.jl hot 1
+    julia --project=validation/waterlily -e 'using Pkg; Pkg.instantiate()'
+    julia --project=validation/waterlily -t 3 validation/lbm/unsteady/capture_mac.jl hot cold
+    for side in hot cold; do
+        julia --project=. validation/lbm/unsteady/replay.jl "$side" 1 --area
+        julia --project=. validation/lbm/unsteady/replay.jl "$side" 1 --mac
+        julia --project=. validation/lbm/unsteady/replay.jl "$side" 1 --mac --area
+    done
+    julia --project=. validation/lbm/unsteady/sensitivity.jl
+)
+```
+
+Le dernier script écrit `output/lbm/unsteady_141cm3/n48/sensitivity.csv`.
+
 ## Protocole
 
 1. **Hydraulique.** Le calcul D3Q19 TRT avec Smagorinsky à cisaillement
@@ -143,7 +244,8 @@ de Σ(v_z θ) et de Σv_z. Ce calcul garde la corrélation entre vitesse et
 température. Le coefficient de convection est le flux thermique moyen à la
 paroi divisé par la surface mouillée puis par ce déficit. Les calculs de
 puissance réutilisent les résistances globales et la relation efficacité–NTU
-de l’échangeur. Les pertes de charge proviennent toujours du même calcul LBM.
+de l’échangeur. Les pertes de charge proviennent du calcul hydraulique
+ayant fourni les vitesses de chaque circuit.
 
 Les essais couvrent un écoulement établi entre plaques, un débit variable,
 la conservation de l’énergie avec stockage, l’équivalence de la projection

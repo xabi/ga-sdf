@@ -33,6 +33,23 @@ la même durée physique. Les environnements Julia utilisent WaterLily 1.13.0
 avec KernelAbstractions 0.10.9 sur GPU et 0.9.48 sur CPU. Seul le GPU a
 effectué les 96 traversées par circuit à 80³.
 
+## Résultats à 64³ sur Radeon RX 6400
+
+| Circuit | Cellule WaterLily | Cellule LBM | Circuit WaterLily | Circuit LBM | Écart sur le circuit |
+|---|---:|---:|---:|---:|---:|
+| Chaud | 248,10 Pa | 275,83 Pa | 2 908 Pa | 3 223 Pa | −9,80 % |
+| Froid | 258,53 Pa | 250,84 Pa | 2 538 Pa | 2 465 Pa | +2,96 % |
+
+Le [comparatif à 64³](results/comparison_64.csv) reprend le même protocole
+(32 traversées de mise en régime, 64 de mesure) sur la Radeon RX 6400.
+La dérive entre demi-fenêtres vaut 2,36 % côté chaud et 4,87 % côté froid,
+avec des erreurs de débit moyen de −0,026 % et −0,012 %. Les moyennes par
+blocs de 16 traversées vont de 245,0 à 252,9 Pa par cellule côté chaud et
+de 251,3 à 271,7 Pa côté froid (un pic sur le troisième bloc tire la moyenne
+et la dérive vers le haut). Le [chaud](results/hot_64_32_64.csv) a pris
+676,2 s et le [froid](results/cold_64_32_64.csv) 672,6 s, soit **22 min 29 s**
+au total (×1,89 plus rapide qu’à 80³ sur la même carte).
+
 ## Résultats à 48³
 
 | Circuit | Cellule WaterLily | Cellule LBM | Circuit WaterLily | Circuit LBM | Écart sur le circuit |
@@ -52,11 +69,13 @@ Ces temps incluent une partie de la compilation et les tests ont tourné en
 parallèle pendant une partie du calcul. Ce comparatif porte uniquement sur
 l’hydraulique.
 
-Entre les essais WaterLily à 48³ sur CPU et 80³ sur GPU, les pertes
-diminuent de 14,2 % côté chaud et 11,5 % côté froid. La grille et le
-matériel changent ensemble. L’écart avec la LBM persiste côté chaud.
-Cette comparaison ne permet pas de l’attribuer aux seules parois ni
-de départager les deux modèles sans mesures.
+Entre 48³ (CPU), 64³ (GPU) et 80³ (GPU), les pertes WaterLily sur le circuit
+évoluent de 3 291 → 2 908 (−11,6 %) → 2 825 Pa (−2,9 %) côté chaud et de
+2 705 → 2 538 (−6,2 %) → 2 394 Pa (−5,7 %) côté froid. L’écart avec la LBM
+reste faible côté froid (+1,1 %, +3,0 %, −0,5 %) et persiste autour de
+−9 à −10 % côté chaud à 64³ et 80³ sur la même carte. Cette comparaison ne
+permet pas de l’attribuer aux seules parois ni de départager les deux modèles
+sans mesures.
 
 ## Reproduction
 

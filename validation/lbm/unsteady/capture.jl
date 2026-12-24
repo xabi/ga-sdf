@@ -1,12 +1,13 @@
 include("case.jl")
 
 # Preserve the original Float64 average. Only the replay file is rounded to Float32.
-function capture(side)
+function capture(side; cs=0.17)
     op = operating_point(side)
-    mkpath(OUTPUT)
-    base = joinpath(OUTPUT, string(side))
+    dir = sgs_dir(GRID,cs)
+    mkpath(dir)
+    base = joinpath(dir, string(side))
     buf = Vector{SVector{3,Float32}}(undef, count(op.mask))
-    println("Starting $side on $(op.n)³, $(length(buf)) fluid voxels, $(op.target) m³/s")
+    println("Starting $side on $(op.n)³, Cs=$cs, $(length(buf)) fluid voxels, $(op.target) m³/s")
     flush(stdout)
     t0 = time()
     flow = open(base*".bin", "w") do io
@@ -26,7 +27,8 @@ function capture(side)
             end
         end
         lbm_mean_flow(op.mask; dx_m=op.dx, target_flow_m3_s=op.target, water=op.water,
-                      lattice_speed=SPEED, warmup=WARMUP, periods=PERIODS, on_sample=record)
+                      lattice_speed=SPEED, smagorinsky=cs, warmup=WARMUP,
+                      periods=PERIODS, on_sample=record)
     end
     serialize(base*"_flow.jls", flow)
     @assert filesize(base*".bin") == sizeof(buf)*(1+(PREHEAT+PERIODS)*flow.checks_per_period)
@@ -43,5 +45,6 @@ function capture(side)
     flush(stdout)
 end
 if abspath(PROGRAM_FILE) == @__FILE__
-    foreach(capture, Symbol.(ARGS))
+    cs = parse(Float64,get(ENV,"HX_CS","0.17"))
+    foreach(side -> capture(side; cs), Symbol.(ARGS))
 end

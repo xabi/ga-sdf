@@ -21,7 +21,9 @@ end
 # The pressure is periodic. Its missing mean gradient is supplied as a
 # spatially uniform acceleration at both stages of the momentum step.
 function drive!(flow,u,t; acceleration)
-    @views flow.f[:,:,:,3] .+= acceleration
+    # Bind the slice once so GPU broadcast sees identical lhs/rhs and avoids a copy.
+    v = @view flow.f[:,:,:,3]
+    v .+= acceleration
 end
 
 function simulation(dims,body,ν; mem=Array)
@@ -36,7 +38,8 @@ function flux(sim)
     sum(@view u[2:end-1,2:end-1,2:end-1,3]) / (size(u,3)-2)
 end
 
-function run_flow(sim,target; warmup=WARMUP, periods=PERIODS, report=identity)
+function run_flow(sim,target; warmup=WARMUP, periods=PERIODS, report=identity,
+                  on_step=nothing)
     target > 0 && warmup >= 1 && periods >= 2 && iseven(periods) ||
         throw(ArgumentError("need a positive flux, warmup and two equal windows"))
     n = sim.L
@@ -59,6 +62,7 @@ function run_flow(sim,target; warmup=WARMUP, periods=PERIODS, report=identity)
             acceleration = Float32((12*err + integral)/n)
             sim_step!(sim; remeasure=false, udf=drive!, acceleration,
                       poisson_kwargs=(;tol=1e-4,itmx=48))
+            isnothing(on_step) || on_step(sim)
             next = flux(sim)/target
             isfinite(next) && abs(next)<4 || error("unstable flux at t=$(c.t)")
             pressure += Float64(dt)*acceleration*n

@@ -11,7 +11,7 @@ struct Face
     right::Int32
 end
 
-function geometry(mask, dx, water, wet)
+function geometry(mask, dx, water, wet; match_area=false)
     sites = findall(mask)
     N = length(sites)
     nbr, _ = GaSdf._heat_faces(mask, sites, fill((0.,0.,0.), N))
@@ -38,21 +38,31 @@ function geometry(mask, dx, water, wet)
     α = water.k / (water.ρ * water.cp)
     wall_faces = vec(sum(iszero,nbr; dims=1))
     κ = α/dx
-    walls = 2κ .* wall_faces
-    diag = κ .* (6 .+ wall_faces)
-    (; sites, faces, spans, factor, dx, κ, walls, diag, wet, capacity=water.ρ*water.cp)
+    voxel_area = sum(wall_faces)*dx^2
+    # Sensitivity only. Keep the same half-cell distance and advection stencil.
+    weight = match_area ? wet/voxel_area : 1.0
+    walls = (2κ*weight) .* wall_faces
+    diag = κ .* (6 .+ (2weight-1).*wall_faces)
+    (; sites, faces, spans, factor, dx, κ, walls, diag, wet, voxel_area, capacity=water.ρ*water.cp)
 end
 
 function project(g, velocity)
     length(velocity) == length(g.sites) || throw(DimensionMismatch())
-    div = zeros(length(velocity))
     f = Vector{Float64}(undef,length(g.faces))
     @inbounds for axis in 1:3, k in g.spans[axis]
         e = g.faces[k]
-        v = (Float64(velocity[e.i][axis])+Float64(velocity[e.j][axis]))/2
-        f[k] = v
-        div[e.i] += v
-        div[e.j] -= v
+        f[k] = (Float64(velocity[e.i][axis])+Float64(velocity[e.j][axis]))/2
+    end
+    project_faces!(g,f,sum(u->Float64(u[3]), velocity))
+end
+
+function project_faces!(g, f::Vector{Float64}, sum_vz)
+    length(f) == length(g.faces) || throw(DimensionMismatch())
+    div = zeros(length(g.sites))
+    @inbounds for k in eachindex(f)
+        e = g.faces[k]
+        div[e.i] += f[k]
+        div[e.j] -= f[k]
     end
     φ = g.factor \ div
     @inbounds for k in eachindex(f)
@@ -60,10 +70,10 @@ function project(g, velocity)
         f[k] -= φ[e.i]-φ[e.j]
     end
     # Restore the actual instantaneous axial flow after projection.
-    scale = sum(u->Float64(u[3]), velocity)/sum(view(f,g.spans[3]))
+    scale = sum_vz/sum(view(f,g.spans[3]))
     isfinite(scale) && scale > 0 || error("invalid throughflow")
     f .*= scale
-    vz = zeros(length(velocity))
+    vz = zeros(length(g.sites))
     @inbounds for k in g.spans[3]
         e = g.faces[k]
         vz[e.i] += 0.5*f[k]

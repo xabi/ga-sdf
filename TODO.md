@@ -38,8 +38,8 @@
 - [ ] **CH₄ réel dans `regen_nozzle` / `rocket_engine`** : ils utilisent encore `fluid(:ln2)` (azote liquide) comme substitut.
 - [x] **Validation CFD externe (OpenFOAM `v2406`)** : scripts reproductibles + Docker dans [`validation/openfoam/`](validation/openfoam/README.md) — aérospike supersonique 2D axisymétrique (`rhoCentralFoam`, `k-ω SST` : détection et validation du correctif de lèvre inclinée Angelino, `F = 8 850 N` / `Isp = 286,1 s` à altitude nominale, auto-adaptation niveau mer) + gyroïde 5 kW body-fitted (`snappyHexMesh` + `simpleFoam` : accord laminaire `1–3 %` à `Re = 105`, pertes turbulentes `3,6–5,9 kPa`)
 - [x] **Prototype hydraulique WaterLily sur CPU.** [Comparer les deux circuits du gyroïde à 48³](validation/waterlily/README.md) à la LBM. Écarts sur les pertes de charge de −7,0 % côté chaud et +1,1 % côté froid.
-- [x] **WaterLily à 80³ sur RX 6400.** [Comparer les pertes à la LBM](validation/waterlily/results/comparison_80.csv) sur les deux circuits et chronométrer le démarrage sur CPU et GPU.
-- [ ] **CFD immergée avec WaterLily.** Comparer les pertes à 64³, étudier l’écart côté chaud et tester le couplage thermique. Étudier ensuite les SDF du rouet tournant et de l’injecteur swirl sur GPU Colab à 128³–256³.
+- [x] **WaterLily à 64³ et 80³ sur RX 6400.** [Comparer les pertes à la LBM](validation/waterlily/results/comparison_64.csv) à 64³ (−9,8 % chaud, +3,0 % froid) et [à 80³](validation/waterlily/results/comparison_80.csv) (−8,9 % chaud, −0,5 % froid) sur les deux circuits, et chronométrer le démarrage sur CPU et GPU.
+- [ ] **CFD immergée avec WaterLily.** Étudier l’écart côté chaud et tester le couplage thermique. Étudier ensuite les SDF du rouet tournant et de l’injecteur swirl sur GPU Colab à 128³–256³.
 - [ ] **Validation FEA externe (CalculiX)** : couplage thermo-mécanique sur les géométries `.stl`/`.vtu` exportées (contraintes pression + gradients thermiques sur la tuyère / l’aérospike)
 
 ## Workflow & Qualité

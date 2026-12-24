@@ -3,6 +3,7 @@ using GaSdf, Statistics, Serialization, StaticArrays
 const GRID = parse(Int, get(ENV, "HX_GRID", "64"))
 const ROOT = normpath(@__DIR__, "../../../output/lbm/unsteady_141cm3")
 grid_dir(n) = n == 64 ? ROOT : joinpath(ROOT, "n$n")
+sgs_dir(n,cs) = cs == 0.17 ? grid_dir(n) : joinpath(grid_dir(n),"cs$cs")
 const OUTPUT = grid_dir(GRID)
 const WARMUP = 32
 const PERIODS = 64
