@@ -27,7 +27,7 @@ function demo_regen_nozzle(;
         p_c_Pa          = p_c_Pa,
         expansion_ratio = expansion_ratio,
         spiral_turns    = spiral_turns,
-        coolant         = fluid(:ln2),   # LNG / Methane @ 111 K (Methalox)
+        coolant         = :ch4,          # real methane properties (Methalox)
         λ_wall_W_mK     = 320.0,         # CuCrZr
     )
 

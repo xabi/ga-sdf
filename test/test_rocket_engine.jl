@@ -18,6 +18,12 @@ using GaSdf
     @test isapprox(sizing.m_dot_ox_kg_s / sizing.m_dot_fuel_kg_s, spec.OF_ratio; rtol=1e-6)
     @test sizing.R_fuel_plenum_mm > sizing.nozzle.R_chamber_mm + spec.t_hot_mm
     @test sizing.swirl_number > 0.3
+    @test sizing.feasible
+    @test spec.fluid_fuel.ρ < 450.0                    # liquid CH₄, not LN₂
+    @test sizing.ρ_fuel_inj_kg_m3 < 0.2 * spec.fluid_fuel.ρ   # injected hot after the jacket
+    @test sizing.dp_fuel_trim_Pa >= 0.0
+    @test sizing.dp_fuel_total_Pa ≈
+          sizing.nozzle.dp_Pa + sizing.dp_fuel_trim_Pa + sizing.dp_fuel_inj_Pa
 
     # 2. Build monolithic 3D SparseGrid
     model = build_rocket_engine(sizing; resolution=0.45f0, verbose=true)

@@ -11,9 +11,10 @@
 #
 #  Engineering highlights:
 #    - Real propulsion + thermal-hydraulic coupling:
-#        nozzle_size (R_t, R_e, Isp, m_dot) + Bartz HTC at throat +
-#        1D wall conduction (1/h_g + t_hot/λ + 1/h_cool) + Gnielinski +
-#        Seban-McLaughlin helical Dean enhancement + Darcy-Weisbach ΔP.
+#        nozzle_size (R_t, R_e, Isp, m_dot) + station-by-station coolant march
+#        from skirt to chamber top: local Bartz HTC with σ, 1D wall conduction,
+#        Gnielinski × Dean, Colebrook + momentum ΔP, and real CH₄ properties
+#        (`cryo_props`), with boiling detected below the critical pressure.
 #    - Smooth C¹ converging-diverging Rao parabolic bell contour R_inner(z).
 #    - Helical regenerative cooling channels embedded inside the wall:
 #        narrow/high-velocity at the throat (max Bartz cooling), smoothly
@@ -52,7 +53,9 @@ struct RegenNozzleSpec
     L_star_m           :: Float64       # characteristic chamber length [m]
     bell_frac          :: Float64       # Rao bell length fraction (0.8 = 80% bell)
     # Coolant circuit
-    coolant            :: FluidProps
+    coolant            :: Symbol        # real-fluid table: :ch4 or :o2 (`cryo_props`)
+    p_cool_in_Pa       :: Float64       # coolant pressure at the inlet manifold
+    roughness_um       :: Float64       # channel sand-grain roughness (LPBF) [µm]
     m_dot_cool_kg_s    :: Float64       # coolant mass flow (0 = auto = fuel flow)
     T_cool_in_K        :: Float64
     dp_max_Pa          :: Float64
@@ -86,7 +89,9 @@ function RegenNozzleSpec(;
         contraction_ratio = 3.0,
         L_star_m          = 0.90,
         bell_frac         = 0.80,
-        coolant           = fluid(:ln2), # LNG / Methane @ 111 K
+        coolant           = :ch4,        # real liquid/supercritical methane
+        p_cool_in_Pa      = 6.0e6,       # stays above p_crit(CH₄) = 4.6 MPa: no boiling
+        roughness_um      = 15.0,
         m_dot_cool_kg_s   = 0.0,         # 0 => auto = full fuel mass flow
         T_cool_in_K       = 115.0,
         dp_max_Pa         = 800_000.0,   # 8 bar regen jacket budget
@@ -109,7 +114,7 @@ function RegenNozzleSpec(;
         Float64(mu_g), Float64(cp_g), Float64(Pr_g),
         Float64(expansion_ratio), Float64(contraction_ratio),
         Float64(L_star_m), Float64(bell_frac),
-        coolant, Float64(m_dot_cool_kg_s), Float64(T_cool_in_K),
+        coolant, Float64(p_cool_in_Pa), Float64(roughness_um), Float64(m_dot_cool_kg_s), Float64(T_cool_in_K),
         Float64(dp_max_Pa), Float64(T_wall_max_K),
         Float64(λ_wall_W_mK), Float64(σ_y_Pa), Float64(safety_factor),
         Float64(t_hot_mm), Float64(t_cold_mm), Float64(rib_min_mm), Float64(rib_max_mm),
@@ -121,7 +126,8 @@ end
     RegenNozzleSizing
 
 Coupled propulsion, contour, thermal (Bartz + Gnielinski + Dean), and
-channel geometry sizing produced by `size_regen_nozzle(spec)`.
+channel geometry sizing produced by `size_regen_nozzle(spec)`. `cooling` holds the
+full coolant march (axial `profile`, `status`, `T_out_K`, `p_out_Pa`, `Q_channel_W`).
 """
 struct RegenNozzleSizing
     spec              :: RegenNozzleSpec
@@ -147,15 +153,18 @@ struct RegenNozzleSizing
     wall_t_total_mm   :: Float64     # total local wall thickness at throat
     rib_throat_mm     :: Float64     # actual solid rib width at throat
     L_channel_mm      :: Float64     # helical arc length per channel
-    # Thermal & hydraulic performance at throat (worst-case station)
-    h_g_W_m2K         :: Float64     # Bartz hot-gas HTC
-    T_aw_K            :: Float64     # adiabatic recovery temperature
-    h_cool_W_m2K      :: Float64     # coolant HTC (Gnielinski × Dean)
-    T_wall_hot_K      :: Float64     # peak hot-side wall temperature
-    q_flux_MW_m2      :: Float64     # peak throat heat flux [MW/m²]
+    # Thermal & hydraulic performance from the coolant march
+    h_g_W_m2K         :: Float64     # Bartz hot-gas HTC at throat
+    T_aw_K            :: Float64     # adiabatic recovery temperature at throat
+    h_cool_W_m2K      :: Float64     # coolant HTC at throat (Gnielinski × Dean)
+    T_wall_hot_K      :: Float64     # peak hot-side wall temperature (any station)
+    z_wall_peak_mm    :: Float64     # station of that peak
+    q_flux_MW_m2      :: Float64     # peak heat flux [MW/m²]
     Re_throat         :: Float64
     v_throat_m_s      :: Float64
     dp_Pa             :: Float64
+    T_cool_out_K      :: Float64     # bulk coolant outlet temperature
+    cooling           :: NamedTuple
     # Manifolds & mounting flange [mm]
     r_mani_tube_mm    :: Float64     # toroidal manifold cross-section radius
     r_port_mm         :: Float64     # radial inlet/outlet port bore radius
@@ -173,8 +182,11 @@ function Base.show(io::IO, s::RegenNozzleSizing)
             s.R_chamber_mm, s.R_throat_mm, s.R_exit_mm, s.z_top_mm - s.z_exit_mm, s.z_exit_mm, s.z_top_mm)
     @printf(io, "  Channels   : N=%d  r_throat=%.2f mm → r_skirt=%.2f mm  rib@throat=%.2f mm  turns=%.2f  L_ch=%.0f mm\n",
             s.n_channels, s.r_ch_throat_mm, s.r_ch_max_mm, s.rib_throat_mm, s.spiral_turns, s.L_channel_mm)
-    @printf(io, "  Thermal    : Bartz h_g=%.0f W/m²K  h_cool=%.0f W/m²K  q''=%.1f MW/m²  T_wall=%.0f K (max=%.0f K)\n",
-            s.h_g_W_m2K, s.h_cool_W_m2K, s.q_flux_MW_m2, s.T_wall_hot_K, p.T_wall_max_K)
+    @printf(io, "  Thermal    : Bartz h_g=%.0f W/m²K  h_cool=%.0f W/m²K  q''=%.1f MW/m²  T_wall=%.0f K at z=%.0f mm (max=%.0f K)\n",
+            s.h_g_W_m2K, s.h_cool_W_m2K, s.q_flux_MW_m2, s.T_wall_hot_K, s.z_wall_peak_mm, p.T_wall_max_K)
+    @printf(io, "  Coolant    : %s %.0f→%.0f K  p=%.2f→%.2f MPa  Q=%.0f kW  status=%s\n",
+            p.coolant, p.T_cool_in_K, s.T_cool_out_K, p.p_cool_in_Pa/1e6, s.cooling.p_out_Pa/1e6,
+            s.cooling.Q_channel_W * s.n_channels / 1e3, s.cooling.status)
     @printf(io, "  Hydraulics : v@throat=%.1f m/s  Re=%.0f  ΔP=%.0f kPa (max=%.0f kPa)\n",
             s.v_throat_m_s, s.Re_throat, s.dp_Pa/1e3, p.dp_max_Pa/1e3)
 end
@@ -215,6 +227,41 @@ end
      _nozzle_inner_radius(z - eps, R_t, R_c, R_e, L_conv, L_div)) / (2.0 * eps)
 end
 
+# Channel radius: narrowest at the throat, widening toward chamber and skirt.
+@inline _nozzle_channel_radius(z::Float64, r_t::Float64, r_w::Float64, R_t::Float64) =
+    r_t + (r_w - r_t) * (1.0 - exp(-(z / max(0.85 * R_t, 12.0))^2))
+
+# March one helical channel (skirt → chamber top) with real coolant properties.
+function _regen_nozzle_march(spec, g, n_ch, r_t, r_w; n_stations::Int = 240)
+    r_in(z) = _nozzle_inner_radius(z, g.R_t, g.R_c, g.R_e, g.L_conv, g.L_div)
+    H  = g.z_top - g.z_exit
+    zs = collect(range(g.z_exit, g.z_top; length = n_stations + 1))
+    stations = map(1:n_stations) do i
+        za, zb = zs[i], zs[i + 1]; z = 0.5 * (za + zb)
+        r_wall = r_in(z)
+        ds     = hypot(zb - za, r_in(zb) - r_in(za))
+        r_ch   = _nozzle_channel_radius(z, r_t, r_w, g.R_t)
+        r_c    = r_wall + spec.t_hot_mm + r_ch
+        arc    = 2π * abs(spec.spiral_turns) * (zb - za) / H * r_c
+        dl     = hypot(ds, arc)
+        κ      = arc == 0.0 ? 0.0 : min(curvature_ratio(2e-3 * r_ch, 2e-3 * r_c * (dl / arc)^2), 0.2)
+        (; z, r_wall, r_ch, w_hot = 2π * r_wall * 1e-3 / n_ch, dl = dl * 1e-3, ds = ds * 1e-3, κ)
+    end
+    function gas_at(z)
+        AR = max((r_in(z) / g.R_t)^2, 1.0)
+        (area_ratio = AR,
+         M = AR < 1.0001 ? 1.0 : mach_from_area_ratio(AR, spec.γ_gas; supersonic = z < 0.0))
+    end
+    m_ch = g.m_dot_cool / n_ch
+    ρ_in = cryo_props(spec.coolant, spec.p_cool_in_Pa, spec.T_cool_in_K).ρ
+    v_in = m_ch / (ρ_in * π * (first(stations).r_ch * 1e-3)^2)
+    # Manifold → channel: flow acceleration + sharp entry (K = 0.5). The outlet dynamic
+    # head is lost in the collector, so its static pressure equals the channel's.
+    _march_coolant(spec, spec.coolant, m_ch, spec.p_cool_in_Pa, spec.T_cool_in_K, stations,
+                   gas_at, g.c_star, 2e-3 * g.R_t;
+                   dp_inlet_Pa = 1.5 * 0.5 * ρ_in * v_in^2, momentum = true)
+end
+
 # ─────────────────────────────────────────────────────────────
 # 3. COUPLED PROPULSION + THERMAL + HYDRAULIC SIZING
 # ─────────────────────────────────────────────────────────────
@@ -224,9 +271,14 @@ end
 
 Coupled rocket contour + regenerative cooling sizing:
 1. Computes throat/chamber/exit dimensions from `nozzle_size` and `L*`.
-2. Evaluates peak throat hot-gas HTC via `bartz_htc`.
-3. Searches `(n_channels, r_ch_throat)` to minimize `T_wall_hot` under
-   `ΔP ≤ dp_max_Pa` and throat rib packing `2π R_mid / N ≥ 2 r_ch + rib_min`.
+2. Marches the real-fluid coolant from skirt to chamber top for each
+   `(n_channels, r_ch_throat)` allowed by throat rib packing
+   `2π R_mid / N ≥ 2 r_ch + rib_min`.
+3. Keeps the lowest peak `T_wall_hot` with `ΔP ≤ dp_max_Pa`, an outlet pressure
+   above `p_c`, and no bulk boiling, then refines that march.
+
+Not modelled: conduction between channels, radiation, near-wall supercritical
+property deterioration, and two-phase flow.
 """
 function size_regen_nozzle(spec::RegenNozzleSpec; verbose::Bool = true)
     # 1. Rocket contour sizing
@@ -259,11 +311,6 @@ function size_regen_nozzle(spec::RegenNozzleSpec; verbose::Bool = true)
     m_dot_fuel = m_dot_tot / (1.0 + spec.OF_ratio)
     m_dot_cool = spec.m_dot_cool_kg_s > 0.0 ? spec.m_dot_cool_kg_s : m_dot_fuel
 
-    # 2. Bartz hot-gas HTC at throat (peak heat flux)
-    D_t_m = 2.0 * noz.R_t
-    h_g, T_aw = bartz_htc(spec.p_c_Pa, D_t_m, c_star,
-                          spec.mu_g, spec.cp_g, spec.Pr_g, spec.T_c_K, spec.γ_gas)
-
     # Compute meridional arc length along nozzle wall
     nz_s = 120
     zs_s = range(z_exit_mm, z_top_mm; length=nz_s)
@@ -274,91 +321,63 @@ function size_regen_nozzle(spec::RegenNozzleSpec; verbose::Bool = true)
     L_hel_mm = hypot(L_merid_mm, 2π * R_mean_mm * abs(spec.spiral_turns))
     L_hel_m  = L_hel_mm * 1e-3
 
-    # Helix curvature ratio for Dean enhancement (curved_duct.jl)
-    fl = spec.coolant
-    t_hot_m = spec.t_hot_mm * 1e-3
-
-    # 3. Coupled search over (n_channels, r_ch_throat_mm)
-    best_feas = nothing
-    best_any  = nothing
-    best_pen  = Inf
-
+    # 2. Real-fluid march of every channel layout that fits the throat
+    g = (; R_t = R_t_mm, R_c = R_c_mm, R_e = R_e_mm, L_conv = L_conv_mm, L_div = L_div_mm,
+           z_top = z_top_mm, z_exit = z_exit_mm, m_dot_cool, c_star)
+    layouts = NamedTuple[]
     for r_ch in range(spec.r_ch_min_mm, spec.r_ch_max_mm; length=23)
-        R_mid_t = R_t_mm + spec.t_hot_mm + r_ch
-        n_max   = floor(Int, 2π * R_mid_t / (2.0 * r_ch + spec.rib_min_mm))
-        n_min_rib = ceil(Int, 2π * R_mid_t / (2.0 * r_ch + spec.rib_max_mm))
-        n_min   = clamp(n_min_rib, 8, n_max)
+        pitch_circle = 2π * (R_t_mm + spec.t_hot_mm + r_ch)
+        n_max = floor(Int, pitch_circle / (2.0 * r_ch + spec.rib_min_mm))
         n_max < 8 && continue
-
+        n_min = clamp(ceil(Int, pitch_circle / (2.0 * r_ch + spec.rib_max_mm)), 8, n_max)
         for n_ch in n_min:n_max
-            rib_t = 2π * R_mid_t / n_ch - 2.0 * r_ch
-            rib_t < spec.rib_min_mm && continue
-
-            D_t_ch = 2.0 * r_ch * 1e-3
-            A_ch   = π * (r_ch * 1e-3)^2
-            Q_ch   = (m_dot_cool / fl.ρ) / n_ch
-            v_t    = Q_ch / A_ch
-            Re_t   = max(reynolds(fl.ρ, v_t, D_t_ch, fl.μ), 100.0)
-
-            # Helical curvature κ = D / (2 R_helix)
-            pitch_m = (L_merid_mm * 1e-3) / max(abs(spec.spiral_turns), 1e-3)
-            R_m_m   = R_mid_t * 1e-3
-            R_curv  = (R_m_m^2 + (pitch_m / (2π))^2) / R_m_m
-            κ       = min(D_t_ch / (2.0 * R_curv), 0.2)
-
-            h0     = Re_t > 3000.0 ? gnielinski(Re_t, fl.Pr, fl.k, D_t_ch) :
-                                     max(4.36 * fl.k / D_t_ch, 0.023 * Re_t^0.8 * fl.Pr^0.4 * fl.k / D_t_ch)
-            h_cool = h0 * coil_nusselt_factor(κ)
-
-            # 1D thermal resistance at throat
-            R_tot  = 1.0 / h_g + t_hot_m / spec.λ_wall_W_mK + 1.0 / h_cool
-            q_flux = (T_aw - spec.T_cool_in_K) / R_tot
-            T_wall = T_aw - q_flux / h_g
-
-            # Pressure drop: throat high-velocity section (~30% of length) + wider tapered rest (~70%)
-            r_wide = min(r_ch * 1.30, r_ch + 0.65)
-            D_w    = 2.0 * r_wide * 1e-3
-            v_w    = Q_ch / (π * (r_wide * 1e-3)^2)
-            Re_w   = max(reynolds(fl.ρ, v_w, D_w, fl.μ), 100.0)
-
-            f_t = (Re_t > 2300.0 ? blasius_friction(Re_t) : 64.0 / Re_t) * coil_friction_factor(κ)
-            f_w = (Re_w > 2300.0 ? blasius_friction(Re_w) : 64.0 / Re_w) * coil_friction_factor(κ)
-            dp  = darcy_pressure_drop(f_t, 0.35 * L_hel_m, D_t_ch, fl.ρ, v_t) +
-                  darcy_pressure_drop(f_w, 0.65 * L_hel_m, D_w,    fl.ρ, v_w) +
-                  2.0 * 0.5 * fl.ρ * v_t^2   # manifold entry/exit minor loss
-
-            feas = (T_wall <= spec.T_wall_max_K) && (dp <= spec.dp_max_Pa)
-            cand = (feas=feas, n_ch=n_ch, r_ch=r_ch, r_wide=r_wide, rib_t=rib_t,
-                    h_cool=h_cool, T_wall=T_wall, q_flux=q_flux, Re_t=Re_t, v_t=v_t, dp=dp)
-
-            if feas
-                # Minimize hot-wall temperature among feasible designs
-                if best_feas === nothing || T_wall < best_feas.T_wall
-                    best_feas = cand
-                end
-            else
-                t_viol = max(0.0, (T_wall - spec.T_wall_max_K) / spec.T_wall_max_K)
-                p_viol = max(0.0, (dp - spec.dp_max_Pa) / spec.dp_max_Pa)
-                pen = 3.0 * t_viol + p_viol + 1e-4 * T_wall
-                if pen < best_pen
-                    best_pen = pen
-                    best_any = cand
-                end
-            end
+            push!(layouts, (; n_ch, r_ch, r_wide = min(r_ch * 1.30, r_ch + 0.65),
+                              rib_t = pitch_circle / n_ch - 2.0 * r_ch))
         end
     end
+    isempty(layouts) && error("size_regen_nozzle: no valid channel layout fits throat R_t=$(round(R_t_mm,digits=1))mm")
 
-    c = best_feas !== nothing ? best_feas : best_any
-    c === nothing && error("size_regen_nozzle: no valid channel layout fits throat R_t=$(round(R_t_mm,digits=1))mm")
+    is_feasible(m) = m.status === :ok && m.T_wall_hot_max_K <= spec.T_wall_max_K &&
+                     m.dp_Pa <= spec.dp_max_Pa && m.p_out_Pa > spec.p_c_Pa
+    # Feasible layouts rank by wall temperature; others after them, by violation.
+    function score(m)
+        is_feasible(m) && return m.T_wall_hot_max_K
+        T = isnan(m.T_wall_hot_max_K) ? 0.0 : m.T_wall_hot_max_K
+        1e6 * (1.0 + (m.status === :ok ? 0.0 : 10.0) +
+               3.0 * max(0.0, T / spec.T_wall_max_K - 1.0) +
+               max(0.0, m.dp_Pa / spec.dp_max_Pa - 1.0)) + T
+    end
+    scores = Vector{Float64}(undef, length(layouts))
+    Threads.@threads for i in eachindex(layouts)
+        l = layouts[i]
+        scores[i] = score(_regen_nozzle_march(spec, g, l.n_ch, l.r_ch, l.r_wide; n_stations=60))
+    end
+
+    # 3. Refine the best layouts; a coarse winner may exceed a limit once refined
+    local c, cooling
+    for (rank, i) in enumerate(first(sortperm(scores), 10))
+        m = _regen_nozzle_march(spec, g, layouts[i].n_ch, layouts[i].r_ch, layouts[i].r_wide)
+        if rank == 1 || is_feasible(m)
+            c, cooling = layouts[i], m
+        end
+        is_feasible(m) && break
+    end
+    feasible = is_feasible(cooling)
+    throat = isempty(cooling.profile) ? nothing :
+             cooling.profile[argmin([abs(st.z_mm) for st in cooling.profile])]
+    at_throat(f) = throat === nothing ? NaN : getproperty(throat, f)
+    _, T_aw, _ = bartz_htc_local(spec.p_c_Pa, 2.0 * noz.R_t, c_star, spec.mu_g, spec.cp_g,
+                                 spec.Pr_g, spec.T_c_K, spec.γ_gas;
+                                 area_ratio=1.0, M=1.0, T_wall_K=spec.T_wall_max_K)
 
     # 4. Structural check on outer jacket + manifold & flange sizing
-    p_jacket = spec.p_c_Pa + c.dp
+    p_jacket = spec.p_cool_in_Pa   # highest pressure carried by the jacket
     σ_allow  = spec.σ_y_Pa / spec.safety_factor
     t_cold_struct = R_c_mm * (sqrt((σ_allow + p_jacket) / (σ_allow - p_jacket)) - 1.0)
     t_cold_eff    = max(spec.t_cold_mm, t_cold_struct)
     wall_t_total  = spec.t_hot_mm + 2.0 * c.r_ch + t_cold_eff
 
-    Q_cool_m3s   = m_dot_cool / fl.ρ
+    Q_cool_m3s   = m_dot_cool / cryo_props(spec.coolant, spec.p_cool_in_Pa, spec.T_cool_in_K).ρ
     r_port_mm    = clamp(nozzle_radius(Q_cool_m3s; v_target=5.0) * 1e3, 3.5, 8.0)
     r_mani_tube  = max(r_port_mm * 0.85, c.r_wide + 1.5)
 
@@ -368,11 +387,13 @@ function size_regen_nozzle(spec::RegenNozzleSpec; verbose::Bool = true)
     t_flange_mm  = max(2.2 * t_cold_eff, 6.0)
 
     sizing = RegenNozzleSizing(
-        spec, c.feas,
+        spec, feasible,
         noz.Isp, c_star, m_dot_tot, m_dot_cool,
         R_t_mm, R_c_mm, R_e_mm, L_ch_mm, L_conv_mm, L_div_mm, z_top_mm, z_exit_mm,
         c.n_ch, c.r_ch, c.r_wide, spec.spiral_turns, wall_t_total, c.rib_t, L_hel_mm,
-        h_g, T_aw, c.h_cool, c.T_wall, c.q_flux * 1e-6, c.Re_t, c.v_t, c.dp,
+        at_throat(:h_g), T_aw, at_throat(:h_c), cooling.T_wall_hot_max_K, cooling.z_peak_mm,
+        cooling.q_max_MW_m2, at_throat(:Re), at_throat(:v_m_s), cooling.dp_Pa,
+        cooling.T_out_K, cooling,
         r_mani_tube, r_port_mm, R_flange_mm, R_bolt_circ, t_flange_mm)
     verbose && println(sizing)
     sizing
@@ -433,11 +454,7 @@ function build_regen_nozzle(s::RegenNozzleSizing;
 
     # Smooth channel radius taper r_ch(z): narrowest at throat (z=0) for peak Bartz cooling,
     # smoothly widening to r_ch_w in chamber and exit skirt for lower ΔP.
-    @inline function r_ch_at(z::Float64)
-        # Gaussian-like pinch around throat z = 0
-        w = 1.0 - exp(-(z / max(0.85 * R_t, 12.0))^2)
-        r_ch_t + (r_ch_w - r_ch_t) * w
-    end
+    @inline r_ch_at(z::Float64) = _nozzle_channel_radius(z, r_ch_t, r_ch_w, R_t)
 
     # Axial manifold centers (embedded safely inside skirt & below top bolt flange)
     r_mani    = s.r_mani_tube_mm

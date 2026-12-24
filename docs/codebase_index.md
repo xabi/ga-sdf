@@ -83,7 +83,7 @@ Noyau léger 100 % CPU multithread (~2–3 s au chargement, sans dépendances lo
 ## src/physics/ — Physique fluide, thermique et propulsion (unités SI)
 
 - `constants.jl` : `R_univ`, `g0`, `σ_SB`
-- `fluid_properties.jl` : `FluidProps`, `FLUIDS`, `fluid(:water_20C | :water_80C | :air_20C | :lox | :rp1 | :lh2 | :ln2 | :lch4 | ...)` (`:ln2` est l’azote liquide, encore utilisé comme substitut du CH₄ par `regen_nozzle` / `rocket_engine`)
+- `fluid_properties.jl` : `FluidProps`, `FLUIDS`, `fluid(:water_20C | :water_80C | :air_20C | :lox | :rp1 | :lh2 | :ln2 | :lch4 | ...)` (`:lch4` : CH₄ liquide à propriétés constantes pour les pompes et orifices d’entrée)
 - `cryo_props.jl` : propriétés réelles du CH₄ et de l’O₂ entre 1 et 12 MPa (`cryo_props(:ch4|:o2, p, T)`, `cryo_saturation`, `cryo_temperature` (h → T), `cryo_critical`), tables CoolProp `src/physics/data/cryo_*.csv` générées par `scripts/cryo_tables.py`
 - `compressible_flow.jl` : `bartz_htc_local(...; area_ratio, M, T_wall_K)` — Bartz complet avec σ et `(A_t/A)^0.9`
 - `turbulent_flow.jl` : `pipe_velocity`, `nozzle_radius`, `reynolds`, `blasius_friction`, `colebrook_friction`, `darcy_pressure_drop`, `dittus_boelter`, `gnielinski`, `pipe_sizing`, `channel_diameter_from_dp`
@@ -138,11 +138,12 @@ Noyau léger 100 % CPU multithread (~2–3 s au chargement, sans dépendances lo
 
 ### `regen_nozzle.jl` — Tuyère fusée Rao à refroidissement régénératif
 - `RegenNozzleSpec`, `size_regen_nozzle`, `build_regen_nozzle`, `verify_nozzle_cooling`, `export_regen_nozzle`
+- Refroidissement calculé pas à pas du divergent au sommet de la chambre avec le CH₄ réel (`_regen_nozzle_march`, qui réutilise `_march_coolant` de `aerospike_cooling.jl` avec `momentum=true` pour l’accélération du fluide), résultat dans `sizing.cooling`. Par défaut : entrée à 6 MPa, 53 canaux, `115→376 K`, `ΔP = 656 kPa`, paroi à `884 K` en haut de chambre. Une alimentation à 4,25 MPa fait bouillir le CH₄ (`status = :boiling`, `feasible = false`)
 - Contour Rao $C^1$, Bartz + Gnielinski × Dean, $N$ canaux hélicoïdaux à rayon variable répliqués par PGA `radial_copies` et rastérisés en `Lattice`, 2 tores collecteurs + flood-fill 100 % canaux ouverts et zéro percement.
 
 ### `rocket_engine.jl` — Moteur-fusée Methalox monolithique complet (Tuyère + Injecteur)
 - `RocketEngineSpec`, `size_rocket_engine`, `rocket_engine_ports`, `build_rocket_engine`, `verify_rocket_engine`, `export_rocket_engine`
-- Assemblage monolithique imprimable **auto-porteur LPBF** (`lpbf_self_supporting=true` par défaut : convergent `≤ 41,5°`, voûte conique `46°` imbriquée, dôme ogive `47°`, brides chanfreinées `48°`, tore & port *teardrop* posés sur plateau — `< 0,5 %` de porte-à-faux `> 45°`, compatible EOS M290) avec transfert régénératif interne direct des 28 canaux dans le plénum Fuel + flood-fill bout-en-bout zéro fuite.
+- Assemblage monolithique imprimable **auto-porteur LPBF** (`lpbf_self_supporting=true` par défaut : convergent `≤ 41,5°`, voûte conique `46°` imbriquée, dôme ogive `47°`, brides chanfreinées `48°`, tore & port *teardrop* posés sur plateau — `< 0,5 %` de porte-à-faux `> 45°`, compatible EOS M290) avec transfert régénératif interne direct des canaux dans le plénum Fuel + flood-fill bout-en-bout zéro fuite.
 
 ### `centrifugal_pump.jl` — Pompe centrifuge cryogénique à entraînement électrique (*e-pump*)
 - `CentrifugalPumpSpec`, `size_centrifugal_pump`, `centrifugal_pump_ports`, `build_centrifugal_pump`, `verify_centrifugal_pump`, `export_centrifugal_pump`
@@ -152,7 +153,7 @@ Noyau léger 100 % CPU multithread (~2–3 s au chargement, sans dépendances lo
 ### `propulsion_assembly.jl` — Assemblage complet 10 kN Methalox à pompes électriques (*powerpack* PGA `SE(3)`)
 - `PropulsionAssemblySpec`, `size_propulsion_assembly`, `route_se3_duct`, `route_nozzle_hugging_duct`, `build_propulsion_assembly`, `verify_propulsion_assembly`, `export_propulsion_assembly`
 - Réunit dans une seule `SparseGrid` le moteur monolithique LPBF (`RocketEngine`), les 2 *e-pumps* LOX et CH₄ symétriques à hauteur de tête placées par `Motor` PGA, leurs 2 moteurs brushless à 12 ailettes, la conduite LOX courbée `route_se3_duct`, la **conduite de descente CH₄ épousant le profil extérieur exact de la chambre, du col et du divergent de Rao (`route_nozzle_hugging_duct` + colliers-brides)**, et un treillis structural `Lattice`.
-- Vérification 3D bout-en-bout : aspiration pompe LOX → chambre, aspiration pompe CH₄ → 28/28 canaux régénératifs → plénum → chambre, zéro fuite croisée/externe, 0,0 mm³ de collision sur les 2 rotors, zéro rognage sur les 6 faces.
+- Vérification 3D bout-en-bout : aspiration pompe LOX → chambre, aspiration pompe CH₄ → tous les canaux régénératifs → plénum → chambre, zéro fuite croisée/externe, 0,0 mm³ de collision sur les 2 rotors, zéro rognage sur les 6 faces.
 
 ### `aerospike_engine.jl` — Moteur-fusée Aérospike toroïdal bi-régénératif (Prandtl-Meyer + LPBF `-Z`)
 - `AerospikeSpec`, `size_aerospike_engine`, `build_aerospike_engine`, `verify_aerospike_engine`, `export_aerospike_engine`

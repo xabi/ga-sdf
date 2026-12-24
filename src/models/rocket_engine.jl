@@ -11,7 +11,7 @@
 #
 #  Closed-loop internal propellant routing (single printable piece):
 #    1. Liquid Methane (Fuel) enters radial port (+X) on nozzle skirt →
-#       bottom annular torus → 28 tapered helical channels inside the Rao
+#       bottom annular torus → N tapered helical channels inside the Rao
 #       bell & chamber wall → feeds DIRECTLY into the Injector Fuel Plenum →
 #       7 coaxial fuel annuli → combustion chamber!
 #    2. Liquid Oxygen (LOX) enters axial port (+Z) on ellipsoidal dome →
@@ -35,7 +35,10 @@ struct RocketEngineSpec
     p_c_Pa             :: Float64
     OF_ratio           :: Float64
     fluid_ox           :: FluidProps
-    fluid_fuel         :: FluidProps
+    fluid_fuel         :: FluidProps    # liquid at the pump and inlet port
+    coolant            :: Symbol        # real-fluid table of the same fuel (:ch4)
+    p_fuel_cool_in_Pa  :: Float64       # fuel pressure at the regen inlet manifold
+    roughness_um       :: Float64       # channel roughness (LPBF) [µm]
     γ_gas              :: Float64
     T_c_K              :: Float64
     M_mol              :: Float64
@@ -82,7 +85,10 @@ function RocketEngineSpec(;
         p_c_Pa            = 3.0e6,
         OF_ratio          = 3.2,
         fluid_ox          = fluid(:lox),
-        fluid_fuel        = fluid(:ln2),     # LNG / Methane @ 111 K
+        fluid_fuel        = fluid(:lch4),    # liquid CH₄ @ 114 K (pump and inlet port)
+        coolant           = :ch4,
+        p_fuel_cool_in_Pa = 6.0e6,           # supercritical along the whole jacket
+        roughness_um      = 15.0,
         γ_gas             = 1.20,
         T_c_K             = 3550.0,
         M_mol             = 0.020,
@@ -121,7 +127,7 @@ function RocketEngineSpec(;
     n_elements ∈ (7, 19) || error("RocketEngineSpec: n_elements must be 7 or 19")
     RocketEngineSpec(
         Float64(thrust_N), Float64(p_c_Pa), Float64(OF_ratio),
-        fluid_ox, fluid_fuel,
+        fluid_ox, fluid_fuel, coolant, Float64(p_fuel_cool_in_Pa), Float64(roughness_um),
         Float64(γ_gas), Float64(T_c_K), Float64(M_mol),
         Float64(mu_g), Float64(cp_g), Float64(Pr_g),
         Float64(expansion_ratio), Float64(contraction_ratio),
@@ -146,6 +152,7 @@ plane `z_face_mm = nozzle.z_top_mm`.
 """
 struct RocketEngineSizing
     spec             :: RocketEngineSpec
+    feasible         :: Bool      # nozzle feasible and enough pressure left for the injector
     nozzle           :: RegenNozzleSizing
     # Coupled injector dimensions (matched exactly to nozzle.R_chamber_mm)
     m_dot_ox_kg_s    :: Float64
@@ -158,7 +165,10 @@ struct RocketEngineSizing
     element_rings    :: Vector{Tuple{Float64, Int}}
     dp_ox_Pa         :: Float64
     dp_fuel_inj_Pa   :: Float64
-    dp_fuel_total_Pa :: Float64   # regen jacket + injector fuel annulus
+    dp_fuel_trim_Pa  :: Float64   # excess jacket outlet pressure to throttle before the injector
+    dp_fuel_total_Pa :: Float64   # regen jacket + trim + injector fuel annulus
+    T_fuel_inj_K     :: Float64   # CH₄ temperature delivered by the regen jacket
+    ρ_fuel_inj_kg_m3 :: Float64   # its density in the injector plenum
     v_ox_m_s         :: Float64
     v_fuel_inj_m_s   :: Float64
     swirl_number     :: Float64
@@ -171,7 +181,7 @@ struct RocketEngineSizing
     h_swirl_cup_mm   :: Float64
     t_head_shell_mm  :: Float64
     r_ox_inlet_mm    :: Float64
-    R_fuel_plenum_mm :: Float64   # outer radius of injector fuel plenum (receives 28 regen channels)
+    R_fuel_plenum_mm :: Float64   # outer radius of injector fuel plenum (receives the regen channels)
     R_mount_flange_mm:: Float64
     R_bolt_circle_mm :: Float64
     t_mount_flange_mm:: Float64
@@ -181,7 +191,7 @@ end
 function Base.show(io::IO, e::RocketEngineSizing)
     n = e.nozzle
     p = e.spec
-    println(io, "RocketEngineSizing — Monolithic $(round(p.thrust_N/1e3,digits=1)) kN Methalox Thruster (feasible=$(n.feasible))")
+    println(io, "RocketEngineSizing — Monolithic $(round(p.thrust_N/1e3,digits=1)) kN Methalox Thruster (feasible=$(e.feasible))")
     @printf(io, "  Propulsion : Pc=%.2f MPa  O/F=%.2f  Isp=%.0f s  ṁ=%.2f kg/s (LOX=%.2f, CH4=%.2f)\n",
             p.p_c_Pa/1e6, p.OF_ratio, n.Isp_s, n.m_dot_tot_kg_s, e.m_dot_ox_kg_s, e.m_dot_fuel_kg_s)
     @printf(io, "  Envelope   : R_c=%.1f → R_t=%.1f → R_e=%.1f mm   H_total=%.1f mm\n",
@@ -190,8 +200,10 @@ function Base.show(io::IO, e::RocketEngineSizing)
             n.n_channels, n.r_ch_throat_mm, n.r_ch_max_mm, n.T_wall_hot_K, n.dp_Pa/1e3)
     @printf(io, "  Injector   : %d coaxial swirl elems (%d slots, S=%.2f)  r_ox=%.2f  gap_fuel=%.2f mm\n",
             p.n_elements, p.n_swirl_slots, e.swirl_number, e.r_ox_mm, e.gap_fuel_mm)
-    @printf(io, "  Feed ΔP    : ΔP_ox=%.0f kPa   ΔP_fuel_total=%.0f kPa (regen %.0f + inj %.0f)\n",
-            e.dp_ox_Pa/1e3, e.dp_fuel_total_Pa/1e3, n.dp_Pa/1e3, e.dp_fuel_inj_Pa/1e3)
+    @printf(io, "  Feed ΔP    : ΔP_ox=%.0f kPa   ΔP_fuel_total=%.0f kPa (regen %.0f + trim %.0f + inj %.0f)\n",
+            e.dp_ox_Pa/1e3, e.dp_fuel_total_Pa/1e3, n.dp_Pa/1e3, e.dp_fuel_trim_Pa/1e3, e.dp_fuel_inj_Pa/1e3)
+    @printf(io, "  Fuel state : CH4 injected at %.0f K, %.1f kg/m³, %.0f m/s\n",
+            e.T_fuel_inj_K, e.ρ_fuel_inj_kg_m3, e.v_fuel_inj_m_s)
 end
 
 # ─────────────────────────────────────────────────────────────
@@ -221,7 +233,9 @@ function size_rocket_engine(spec::RocketEngineSpec; verbose::Bool = true)
         contraction_ratio = spec.contraction_ratio,
         L_star_m          = spec.L_star_m,
         bell_frac         = spec.bell_frac,
-        coolant           = spec.fluid_fuel,
+        coolant           = spec.coolant,
+        p_cool_in_Pa      = spec.p_fuel_cool_in_Pa,
+        roughness_um      = spec.roughness_um,
         T_cool_in_K       = spec.T_fuel_in_K,
         dp_max_Pa         = spec.dp_regen_max_Pa,
         T_wall_max_K      = spec.T_wall_max_K,
@@ -261,13 +275,21 @@ function size_rocket_engine(spec::RocketEngineSpec; verbose::Bool = true)
 
     r_post_out_mm = r_ox_mm + spec.sleeve_t_mm
     dp_f_target   = spec.dp_frac_fuel_inj * spec.p_c_Pa
-    A_f_target    = m_fuel_el / (spec.Cd_fuel * sqrt(2.0 * spec.fluid_fuel.ρ * dp_f_target))
+    # The jacket delivers hot, gas-like CH₄: size the annulus on that state, not on the
+    # liquid. T is kept across the trim throttle (Joule-Thomson cooling neglected).
+    # An infeasible jacket has no outlet state; fall back to the liquid density.
+    T_f_inj = noz.T_cool_out_K
+    ρ_f_inj = isnan(T_f_inj) ? spec.fluid_fuel.ρ :
+              cryo_props(spec.coolant, spec.p_c_Pa + dp_f_target, T_f_inj).ρ
+    A_f_target    = m_fuel_el / (spec.Cd_fuel * sqrt(2.0 * ρ_f_inj * dp_f_target))
     r_f_out_hyd   = sqrt((r_post_out_mm * 1e-3)^2 + A_f_target / π) * 1e3
     gap_fuel_mm   = max(r_f_out_hyd - r_post_out_mm, spec.gap_min_mm)
     r_fuel_out_mm = r_post_out_mm + gap_fuel_mm
     A_f_act       = π * ((r_fuel_out_mm * 1e-3)^2 - (r_post_out_mm * 1e-3)^2)
-    dp_fuel_inj   = (m_fuel_el / (spec.Cd_fuel * A_f_act))^2 / (2.0 * spec.fluid_fuel.ρ)
-    v_fuel_inj    = m_fuel_el / (spec.fluid_fuel.ρ * A_f_act)
+    dp_fuel_inj   = (m_fuel_el / (spec.Cd_fuel * A_f_act))^2 / (2.0 * ρ_f_inj)
+    v_fuel_inj    = m_fuel_el / (ρ_f_inj * A_f_act)
+    dp_fuel_trim  = noz.cooling.p_out_Pa - (spec.p_c_Pa + dp_fuel_inj)
+    feasible      = noz.feasible && dp_fuel_trim >= 0.0
 
     # Ring placement strictly inside R_c with safe wall margin
     if spec.n_elements == 7
@@ -281,8 +303,8 @@ function size_rocket_engine(spec::RocketEngineSpec; verbose::Bool = true)
 
     # 3. Seamless hydraulic interface: Fuel plenum radius matches outer edge of regen channels!
     R_ch_top       = R_c + spec.t_hot_mm + noz.r_ch_max_mm
-    R_fuel_plenum  = R_ch_top + noz.r_ch_max_mm + 0.8   # envelopes all 28 rising channels cleanly
-    p_head_max     = spec.p_c_Pa + max(dp_ox_Pa, noz.dp_Pa + dp_fuel_inj)
+    R_fuel_plenum  = R_ch_top + noz.r_ch_max_mm + 0.8   # envelopes all rising channels cleanly
+    p_head_max     = max(spec.p_c_Pa + dp_ox_Pa, noz.cooling.p_out_Pa)
     σ_allow        = spec.σ_y_Pa / spec.safety_factor
     t_lame         = R_fuel_plenum * (sqrt((σ_allow + p_head_max) / (σ_allow - p_head_max)) - 1.0)
     t_head_shell   = max(t_lame, spec.t_cold_mm + 1.2, 3.0)
@@ -318,10 +340,11 @@ function size_rocket_engine(spec::RocketEngineSpec; verbose::Bool = true)
     total_height   = z_top_total - noz.z_exit_mm
 
     sizing = RocketEngineSizing(
-        spec, noz,
+        spec, feasible, noz,
         m_dot_ox, m_dot_fuel,
         r_ox_mm, r_slot_mm, r_post_out_mm, gap_fuel_mm, r_fuel_out_mm, rings,
-        dp_ox_Pa, dp_fuel_inj, noz.dp_Pa + dp_fuel_inj,
+        dp_ox_Pa, dp_fuel_inj, dp_fuel_trim, spec.p_fuel_cool_in_Pa - spec.p_c_Pa,
+        T_f_inj, ρ_f_inj,
         v_ox, v_fuel_inj, swirl_S,
         z_face_mm, t_face_mm, h_fuel_plenum, t_bulkhead_mm, H_dome_mm, h_swirl_cup,
         t_head_shell, r_ox_inlet_mm, R_fuel_plenum,
@@ -390,7 +413,7 @@ function _rocket_engine_geometry_params(e::RocketEngineSizing)
     r_ch_t = n.r_ch_throat_mm
     r_ch_w = n.r_ch_max_mm
 
-    r_ch_at(z::Float64) = r_ch_t + (r_ch_w - r_ch_t) * (1.0 - exp(-(z / max(0.85 * R_t, 12.0))^2))
+    r_ch_at(z::Float64) = _nozzle_channel_radius(z, r_ch_t, r_ch_w, R_t)
     function ch_center_r(z::Float64)
         slope = _nozzle_inner_slope(z, R_t, R_c, R_e, L_conv, L_div)
         sec_α = sqrt(1.0 + slope * slope)
@@ -456,7 +479,7 @@ end
 
 Build the complete monolithic 3D Methalox rocket engine in a single `SparseGrid`:
 - Converging-diverging Rao bell + cylindrical combustion chamber
-- 28 PGA-replicated tapered helical cooling channels feeding DIRECTLY from the
+- `n_channels` PGA-replicated tapered helical cooling channels feeding DIRECTLY from the
   bottom skirt torus into the Injector's Lower Fuel Plenum
 - Coaxial Swirl Injector Head (7 PGA-placed coaxial elements, 21 GA-rotated
   tangential swirl slots, internal `Lattice` dome ribs, axial LOX dome)
@@ -853,7 +876,7 @@ function build_rocket_engine(e::RocketEngineSizing;
     sparse_intersect!(posts_grid, outer_clip)
     sparse_union!(solid_grid, posts_grid)
 
-    # ── 4. Carve 28 PGA Helical Regen Channels (Bottom Torus → Directly into Injector Fuel Plenum!)
+    # ── 4. Carve PGA Helical Regen Channels (Bottom Torus → Directly into Injector Fuel Plenum!)
     n_pts = 104
     r_ch_top_f = Float32(R_c + t_hot + r_ch_w)
     z_ch_end = Float64(_engine_vault_z(e, r_ch_top_f)) + e.t_face_mm + 0.5 * e.h_fuel_plenum_mm
@@ -1027,7 +1050,7 @@ end
     verify_rocket_engine(model::RocketEngineModel; verbose=true) → NamedTuple
 
 End-to-end 3D voxel flood-fill verification on the monolithic engine:
-1. `fuel_regen_to_plenum`     : Fuel skirt inlet → 28/28 throat channels → Injector Fuel Plenum.
+1. `fuel_regen_to_plenum`     : Fuel skirt inlet → every throat channel → Injector Fuel Plenum.
 2. `fuel_reaches_chamber`     : Fuel skirt inlet → combustion chamber & throat (full path).
 3. `ox_reaches_chamber`       : LOX dome inlet → 21 swirl slots → 7 coaxial posts → chamber.
 4. `zero_internal_cross_leak` : With chamber plugged below injector face, LOX and Fuel
@@ -1109,7 +1132,7 @@ function verify_rocket_engine(model::RocketEngineModel; verbose::Bool = true)
 
     if verbose
         println("\n=== Monolithic Rocket Engine End-to-End Verification (3D flood-fill) ===")
-        println("  Fuel skirt → 28 ch → Injector plenum : $(fuel_to_plenum  ? "PASS" : "FAIL")  ($(n_fuel_int) vox)")
+        println("  Fuel skirt → regen ch → Injector plenum : $(fuel_to_plenum  ? "PASS" : "FAIL")  ($(n_fuel_int) vox)")
         println("  Channels open at throat              : $(n_open_throat) / $(n.n_channels)  $(n_open_throat == n.n_channels ? "PASS" : "FAIL")")
         println("  Fuel (regen) → chamber & throat      : $(fuel_to_chamber ? "PASS" : "FAIL")")
         println("  LOX  (swirl) → chamber & throat      : $(ox_to_chamber   ? "PASS" : "FAIL")  (internal=$(n_ox_int) vox)")
