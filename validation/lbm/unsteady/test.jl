@@ -1,8 +1,58 @@
 using Test, LinearAlgebra, GaSdf, StaticArrays
 include("transport.jl")
+include("channel.jl")
 include("mac.jl")
 include("convergence.jl")
 const TH = TransientHeat
+
+@testset "Oblique channel references and distance floors" begin
+    c = ObliqueChannel
+    @test c.reference(:plug) == 12
+    @test c.reference(:poiseuille) ≈ 140/17
+    @test c.reference(:layer,0.02) ≈ c.reference(:layer,0.02; intervals=8192) rtol=1e-8
+    @test TH.cut_weight(0.5,-0.5,0.0) == 2
+    @test TH.cut_weight(0.01,-0.99,0.1) == 10
+    @test TH.cut_weight(0.0,-1.0,0.05) == 20
+    @test_throws ArgumentError TH.cut_weight(0.0,-1.0,0.0)
+    @test_throws ArgumentError TH.cut_weight(1.0,0.1,0.1)
+    for profile in (:poiseuille,:plug), normal in c.NORMALS
+        worst(m) = maximum(abs(c.solve(normal,m,s; profile,mode=:cut).error) for s in c.PHASES)
+        m = round(Int,16norm(normal))
+        @test worst(m) < 0.01
+        @test worst(2m) < 0.30worst(m)
+    end
+end
+
+@testset "Reduced oblique solution satisfies full periodic transport" begin
+    normal, m, phase = (2,1,0), 12, 0.07
+    layer(i) = mod(2(i[1]-1)+i[2]-1,2m)
+    distance(k) = 0.5 - abs(mod((k+phase)/m + 0.5,2)-1)
+    φ = [distance(layer(i)) for i in CartesianIndices((2m,2m,3))]
+    mask = φ .> 0
+    # Unit k, density and heat capacity. Each wall has length L*√5.
+    water = (; k=1., ρ=1., cp=1.)
+    dx = norm(normal)/m
+    wet = 2*(2m*dx)*norm(normal)*(3dx)
+    @test_throws ArgumentError TH.geometry(mask,dx,water,wet; levelset=-φ)
+    @test_throws ArgumentError TH.geometry(mask,dx,water,wet; levelset=φ,match_area=true)
+    for (mode,opts) in ((:stair,(;)), (:area,(;match_area=true)),
+                        (:cut,(;levelset=φ)), (:cut10,(;levelset=φ,λmin=0.1)))
+        r = ObliqueChannel.solve(normal,m,phase; mode)
+        g = TH.geometry(mask,dx,water,wet; opts...)
+        @test wet/g.voxel_area ≈ norm(normal)/sum(normal)
+        θ = [r.θ[layer(i)+1] for i in g.sites]
+        u = [SVector(0.,0.,r.u[layer(i)+1]) for i in g.sites]
+        a = TH.project(g,u)
+        rhs = similar(θ)
+        integrals = TH.rhs!(rhs,θ,g,a,a,0.0)
+        @test maximum(abs,rhs) < 1e-11
+        @test 2TH.summary(g,integrals,1.,0.).h_W_m2K ≈ r.Nu
+        @test a.rate ≈ maximum(g.diag .+ a.vz)/dx
+        step = TH.advance!(θ,similar(θ),rhs,g,a,a,0.5/a.rate)
+        @test step.steps == 2
+        @test θ ≈ [r.θ[layer(i)+1] for i in g.sites]
+    end
+end
 
 @testset "Staggered faces, periodic seam and wet area" begin
     mask = falses(6,5,4)

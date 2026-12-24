@@ -57,10 +57,9 @@ Les [cinq calculs](sensitivity.csv) utilisent le même solveur thermique CPU.
 L’écart entre demi-fenêtres reste sous 0,2 % de la puissance moyenne et
 l’erreur relative du bilan avec stockage sous 8 × 10⁻¹⁵ par période.
 L’accord entre sources de vitesse laisse ouverte l’erreur commune de paroi.
-Les 5 206 W ne constituent donc pas une borne basse garantie. Pour tester
-la géométrie, on peut comparer un canal entre plaques aligné puis incliné
-à solution analytique identique, en traitant localement la surface de
-chaque portion de paroi et sa distance normale au centre du voxel.
+Les 5 206 W ne constituent donc pas une borne basse garantie. Le
+[banc entre plaques](#canal-oblique) isole la contribution du traitement
+de paroi.
 
 ### Modèle sous-maille du circuit chaud
 
@@ -110,6 +109,90 @@ l’aire mesurée restent inchangés. Cette pondération uniforme sert à tester
 la sensibilité. Elle ignore l’orientation et la distance locales à la paroi.
 Le rapport d’aires varie peu (0,63442 à 64³ et 0,63725 à 80³). Sa variation
 seule explique difficilement la hausse de puissance avec le raffinement.
+
+## Canal oblique
+
+Le [banc](channel.jl) garde la largeur H et la vitesse moyenne égales à 1.
+On impose un gradient longitudinal de paroi unitaire et une vitesse parallèle
+aux plaques. Le diamètre hydraulique vaut 2H. Le tableau donne l’erreur
+relative maximale en valeur absolue sur Nu pour cinq orientations et cinq
+positions de paroi. Le [CSV complet](channel.csv) donne aussi la moyenne
+signée et les extrêmes par orientation, en fractions.
+
+| Profil | H/Δx visé | Mi-maille | Aire globale | Distance locale | Distance ≥ 0,10 Δx le long du lien |
+|---|---:|---:|---:|---:|---:|
+| Plat, Nu = 12 | 16 | 1,56 % | 7,49 % | 0,76 % | 0,87 % |
+| Plat, Nu = 12 | 32 | 0,94 % | 3,90 % | 0,19 % | 0,45 % |
+| Poiseuille, Nu = 140/17 | 16 | 1,38 % | 5,18 % | 0,88 % | 1,50 % |
+| Poiseuille, Nu = 140/17 | 32 | 0,73 % | 2,69 % | 0,22 % | 0,54 % |
+| Diffusivité variable, δ/Δx = 0,8 | 20 | 5,89 % | 18,57 % | 10,60 % | 13,05 % |
+| Diffusivité variable, δ/Δx = 0,4 | 20 | 24,99 % | 33,67 % | 15,87 % | 17,73 % |
+
+**La distance locale améliore les deux cas analytiques bien résolus.**
+Son avantage disparaît dans certains cas à couche mince. La mi-maille
+reste la référence pour les traces LBM. Le banc ne quantifie ni l’erreur
+sur la puissance du gyroïde ni le décalage entre paroi hydrodynamique
+et thermique en présence d’advection transverse.
+
+### Géométrie et références
+
+Pour une normale entière **p** parmi (1,0,0), (2,1,0), (3,2,0), (1,1,0)
+et (1,1,1), on utilise 2m points par axe, avec m l’entier le plus proche
+du produit de H/Δx visé par ‖**p**‖. Le champ stationnaire dépend seulement
+de la couche **p**·**i** modulo 2m. Les m couches fluides sont espacées
+de Δx/‖**p**‖. La première se situe à 0,05, 0,15, 0,25, 0,35 ou 0,45 fois
+cet espacement de la plaque. La réflexion couvre les positions symétriques.
+La réduction conserve chaque lien cartésien. Un test réinjecte la solution
+pour (2,1,0) dans le transport 3D périodique avec vitesse selon z.
+
+Pour les profils plat et parabolique, la solution de −θ″ = u entre deux
+plaques à déficit nul donne ∫uθ = 1/12 et 17/140. Avec les unités choisies,
+Nu = 1/∫uθ. Le profil synthétique à couche mince prend u(s) = 9(1−(2s)⁸)/8
+et α = 1+(d/δ)³, où s est la distance signée au centre et d la distance
+à la paroi. La référence indépendante intègre F²/α par quadrature de Simpson,
+avec F(s) = ∫₀ˢ u. Les valeurs de δ/Δx constituent des cas de sensibilité
+distincts. Ce profil ne modélise pas la turbulence du gyroïde.
+
+Pour le mode `cut`, l’intersection d’un lien avec la paroi est à la fraction
+λ = φᵢ/(φᵢ−φⱼ), avec φ positif dans le fluide. Sur un plan, 1/λ inclut déjà
+la projection d’aire et la distance normale. Les variantes `cut05`, `cut10`
+et `cut25` imposent un minimum de 0,05, 0,10 et 0,25 à λ. L’option
+`levelset` de `TransientHeat.geometry` modifie la diffusion vers la paroi
+et la borne de stabilité explicite. Le limiteur d’advection conserve son
+point fantôme à mi-maille. Aucun seuil n’a été choisi pour le dimensionnement.
+
+### Contrôle exploratoire sur le gyroïde à 48³
+
+Les essais séparés d’Agy sur les traces LBM à pleine cadence donnent
+7 446, 8 516 et 9 055 W pour des seuils de 0,25, 0,10 et 0,05, contre
+7 198 W à mi-maille. Cette sensibilité empêche de retenir une nouvelle
+puissance de référence. Ces essais proviennent d’un prototype séparé
+du banc reproductible entre plaques.
+
+Un second contrôle côté chaud utilise un champ sur quatre. Les faces à
+λ < 0,10 représentent 8,72 % des faces de paroi. Leur part du flux change
+fortement alors que le flux thermique total de la cellule, contraint par
+le gradient imposé et le débit, reste entre 0,1686 et 0,1694 W.
+
+| Vitesses | Part du flux à mi-maille | Part du flux au seuil 0,05 | Déficit moyen à mi-maille | Déficit moyen au seuil 0,05 |
+|---|---:|---:|---:|---:|
+| LBM | 7,79 % | 31,07 % | 0,09758 K | 0,07125 K |
+| WaterLily MAC | 7,31 % | 29,24 % | 0,10074 K | 0,07722 K |
+
+Les deux calculs gardent des volumes thermiques entiers, le même masque
+et la même projection. On ne peut donc pas isoler l’effet du décalage entre
+parois hydrodynamique et thermique en soustrayant leurs variations de h.
+Une comparaison sur un maillage conforme à la paroi fournirait un contrôle
+indépendant.
+
+### Reproduction du banc entre plaques
+
+Pour reproduire le tableau depuis la racine du dépôt, exécuter
+
+```sh
+julia --project=. -t 1 validation/lbm/unsteady/channel.jl > channel.csv
+julia --project=. -t 1 validation/lbm/unsteady/test.jl
+```
 
 ## Résultats à 64³
 

@@ -11,7 +11,38 @@ struct Face
     right::Int32
 end
 
-function geometry(mask, dx, water, wet; match_area=false)
+# Fraction of a grid link to a Dirichlet wall. For a plane the inverse
+# fraction already includes the projected area of this particular face.
+function cut_weight(inside, outside, λmin)
+    inside >= 0 && outside <= 0 && inside > outside && 0 <= λmin <= 1 ||
+        throw(ArgumentError("invalid wall crossing or distance floor"))
+    λ = max(inside/(inside-outside),λmin)
+    λ > 0 || throw(ArgumentError("wall at fluid centre needs a positive distance floor"))
+    inv(λ)
+end
+
+function cut_walls(sites, nbr, φ, λmin)
+    conductance = zeros(length(sites))
+    for (i,p) in enumerate(sites), q in 1:6
+        iszero(nbr[q,i]) || continue
+        axis = (q+1)÷2
+        offset = isodd(q) ? 1 : -1
+        j = mod1(p[axis]+offset,size(φ,axis))
+        other = CartesianIndex(Base.setindex(Tuple(p),j,axis))
+        conductance[i] += cut_weight(φ[p],φ[other],λmin)
+    end
+    conductance
+end
+
+function geometry(mask, dx, water, wet; match_area=false, levelset=nothing, λmin=0.0)
+    if isnothing(levelset)
+        iszero(λmin) || throw(ArgumentError("distance floor requires a level set"))
+    else
+        !match_area || throw(ArgumentError("cannot combine wall distance and area weighting"))
+        axes(levelset) == axes(mask) || throw(DimensionMismatch())
+        all(isfinite,levelset) && all(i -> mask[i] ? levelset[i] >= 0 : levelset[i] <= 0,
+                                     eachindex(mask)) || throw(ArgumentError("invalid level set"))
+    end
     sites = findall(mask)
     N = length(sites)
     nbr, _ = GaSdf._heat_faces(mask, sites, fill((0.,0.,0.), N))
@@ -41,8 +72,13 @@ function geometry(mask, dx, water, wet; match_area=false)
     voxel_area = sum(wall_faces)*dx^2
     # Sensitivity only. Keep the same half-cell distance and advection stencil.
     weight = match_area ? wet/voxel_area : 1.0
-    walls = (2κ*weight) .* wall_faces
-    diag = κ .* (6 .+ (2weight-1).*wall_faces)
+    if isnothing(levelset)
+        walls = (2κ*weight) .* wall_faces
+        diag = κ .* (6 .+ (2weight-1).*wall_faces)
+    else
+        walls = κ .* cut_walls(sites,nbr,levelset,λmin)
+        diag = κ .* (6 .- wall_faces) .+ walls
+    end
     (; sites, faces, spans, factor, dx, κ, walls, diag, wet, voxel_area, capacity=water.ρ*water.cp)
 end
 
