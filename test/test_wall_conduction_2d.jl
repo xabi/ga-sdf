@@ -1,0 +1,136 @@
+using Test
+using GaSdf
+
+@testset "Supercritical Film (Jackson-Hall) & 2D Wall Conduction Solvers" begin
+    # 1. Extended CoolProp tables (up to 1200 K) & pseudocritical temperature T_pc(p)
+    @test cryo_props(:ch4, 8e6, 1000.0).ρ > 10.0
+    @test cryo_props(:o2,  8e6, 1000.0).ρ > 20.0
+    @test cryo_pseudocritical_T(:ch4, 6e6) < cryo_pseudocritical_T(:ch4, 8e6) < cryo_pseudocritical_T(:ch4, 10e6)
+    @test cryo_pseudocritical_T(:o2,  6e6) < cryo_pseudocritical_T(:o2,  8e6) < cryo_pseudocritical_T(:o2,  10e6)
+    @test 195.0 < cryo_pseudocritical_T(:ch4, 6e6) < 205.0
+    @test 165.0 < cryo_pseudocritical_T(:o2,  8e6) < 172.0
+
+    # 2. Jackson-Hall / Cook supercritical film factor invariants
+    @test jackson_hall_factor(:ch4, 8e6, 300.0, 280.0).factor == 1.0      # cooling / no heating
+    jh_fix  = jackson_hall_factor(:ch4, 8e6, 294.0, 830.0; variant = :fixed_n)
+    jh_cook = jackson_hall_factor(:ch4, 8e6, 294.0, 830.0; variant = :cook)
+    jh_2002 = jackson_hall_factor(:ch4, 8e6, 200.0, 900.0; variant = :jackson2002)
+    @test 0.5 < jh_fix.factor < 0.9 && !jh_fix.clamped && jh_fix.extrapolated_eos
+    @test isapprox(jh_fix.factor, jh_cook.factor; rtol = 0.20)
+    @test jh_2002.n > 0.8 && jh_2002.factor < 0.5
+    # Clamping above 1200 K is explicitly flagged (never silent)
+    @test jackson_hall_factor(:o2, 8e6, 150.0, 1500.0).clamped
+    @test !jackson_hall_factor(:o2, 8e6, 150.0, 900.0).extrapolated_eos
+
+    # 3. Analytical benchmark A — Hollow circular annulus (tests Cauchy projection Δs = Δf·|e_f·n|
+    #    and exact radial distance on curved boundaries: exact Q = 2π λ ΔT / ln(r_out / r_in))
+    function annulus_q_err(N::Int)
+        r_in = 0.8e-3; r_out = 2.0e-3; λ = 320.0; T_in = 200.0; T_out = 800.0
+        L = 2.2e-3; dx = L / N
+        xs = [(i - 0.5) * dx for i in 1:N]
+        ys = [(j - 0.5) * dx for j in 1:N]
+        solid = BitMatrix(undef, N, N)
+        d_in  = Matrix{Float64}(undef, N, N)
+        d_out = Matrix{Float64}(undef, N, N)
+        for j in 1:N, i in 1:N
+            r = hypot(xs[i], ys[j])
+            d_in[i, j]  = r - r_in
+            d_out[i, j] = r_out - r
+            solid[i, j] = (r >= r_in && r <= r_out)
+        end
+        aC = zeros(N, N); aW = zeros(N, N); aE = zeros(N, N); aS = zeros(N, N); aN = zeros(N, N); rhs = zeros(N, N)
+        in_faces = Tuple{Int,Int,Float64,Float64}[]
+        dmin = 0.1 * dx
+        for j in 1:N, i in 1:N
+            solid[i, j] || continue
+            for (di, dj, is_x) in ((-1,0,true),(1,0,true),(0,-1,false),(0,1,false))
+                ni, nj = i + di, j + dj
+                (1 <= ni <= N && 1 <= nj <= N) || continue
+                if solid[ni, nj]
+                    g = λ
+                    di == -1 && (aW[i,j] = g); di == 1 && (aE[i,j] = g)
+                    dj == -1 && (aS[i,j] = g); dj == 1 && (aN[i,j] = g)
+                    aC[i,j] += g
+                else
+                    xf = is_x ? (i - 0.5 + 0.5 * di) * dx : xs[i]
+                    yf = is_x ? ys[j] : (j - 0.5 + 0.5 * dj) * dx
+                    rf = max(hypot(xf, yf), 1e-12)
+                    proj = is_x ? abs(xf / rf) : abs(yf / rf)
+                    ds_t = dx * proj
+                    if hypot(xs[ni], ys[nj]) < r_in
+                        dw = max(d_in[i, j], dmin)
+                        g = λ * ds_t / dw
+                        aC[i,j] += g; rhs[i,j] += g * T_in
+                        push!(in_faces, (i, j, ds_t, dw))
+                    else
+                        dw = max(d_out[i, j], dmin)
+                        g = λ * ds_t / dw
+                        aC[i,j] += g; rhs[i,j] += g * T_out
+                    end
+                end
+            end
+        end
+        T = fill(500.0, N, N)
+        GaSdf._solve_fv_pcg!(T, solid, aC, aW, aE, aS, aN, rhs)
+        Q_quarter = sum(λ * ds_t / dw * (T[i, j] - T_in) for (i, j, ds_t, dw) in in_faces)
+        Q_exact   = 0.25 * 2π * λ * (T_out - T_in) / log(r_out / r_in)
+        perim_err = abs(sum(f[3] for f in in_faces) / (0.5 * π * r_in) - 1.0)
+        (rel_Q = abs(Q_quarter / Q_exact - 1.0), perim_err)
+    end
+    e24 = annulus_q_err(24)
+    e48 = annulus_q_err(48)
+    e96 = annulus_q_err(96)
+    @test e48.perim_err < 0.015 && e96.perim_err < 0.010   # zero +27% staircase perimeter bias!
+    @test e48.rel_Q < 0.025 && e96.rel_Q < 0.015
+    @test e96.rel_Q < e24.rel_Q
+
+    # 4. Analytical benchmark B — High-conductivity limit of `solve_channel_wall_2d`:
+    #    as λ → ∞ (Bi → 0), wall becomes isothermal and T_2d must match exact 1D balance!
+    iso = solve_channel_wall_2d(w_eff_m = 4.0e-3, r_ch_m = 0.8e-3, t_hot_m = 1.0e-3, t_cold_m = 2.0e-3,
+                                λ_wall = 1.0e6, h_g = 1.0e4, T_aw_K = 3000.0, h_c = 4.0e4, T_cool_K = 200.0,
+                                nx = 48, ny = 80)
+    @test iso.Q_balance_rel < 1e-7
+    @test abs(iso.perim_ratio - 1.0) < 0.01
+    @test isapprox(iso.T_wall_hot_max_K, iso.T_1d_hot_K; rtol = 5e-3)
+    @test (iso.T_wall_hot_max_K - iso.T_wall_hot_min_K) < 1.0
+
+    # 5. Physical rib hotspot & grid convergence on aerospike channel cross-section
+    a = size_aerospike_engine(AerospikeSpec(); verbose = false)
+    st_up = a.cooling.fuel_up.profile[argmax([s.T_wall_hot_K for s in a.cooling.fuel_up.profile])]
+    r_w   = GaSdf._aerospike_spike_r(a, st_up.z_mm)
+    r_ch  = GaSdf._aerospike_spike_ch_r(a, a.spec, st_up.z_mm)
+    β     = GaSdf._aerospike_spike_helix_deg(a, a.spec, st_up.z_mm)
+    w_eff = (2π * r_w / a.spec.n_channels) * cosd(β) * 1e-3
+    r24 = solve_channel_wall_2d(w_eff_m = w_eff, r_ch_m = r_ch * 1e-3,
+                                t_hot_m = a.spec.t_hot_mm * 1e-3, t_cold_m = a.spec.t_cold_mm * 1e-3,
+                                λ_wall = a.spec.λ_wall_W_mK, h_g = st_up.h_g, T_aw_K = st_up.T_aw_K,
+                                h_c = st_up.h_c, T_cool_K = st_up.T_cool_K, nx = 24, ny = 40)
+    r48 = solve_channel_wall_2d(w_eff_m = w_eff, r_ch_m = r_ch * 1e-3,
+                                t_hot_m = a.spec.t_hot_mm * 1e-3, t_cold_m = a.spec.t_cold_mm * 1e-3,
+                                λ_wall = a.spec.λ_wall_W_mK, h_g = st_up.h_g, T_aw_K = st_up.T_aw_K,
+                                h_c = st_up.h_c, T_cool_K = st_up.T_cool_K, nx = 48, ny = 80)
+    @test r48.Q_balance_rel < 1e-9
+    @test r48.T_wall_hot_max_K > r48.T_wall_hot_min_K       # rib center hotter than channel center
+    @test r48.dT_2d_vs_1d_K > 15.0                          # real fin resistance > 1D η_f = 1
+    @test abs(r48.T_wall_hot_max_K - r24.T_wall_hot_max_K) / r48.T_wall_hot_max_K < 0.01
+
+    # 6. 2D axisymmetric sonic cowl lip solver: energy balance, grid convergence & near-tip cooling effect
+    lip_c = solve_cowl_lip_2d(a; dr_mm = 0.25, dz_mm = 0.25, film_model = :none)
+    lip_f = solve_cowl_lip_2d(a; dr_mm = 0.15, dz_mm = 0.15, film_model = :none)
+    lip_jh = solve_cowl_lip_2d(a; dr_mm = 0.20, dz_mm = 0.20, film_model = :fixed_n)
+    lip_near = solve_cowl_lip_2d(a; dr_mm = 0.20, dz_mm = 0.20,
+                                 z_lip_ring_mm = 2.0, r_lip_ring_mm = 1.2,
+                                 r_lip_center_mm = a.R_e_mm + 4.5, film_model = :none)
+    @test lip_f.Q_balance_rel < 1e-9 && lip_jh.Q_balance_rel < 1e-9
+    @test abs(lip_f.T_lip_tip_K - lip_c.T_lip_tip_K) / lip_f.T_lip_tip_K < 0.02
+    @test lip_f.tip_to_torus_mm > 9.0                       # documents the current uncooled lip cantilever
+    @test lip_jh.T_lip_tip_K > lip_f.T_lip_tip_K            # supercritical film deterioration raises tip T
+    @test lip_near.T_lip_tip_K < lip_f.T_lip_tip_K - 400.0  # bringing torus near tip dramatically lowers T
+
+    # 7. End-to-end diagnostic audit runs cleanly without altering default sizing
+    aud = audit_aerospike_thermal_2d(a; verbose = false)
+    @test aud.cooling_jh_fixed.fuel_up.T_wall_hot_max_K > aud.cooling_base.fuel_up.T_wall_hot_max_K + 200.0
+    @test aud.cooling_jh_fixed.ox.T_wall_hot_max_K      > aud.cooling_base.ox.T_wall_hot_max_K + 400.0
+    @test aud.lip_2side.T_lip_tip_K >= aud.lip_jh.T_lip_tip_K
+    @test aud.lip_jh_lam.T_lip_tip_K > aud.lip_jh.T_lip_tip_K
+end

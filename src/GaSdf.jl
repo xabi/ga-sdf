@@ -44,6 +44,7 @@ include(joinpath("models", "centrifugal_pump.jl"))
 include(joinpath("models", "propulsion_assembly.jl"))
 include(joinpath("models", "aerospike_engine.jl"))
 include(joinpath("models", "aerospike_cooling.jl"))
+include(joinpath("physics", "wall_conduction_2d.jl"))
 
 # ── Exports ───────────────────────────────────────────────────
 
@@ -135,6 +136,8 @@ export analyze_overhang, find_best_build_orientation, check_build_volume, export
 # Physics constants & fluid properties
 export R_univ, g0, σ_SB
 export fluid, FLUIDS, cryo_props, cryo_saturation, cryo_temperature, cryo_critical, cryo_orifice_flow
+export cryo_pseudocritical_T, jackson_hall_factor
+export solve_channel_wall_2d, solve_cowl_lip_2d, audit_aerospike_thermal_2d
 export lbm_flow, lbm_mean_flow, periodic_heat
 
 # Turbulent flow
