@@ -124,14 +124,18 @@ end
 
 """
     _march_coolant(spec, fluid, m_ch, p_in, T_in, stations, gas_at, c_star, D_t;
-                   dp_inlet_Pa=0.0, unheated_in_m=0.0, unheated_out_m=0.0, turn=nothing)
+                   dp_inlet_Pa=0.0, unheated_in_m=0.0, unheated_out_m=0.0, turn=nothing,
+                   momentum=false)
 
 March one channel. `stations` is a vector of `(z, r_wall, r_ch, w_hot, dl, ds, κ)` in
 flow order (mm, except `dl`, `ds` in m); `dp_inlet_Pa` accounts for an upstream
-cold feeder/downcomer drop, and `turn = (index, K)` adds a local loss.
+cold feeder/downcomer drop, and `turn = (index, K)` adds a local loss. With
+`momentum = true`, the static-pressure change `(ṁ/A)·Δv` of the expanding, accelerating
+coolant is included (used by `regen_nozzle`; the aerospike loops neglect it).
 """
 function _march_coolant(spec, fluid::Symbol, m_ch, p_in, T_in, stations, gas_at, c_star, D_t;
-                        dp_inlet_Pa = 0.0, unheated_in_m = 0.0, unheated_out_m = 0.0, turn = nothing)
+                        dp_inlet_Pa = 0.0, unheated_in_m = 0.0, unheated_out_m = 0.0, turn = nothing,
+                        momentum::Bool = false)
     ε = spec.roughness_um * 1e-6
     p = p_in - dp_inlet_Pa
     h = cryo_props(fluid, p, T_in).h
@@ -145,6 +149,7 @@ function _march_coolant(spec, fluid::Symbol, m_ch, p_in, T_in, stations, gas_at,
     prof = NamedTuple[]
     status = :ok
     Q = 0.0
+    v_prev = NaN
     for (i, st) in enumerate(stations)
         sat = cryo_saturation(fluid, p)
         if sat !== nothing && h >= sat.h_liq
@@ -159,6 +164,8 @@ function _march_coolant(spec, fluid::Symbol, m_ch, p_in, T_in, stations, gas_at,
         props = cryo_props(fluid, p, T)
         D = 2e-3 * st.r_ch
         v = m_ch / (props.ρ * π * D^2 / 4)
+        momentum && i > 1 && (p -= m_ch / (π * D^2 / 4) * (v - v_prev))
+        v_prev = v
         Re = reynolds(props.ρ, v, D, props.μ)
         h_c = gnielinski(Re, props.Pr, props.k, D) * coil_nusselt_factor(st.κ)
         gas = gas_at(st.z)

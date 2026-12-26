@@ -67,7 +67,7 @@ const FLUIDS = Dict{Symbol, FluidProps}(
     :rp1       => FluidProps( 810.0, 1.60e-3,  0.130, 25.0,  2000.0, "RP-1 @ 293 K"),
     # LH2 @ 20 K, 1 atm — Source: NIST
     :lh2       => FluidProps(  70.8, 1.30e-5,  0.099,  1.25, 9668.0, "LH2 @ 20 K"),
-    # LN2 @ 77 K (kept as the CH₄ proxy of regen_nozzle / rocket_engine); real CH₄: :lch4
+    # LN2 @ 77 K; liquid CH₄ is :lch4 (temperature-dependent CH₄: cryo_props)
     :ln2       => FluidProps( 808.0, 1.62e-4,  0.152,  2.13, 2090.0, "LN2 @ 77 K"),
     :lch4      => FluidProps( 422.6, 1.163e-4, 0.1849, 2.17, 3453.0, "LCH4 @ 114 K, 4 MPa (CoolProp)"),
 )

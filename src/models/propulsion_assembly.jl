@@ -13,7 +13,7 @@
 #
 #  Components unified in a single SparseGrid via PGA `Motor` frames:
 #    1. Central Monolithic 10 kN Methalox `RocketEngine` (at Motor())
-#       - Rao bell + 28 helical regen channels + 7-element coaxial swirl injector
+#       - Rao bell + helical regen channels + 7-element coaxial swirl injector
 #    2. LOX Electric Centrifugal Pump (`-X` side, placed via `M_lox_pump::Motor`)
 #       - Matched to exact engine LOX flow (2.43 kg/s @ 40 bar, 32k rpm)
 #       - Finned brushless electric motor housing bolted to rear `-Z` flange
@@ -777,7 +777,7 @@ end
 End-to-end 3D voxel flood-fill & rotor-stator interference verification across
 the ENTIRE electric-pump-fed Methalox propulsion system:
 1. `lox_end_to_end`          : LOX e-Pump suction → volute → SE(3) duct → LOX dome → swirl posts → chamber & throat.
-2. `fuel_end_to_end`         : CH₄ e-Pump suction → volute → SE(3) duct → skirt torus → 28/28 regen channels → Fuel plenum → chamber & throat.
+2. `fuel_end_to_end`         : CH₄ e-Pump suction → volute → SE(3) duct → skirt torus → every regen channel → Fuel plenum → chamber & throat.
 3. `zero_internal_cross_leak`: With combustion chamber plugged below injector face, LOX and CH₄ circuits are 100% disjoint.
 4. `zero_exterior_leak`      : Zero wall breach anywhere on pumps, curved ducts, or engine jacket.
 5. `zero_rotor_stator_clash` : Both impellers + shafts spin freely with 0.0 mm³ overlap against all static structure & motor cans.

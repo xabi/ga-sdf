@@ -7,7 +7,6 @@ using GaSdf
         p_c_Pa          = 3.0e6,
         expansion_ratio = 6.0,
         spiral_turns    = 0.45,
-        coolant         = fluid(:ln2),
         λ_wall_W_mK     = 320.0,
     )
 
@@ -22,6 +21,22 @@ using GaSdf
     @test sizing.n_channels >= 8
     @test sizing.h_g_W_m2K > 1_000.0
     @test sizing.h_cool_W_m2K > 5_000.0
+
+    # Real CH₄ march: supercritical end to end, heat pickup closes the energy balance
+    m = sizing.cooling
+    @test spec.coolant === :ch4
+    @test m.status === :ok
+    @test m.p_out_Pa > cryo_critical(:ch4).p_crit
+    @test m.T_out_K ≈ sizing.T_cool_out_K
+    dh = cryo_props(:ch4, m.p_out_Pa, m.T_out_K).h -
+         cryo_props(:ch4, spec.p_cool_in_Pa, spec.T_cool_in_K).h
+    @test m.Q_channel_W * sizing.n_channels ≈ sizing.m_dot_cool_kg_s * dh rtol=0.01
+    @test maximum(s.T_wall_hot_K for s in m.profile) == sizing.T_wall_hot_K
+
+    # At a subcritical supply (chamber + former jacket + injector ΔP) the methane boils
+    low = size_regen_nozzle(RegenNozzleSpec(p_cool_in_Pa = 4.25e6); verbose=false)
+    @test !low.feasible
+    @test low.cooling.status === :boiling
 
     # 2. Build 3D SparseGrid geometry with PGA helical channels + toroidal manifolds
     model = build_regen_nozzle(sizing; resolution=0.40f0, verbose=true)
