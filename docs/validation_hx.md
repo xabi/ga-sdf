@@ -308,10 +308,10 @@ Le détail des contrôles indépendants est consigné dans
   consacrer plusieurs jours à un `L4` instationnaire sur ce cœur surdimensionné,
   la suite cible directement une **recherche de volume minimal** sous critères
   explicites (budget `25 kPa` par circuit cœur + forfait collecteurs `1,25 ρ v²`,
-  **décote de marge `× 0,7` appliquée aux coefficients `h` 1D**, géométrie mesurée
-  et `Δp` LBM directe, sans calage sur OpenFOAM ni règle de trois à partir des
-  `10,9 kW`), suivie d’une vérification OpenFOAM et d’une convergence en maillage
-  sur le candidat compact retenu.
+  **présélection avec décote `× 0,7` sur `h` 1D**, géométrie mesurée et `Δp` LBM
+  directe, sans calage sur OpenFOAM ni règle de trois à partir des `10,9 kW`),
+  suivie d’une **validation par CFD instationnaire (avec `h` CFD `× 0,7`)** et
+  d’une convergence en maillage sur le candidat compact retenu.
 
 ### Exemple reproductible sur grille grossière
 
