@@ -45,6 +45,20 @@ using GaSdf
     @test spec.n_elements * spec.Cd_ox   * A_ox   * ox.ρ_exit  * ox.v_m_s  ≈ sizing.m_dot_ox_kg_s   rtol = 1e-3
     @test spec.n_elements * spec.Cd_fuel * A_fuel * ch4.ρ_exit * ch4.v_m_s ≈ sizing.m_dot_fuel_kg_s rtol = 1e-3
     @test sizing.dp_ox_trim_Pa > 0.0 && sizing.dp_fuel_trim_Pa > 0.0
+    # Sonic channel-exit trim orifices sized on real-gas expansion for all 3 outlet sets
+    ot, fut, fdt = sizing.ox_trim, sizing.fuel_up_trim, sizing.fuel_dn_trim
+    @test ot.active  && ot.single_phase  && ot.choked
+    @test fut.active && fut.single_phase && fut.choked
+    @test fdt.active && fdt.single_phase && fdt.choked
+    @test 0.80 < sizing.r_ox_trim_mm      < spec.r_ch_cowl_mm
+    @test 0.60 < sizing.r_fuel_up_trim_mm < spec.r_ch_base_mm
+    @test 0.90 < sizing.r_fuel_dn_trim_mm < 1.9
+    @test spec.n_cowl_channels * spec.Cd_trim * π * (sizing.r_ox_trim_mm * 1e-3)^2      * ot.G  ≈
+          sizing.m_dot_ox_kg_s rtol = 1e-6
+    @test spec.n_channels      * spec.Cd_trim * π * (sizing.r_fuel_up_trim_mm * 1e-3)^2 * fut.G ≈
+          sizing.m_dot_fuel_kg_s * (1.0 - sizing.cooling.fuel_split_dn) rtol = 1e-6
+    @test 6                    * spec.Cd_trim * π * (sizing.r_fuel_dn_trim_mm * 1e-3)^2 * fdt.G ≈
+          sizing.m_dot_fuel_kg_s * sizing.cooling.fuel_split_dn rtol = 1e-6
     # A wider printed gap must lower the fuel pressure drop
     wide = size_aerospike_engine(AerospikeSpec(gap_min_mm = 1.2); verbose = false)
     @test wide.gap_fuel_mm == 1.2 && wide.dp_fuel_inj_Pa < 0.5 * sizing.dp_fuel_inj_Pa
@@ -60,6 +74,9 @@ using GaSdf
     @test length(model.lower_ch_centers)     == spec.n_lower_channels
     @test length(model.return_riser_centers) == 6
     @test length(model.cowl_ch_centers)      == spec.n_cowl_channels
+    @test length(model.ox_trim_centers)      == spec.n_cowl_channels
+    @test length(model.fuel_up_trim_centers) == spec.n_channels
+    @test length(model.fuel_dn_trim_centers) == 6
     @test length(model.element_centers)   == spec.n_elements
     @test length(model.bolt_centers)      == spec.n_bolts
     @test sparse_volume_mm3(model.solid)  > 200_000.0
@@ -74,6 +91,13 @@ using GaSdf
     @test verif.return_risers_open   == 6
     @test verif.ox_cowl_loop_to_plenum
     @test verif.cowl_channels_open == spec.n_cowl_channels
+    @test verif.ox_trim_open       == spec.n_cowl_channels
+    @test verif.fuel_up_trim_open  == spec.n_channels
+    @test verif.fuel_dn_trim_open  == 6
+    # Verify all 3 narrowed throats are physically carved (SDF at center < upstream channel radius)
+    @test 0.4 * sizing.r_ox_trim_mm      < model.solid[GaSdf._world_to_idx(model.solid, model.ox_trim_centers[1])...]      < spec.r_ch_cowl_mm
+    @test 0.4 * sizing.r_fuel_up_trim_mm < model.solid[GaSdf._world_to_idx(model.solid, model.fuel_up_trim_centers[1])...] < spec.r_ch_base_mm
+    @test 0.4 * sizing.r_fuel_dn_trim_mm < model.solid[GaSdf._world_to_idx(model.solid, model.fuel_dn_trim_centers[1])...] < 1.9
     @test verif.ox_elements_open   == spec.n_elements
     @test verif.fuel_elements_open == spec.n_elements
     @test verif.zero_lox_bypass

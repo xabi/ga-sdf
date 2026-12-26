@@ -172,20 +172,65 @@ to `p`, integrating `dh = dp/ρ` with the real density. `G = ρv` [kg/m²/s] is 
 flux per unit throat area: multiply it by a discharge coefficient. If the flux peaks
 before `p`, the state returned is that sonic throat and `choked` is true.
 """
-function cryo_orifice_flow(name::Symbol, h0::Real, p0::Real, p::Real; n::Int = 24)
+function cryo_orifice_flow(name::Symbol, h0::Real, p0::Real, p::Real; n::Int = 64)
     p < p0 || throw(ArgumentError("cryo_orifice_flow: p must be below p0"))
     state(q, h) = (T = cryo_temperature(name, q, h; vapour = true); (T, cryo_props(name, q, T).ρ))
     dp, h = (p0 - p) / n, Float64(h0)
     T, ρ = state(p0, h)
     best = (G = 0.0, ρ = ρ, v = 0.0, T = T, choked = false)
+    best_i = 0
     for i in 1:n
         q = p0 - (i - 1) * dp
         _, ρ_mid = state(q - 0.5 * dp, h - 0.5 * dp / ρ)
         h -= dp / ρ_mid
         T, ρ = state(q - dp, h)
         v = sqrt(2.0 * (h0 - h))
-        ρ * v < best.G && return merge(best, (; choked = true))
-        best = (G = ρ * v, ρ = ρ, v = v, T = T, choked = false)
+        G = ρ * v
+        if G > best.G
+            best = (G = G, ρ = ρ, v = v, T = T, choked = false)
+            best_i = i
+        elseif G < 0.99 * best.G
+            # Clearly past the sonic peak (1% margin avoids false triggers on table isobar kinks)
+            return merge(best, (; choked = true))
+        end
     end
-    best
+    best_i < n ? merge(best, (; choked = true)) : best
+end
+
+"""
+    _trim_orifice(name, p_out, T_out, p_plenum, m_each, Cd, r_ch_mm) → NamedTuple
+
+Size a circular pressure-trimming orifice at the exit of a cooling channel (radius
+`r_ch_mm`) discharging `m_each` [kg/s] from stagnation state `(p_out, T_out)` into a
+downstream plenum at `p_plenum` [Pa], via real-fluid expansion (`cryo_orifice_flow`)
+and discharge coefficient `Cd` (unmeasured engineering assumption, typically `0.70`).
+
+Returns `(r_mm, r_req_mm, dp_Pa, G, v_m_s, ρ_exit, T_exit_K, choked, single_phase, active)`:
+`r_mm = min(r_req_mm, r_ch_mm)` is the printable throat radius (`active = r_req_mm < r_ch_mm`);
+`choked` is `true` when the throat hits sonic flow before `p_plenum`; `single_phase` is
+`false` when the upstream state is invalid or the expansion/throttle enters two-phase.
+"""
+function _trim_orifice(name::Symbol, p_out::Real, T_out::Real, p_plenum::Real,
+                       m_each::Real, Cd::Real, r_ch_mm::Real)
+    dp = Float64(p_out) - Float64(p_plenum)
+    r_ch = Float64(r_ch_mm)
+    inactive(sp::Bool) = (r_mm = r_ch, r_req_mm = NaN, dp_Pa = dp, G = NaN,
+                          v_m_s = NaN, ρ_exit = NaN, T_exit_K = NaN,
+                          choked = false, single_phase = sp, active = false)
+    (isnan(p_out) || isnan(T_out) || isnan(p_plenum) || m_each <= 0) && return inactive(false)
+    dp <= 0.0 && return inactive(dp == 0.0)
+    try
+        h0 = cryo_props(name, p_out, T_out).h
+        # Verify both the isenthalpic downstream plenum state and the isentropic throat stay single-phase
+        cryo_temperature(name, p_plenum, h0; vapour = true)
+        out = cryo_orifice_flow(name, h0, p_out, p_plenum)
+        A_req = Float64(m_each) / (Float64(Cd) * out.G)
+        r_req = sqrt(A_req / π) * 1e3
+        (r_mm = min(r_req, r_ch), r_req_mm = r_req, dp_Pa = dp, G = out.G,
+         v_m_s = out.v, ρ_exit = out.ρ, T_exit_K = out.T,
+         choked = out.choked, single_phase = true, active = r_req < r_ch)
+    catch e
+        e isa DomainError || rethrow()
+        inactive(false)
+    end
 end
