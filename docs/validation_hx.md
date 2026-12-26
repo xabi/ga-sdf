@@ -1,6 +1,6 @@
 # L’échangeur gyroïde peut-il transférer 5 kW ?
 
-Point d’étape du 22 décembre 2026
+Point d’étape du 26 décembre 2026 *(base 1D et grilles 24³–40³ du 22 décembre conservées ci-dessous ; référence OpenFOAM conforme 1:1 ajoutée en section dédiée)*
 
 **Le cœur de 34,5 mm de diamètre et 87,4 mm de longueur reste le cas de référence 1D.**
 La [boucle thermo-hydraulique](#redimensionnement-thermo-hydraulique) permet maintenant
@@ -242,6 +242,65 @@ utilisent la même géométrie implicite et les mêmes débits. Le traitement
 des parois et de la turbulence diffère. Les collecteurs gardent le même
 forfait dans les deux modèles. Cette comparaison porte sur les pertes de
 charge et laisse ouverte la validation de la puissance thermique.
+
+### Référence conforme OpenFOAM 1:1 sur le cœur de 141 cm³
+
+Pour s’affranchir des parois cartésiennes en escalier de la LBM et de WaterLily,
+une référence indépendante body-fitted (OpenFOAM `v2406`, `snappyHexMesh` sur
+le STL exact du gyroïde) a été montée sur la même cellule de 8 mm, aux mêmes
+débits (`Q_hot = 5,1042 × 10⁻⁶ m³/s`, `Re = 2 435` ; `Q_cold = 4,9692 × 10⁻⁶ m³/s`,
+`Re = 860`) et avec la même formulation thermique périodique sans source volumique
+($T_{\text{paroi}} = z$, saut $T(z_{\max}) - T(z_{\min}) = +0,008\ \text{K}$).
+Le détail des contrôles indépendants est consigné dans
+[validation/openfoam/gyroid/CHECKS.md](../validation/openfoam/gyroid/CHECKS.md).
+
+1. **Suppression de la fuite périodique (`cyclicAMI` → `cyclic` 1:1).**
+   Un premier maillage non conforme (`cyclicAMI`, 130k cellules) conservait la
+   masse mais perdait `4,9–6,6 %` d’énergie convectée aux faces périodiques.
+   Le passage à un maillage conforme 1:1 (`type cyclic;` + `type uniformJump;`,
+   appariement des sommets `< 10⁻¹⁸ m`) ferme le bilan sur les flux aux faces
+   à mieux que `21 ppm` en stationnaire et `< 1 ppm` en instationnaire
+   (bilan volumique `< 0,66 %` en laminaire et `< 0,48 %` sur tous les cas nominaux).
+2. **Raffinement stationnaire `c32_L4` côté froid (`1,63M` cellules, `15,63 µm`).**
+   Par rapport à `c32_L3` (`402k` cellules, `31,25 µm`), la fraction d’aire paroi
+   dépassant $y^+ = 1$ tombe de `12,35 %` à **`0,17 %`** (`99,83 %` de la paroi
+   à $y^+ \le 1$, $y^+_{\max} = 1,359$ restant en échec au seuil strict `≤ 1`).
+   Sur le plateau `800..1 200` ([summary_c32_L4_cold.csv](../validation/openfoam/gyroid/summary_c32_L4_cold.csv)),
+   $\Delta p_{\text{cell}}$ baisse de `224,1 → 206,5 Pa` (`−7,9 %`) et
+   $h_{\text{froid}}$ de `13 675 → 12 109 W/(m²·K)` (`11 962` sur `900..1 200`,
+   soit `−11,4 %` à `−12,5 %`). Fait physique clé : **`kOmegaSST` relaminarise
+   quasi complètement** (`volAvg(nut/nu) = 0,0000` sur `L4` froid, `0,0003` sur `L3`
+   froid, `0,0116` sur `L3` chaud), ce qui explique que `simpleFoam` stationnaire
+   oscille sans se figer.
+3. **Calculs instationnaires `pimpleFoam` laminaire sur 30 traversées (`c32_L3`).**
+   En passant en instationnaire d’ordre 2 (`backward` + `linearUpwind` sur `U` et `T`,
+   `CFL ≤ 1`, `T` couplé à chaque pas, `preservePatches (zMin zMax)`), on écarte
+   les 10 premières traversées (`FT`) puis on moyenne sur deux fenêtres pré-enregistrées
+   égales `W1 = FT 11..20` et `W2 = FT 21..30`
+   ([checks_pimple_c32_L3.csv](../validation/openfoam/gyroid/checks_pimple_c32_L3.csv)) :
+
+| Circuit (`c32_L3`, `FT 11..30`) | $\Delta p_{\text{cell}}$ (Pa) | $\Delta p_{\text{cœur}}$ (Pa) | $\Delta p_{\text{circuit}}$ (Pa) | $h_{\text{paroi}}$ (W/m²·K) | `stor/src` | $y^+_{\max}$ (aire `> 1`) | Statut `check_141cm3.py` |
+|---|---:|---:|---:|---:|---:|---:|---|
+| **Froid** (`Re = 860`) | `230,44 ± 6,69` | `2 190 ± 64` | `2 271 ± 64` | **`14 597 ± 115`** | `−0,31 %` | `3,29` (`13,7 %`) | PASS sauf `y_plus_max` |
+| **Chaud** (`Re = 2 435`) | `204,0 → 231,8` *(moy. `217,9`)* | `2 323 – 2 639` *(W1–W2)* | **`2 406 – 2 722`** *(W1–W2)* | **`19 236 ± 175`** *(W1 `19 006` / W2 `19 469`)* | `−0,75 %` | `7,07` (`64,1 %`) | FAIL `y_plus_max`, `dp_drift` (`12,7 %`), `h_drift` (`2,41 %`) |
+
+- **Puissance estimée sur le cœur de `141 cm³` (`performance_141cm3.jl`) :**
+  **`10 898 W`** (`W1 = 10 887 W`, `W2 = 10 908 W`, `U = 7 317 W/(m²·K)`).
+  À titre de comparaison, la LBM `80³` instationnaire n’est pas convergée en maillage
+  (`h_froid = 8 543 / 10 463 / 11 735` à `48/64/80³`, extrapolant vers `~14 000–16 800`
+  et `dp_froid ~ 2 180–2 300 Pa`), ce qui montre une **cohérence** entre méthodes
+  (et non une validation formelle, l’ordre de convergence restant non établi).
+- **Robustesse et limites maintenues :** même en gardant tous les `FAIL` de `L3`
+  (`y+ > 1` sur `13,7 %` à froid et `64,1 %` à chaud, dérive intermittente de `dp`
+  chaud entre W1 et W2, dissipation numérique de `cellLimited + linearUpwind`, et
+  écart `L3 → L4` de `~12 %` observé à froid en stationnaire), **il faudrait
+  multiplier les deux coefficients `h` par `~0,34` pour redescendre le cœur de
+  `141 cm³` à `5 kW`**. Plutôt que de consacrer plusieurs jours à un `L4`
+  instationnaire sur ce cœur surdimensionné, la suite cible directement une
+  **recherche de volume minimal** sous critères explicites (budget `25 kPa` par
+  circuit cœur + forfait collecteurs `1,25 ρ v²`, **décote de marge `× 0,7` sur `h`**,
+  sans calage sur OpenFOAM ni règle de trois à partir des `10,9 kW`), suivie d’une
+  vérification OpenFOAM et d’une convergence en maillage sur le candidat compact retenu.
 
 ### Exemple reproductible sur grille grossière
 
