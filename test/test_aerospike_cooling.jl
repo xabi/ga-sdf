@@ -29,6 +29,29 @@ using GaSdf
     sonic = cryo_orifice_flow(:ch4, hot.h, 7.5e6, 3.45e6)
     @test sonic.choked
     @test cryo_orifice_flow(:ch4, hot.h, 7.5e6, 2.0e6).G ≈ sonic.G rtol=2e-2
+
+    # Shared `_trim_orifice` helper: subsonic, sonic, inactive (dp <= 0 / wide), condensing
+    tr_sub = GaSdf._trim_orifice(:ch4, 5.344e6, 376.0, 3.45e6, 0.01434, 0.70, 1.265)
+    @test tr_sub.active && tr_sub.single_phase && !tr_sub.choked
+    @test 0.85 < tr_sub.r_mm < 0.95 && tr_sub.r_mm == tr_sub.r_req_mm
+    @test 0.70 * π * (tr_sub.r_mm * 1e-3)^2 * tr_sub.G ≈ 0.01434 rtol=1e-6
+    tr_son = GaSdf._trim_orifice(:o2, 7.476e6, 201.3, 3.60e6, 0.0507, 0.70, 1.25)
+    @test tr_son.active && tr_son.single_phase && tr_son.choked
+    @test 0.85 < tr_son.r_mm < 0.98
+    # Isobar-kink regression: dense O₂ sonic peak must match across step counts (n=64 vs n=256)
+    h_o2 = cryo_props(:o2, 7.476e6, 201.3).h
+    f64  = cryo_orifice_flow(:o2, h_o2, 7.476e6, 3.60e6; n = 64)
+    f256 = cryo_orifice_flow(:o2, h_o2, 7.476e6, 3.60e6; n = 256)
+    @test f64.choked && f256.choked && isapprox(f64.G, f256.G; rtol = 1e-3)
+    tr_cap = GaSdf._trim_orifice(:ch4, 3.46e6, 376.0, 3.45e6, 0.01434, 0.70, 1.265)
+    @test !tr_cap.active && tr_cap.single_phase && tr_cap.r_mm == 1.265 && tr_cap.r_req_mm > 1.265
+    tr_zero = GaSdf._trim_orifice(:ch4, 3.45e6, 376.0, 3.45e6, 0.01434, 0.70, 1.265)
+    @test !tr_zero.active && tr_zero.single_phase && tr_zero.r_mm == 1.265
+    tr_neg  = GaSdf._trim_orifice(:ch4, 3.40e6, 376.0, 3.45e6, 0.01434, 0.70, 1.265)
+    @test !tr_neg.active && !tr_neg.single_phase
+    tr_cond = GaSdf._trim_orifice(:o2, 7.5e6, 150.0, 3.60e6, 0.0507, 0.70, 1.25)
+    @test !tr_cond.active && !tr_cond.single_phase
+
     @test_throws DomainError cryo_props(:ch4, 20e6, 150.0)
     @test_throws ArgumentError cryo_props(:n2, 4e6, 80.0)
     # Liquid side between isobars never blends a vapour row.

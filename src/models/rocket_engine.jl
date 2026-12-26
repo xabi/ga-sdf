@@ -68,6 +68,7 @@ struct RocketEngineSpec
     dp_frac_fuel_inj   :: Float64
     Cd_ox              :: Float64
     Cd_fuel            :: Float64
+    Cd_trim            :: Float64       # channel-exit trim orifice Cd (unmeasured assumption)
     n_elements         :: Int
     n_swirl_slots      :: Int
     sleeve_t_mm        :: Float64
@@ -116,6 +117,7 @@ function RocketEngineSpec(;
         dp_frac_fuel_inj  = 0.15,
         Cd_ox             = 0.58,
         Cd_fuel           = 0.65,
+        Cd_trim           = 0.70,
         n_elements        = 7,
         n_swirl_slots     = 3,
         sleeve_t_mm       = 1.6,
@@ -137,7 +139,7 @@ function RocketEngineSpec(;
         Float64(t_hot_mm), Float64(t_cold_mm), Float64(rib_min_mm), Float64(rib_max_mm),
         Float64(r_ch_min_mm), Float64(r_ch_max_mm), Float64(spiral_turns),
         Float64(dp_frac_ox), Float64(dp_frac_fuel_inj),
-        Float64(Cd_ox), Float64(Cd_fuel),
+        Float64(Cd_ox), Float64(Cd_fuel), Float64(Cd_trim),
         Int(n_elements), Int(n_swirl_slots),
         Float64(sleeve_t_mm), Float64(gap_min_mm), Float64(recess_mm),
         Int(n_bolts), Float64(r_bolt_mm), Bool(lpbf_self_supporting))
@@ -165,7 +167,9 @@ struct RocketEngineSizing
     element_rings    :: Vector{Tuple{Float64, Int}}
     dp_ox_Pa         :: Float64
     dp_fuel_inj_Pa   :: Float64
-    dp_fuel_trim_Pa  :: Float64   # excess jacket outlet pressure to throttle before the injector
+    dp_fuel_trim_Pa  :: Float64   # excess jacket outlet pressure dissipated across the channel-exit trim
+    r_fuel_trim_mm   :: Float64   # printable trim throat radius at the exit of each regen channel [mm]
+    fuel_trim        :: NamedTuple # `_trim_orifice` state (r_req, G, v, ρ_exit, T_exit, choked, ...)
     dp_fuel_total_Pa :: Float64   # regen jacket + trim + injector fuel annulus
     T_fuel_inj_K     :: Float64   # CH₄ temperature delivered by the regen jacket
     ρ_fuel_inj_kg_m3 :: Float64   # its density in the injector plenum
@@ -202,6 +206,9 @@ function Base.show(io::IO, e::RocketEngineSizing)
             p.n_elements, p.n_swirl_slots, e.swirl_number, e.r_ox_mm, e.gap_fuel_mm)
     @printf(io, "  Feed ΔP    : ΔP_ox=%.0f kPa   ΔP_fuel_total=%.0f kPa (regen %.0f + trim %.0f + inj %.0f)\n",
             e.dp_ox_Pa/1e3, e.dp_fuel_total_Pa/1e3, n.dp_Pa/1e3, e.dp_fuel_trim_Pa/1e3, e.dp_fuel_inj_Pa/1e3)
+    ft = e.fuel_trim
+    @printf(io, "  CH4 Trim   : %d exit orifices r=%.2f mm (v=%.0f m/s, %s, Cd=%.2f)\n",
+            n.n_channels, e.r_fuel_trim_mm, ft.v_m_s, ft.choked ? "CHOKED" : "subsonic", p.Cd_trim)
     @printf(io, "  Fuel state : CH4 injected at %.0f K, %.1f kg/m³, %.0f m/s\n",
             e.T_fuel_inj_K, e.ρ_fuel_inj_kg_m3, e.v_fuel_inj_m_s)
 end
@@ -288,8 +295,15 @@ function size_rocket_engine(spec::RocketEngineSpec; verbose::Bool = true)
     A_f_act       = π * ((r_fuel_out_mm * 1e-3)^2 - (r_post_out_mm * 1e-3)^2)
     dp_fuel_inj   = (m_fuel_el / (spec.Cd_fuel * A_f_act))^2 / (2.0 * ρ_f_inj)
     v_fuel_inj    = m_fuel_el / (ρ_f_inj * A_f_act)
-    dp_fuel_trim  = noz.cooling.p_out_Pa - (spec.p_c_Pa + dp_fuel_inj)
-    feasible      = noz.feasible && dp_fuel_trim >= 0.0
+    p_fuel_plenum = spec.p_c_Pa + dp_fuel_inj
+    dp_fuel_trim  = noz.cooling.p_out_Pa - p_fuel_plenum
+    m_fuel_ch     = m_dot_fuel / noz.n_channels
+    fuel_trim     = noz.cooling.status === :ok ?
+                    _trim_orifice(spec.coolant, noz.cooling.p_out_Pa, noz.cooling.T_out_K,
+                                  p_fuel_plenum, m_fuel_ch, spec.Cd_trim, noz.r_ch_max_mm) :
+                    _trim_orifice(spec.coolant, NaN, NaN,
+                                  p_fuel_plenum, m_fuel_ch, spec.Cd_trim, noz.r_ch_max_mm)
+    feasible      = noz.feasible && dp_fuel_trim >= 0.0 && fuel_trim.single_phase
 
     # Ring placement strictly inside R_c with safe wall margin
     if spec.n_elements == 7
@@ -343,7 +357,7 @@ function size_rocket_engine(spec::RocketEngineSpec; verbose::Bool = true)
         spec, feasible, noz,
         m_dot_ox, m_dot_fuel,
         r_ox_mm, r_slot_mm, r_post_out_mm, gap_fuel_mm, r_fuel_out_mm, rings,
-        dp_ox_Pa, dp_fuel_inj, dp_fuel_trim, spec.p_fuel_cool_in_Pa - spec.p_c_Pa,
+        dp_ox_Pa, dp_fuel_inj, dp_fuel_trim, fuel_trim.r_mm, fuel_trim, spec.p_fuel_cool_in_Pa - spec.p_c_Pa,
         T_f_inj, ρ_f_inj,
         v_ox, v_fuel_inj, swirl_S,
         z_face_mm, t_face_mm, h_fuel_plenum, t_bulkhead_mm, H_dome_mm, h_swirl_cup,
@@ -367,6 +381,7 @@ struct RocketEngineModel
     resolution_mm       :: Float32
     solid               :: SparseGrid
     throat_ch_centers   :: Vector{Vec3}
+    trim_ch_centers     :: Vector{Vec3}
     element_centers     :: Vector{Vec3}
     bolt_centers        :: Vector{Vec3}
     # Probe points for end-to-end 3D flood-fill verification
@@ -876,13 +891,23 @@ function build_rocket_engine(e::RocketEngineSizing;
     sparse_intersect!(posts_grid, outer_clip)
     sparse_union!(solid_grid, posts_grid)
 
-    # ── 4. Carve PGA Helical Regen Channels (Bottom Torus → Directly into Injector Fuel Plenum!)
+    # ── 4. Carve PGA Helical Regen Channels (Bottom Torus → Exit Trim Orifices → Fuel Plenum!)
     n_pts = 104
-    r_ch_top_f = Float32(R_c + t_hot + r_ch_w)
-    z_ch_end = Float64(_engine_vault_z(e, r_ch_top_f)) + e.t_face_mm + 0.5 * e.h_fuel_plenum_mm
-    z_samples = range(z_mani_lo, z_ch_end; length=n_pts)
-    ref_pts  = Vector{Vec3}(undef, n_pts + 1)
-    ref_rads = Vector{Float32}(undef, n_pts + 1)
+    r_ch_top      = R_c + t_hot + r_ch_w
+    r_ch_top_f    = Float32(r_ch_top)
+    r_trim_f      = Float32(e.r_fuel_trim_mm)
+    z_pl_lo       = Float64(_engine_vault_z(e, r_ch_top_f)) + e.t_face_mm
+    # Anchor the trim throat below the sloped plenum floor at the outer bore edge (r_ch_top + r_trim)
+    # so the full throat circumference is enclosed in solid CuCrZr before opening into the plenum.
+    z_pl_lo_out   = Float64(_engine_vault_z(e, r_ch_top_f + r_trim_f)) + e.t_face_mm
+    z_ch_end      = z_pl_lo + 0.5 * e.h_fuel_plenum_mm
+    z_trim_start  = z_pl_lo_out - 2.6
+    z_taper_start = max(z_face, z_trim_start - 1.8)
+    z_trim_probe  = 0.5 * (z_trim_start + z_pl_lo_out)
+
+    z_samples = range(z_mani_lo, z_taper_start; length=n_pts)
+    ref_pts  = Vector{Vec3}(undef, n_pts + 3)
+    ref_rads = Vector{Float32}(undef, n_pts + 3)
 
     # Radial feeder stub from inside bottom skirt torus into channel start
     ref_pts[1]  = Vec3(Float32(R_torus_lo), 0f0, Float32(z_mani_lo))
@@ -892,11 +917,19 @@ function build_rocket_engine(e::RocketEngineSizing;
         zc = clamp(z, z_exit, z_face)
         u  = clamp((z - z_mani_lo) / (z_face - z_mani_lo), 0.0, 1.0)
         θ  = 2π * n.spiral_turns * u
-        # Above z_face, channel rises vertically straight into the outer rim of Fuel Plenum
-        rc = z <= z_face ? ch_center_r(zc) : (R_c + t_hot + r_ch_w)
+        # Above z_face, channel rises vertically straight toward the outer rim of Fuel Plenum
+        rc = z <= z_face ? ch_center_r(zc) : r_ch_top
         ref_pts[idx + 1]  = Vec3(Float32(rc * cos(θ)), Float32(rc * sin(θ)), Float32(z))
         ref_rads[idx + 1] = Float32(r_ch_at(zc))
     end
+
+    # Vertical conical taper (≤ 12° from vertical → 0% LPBF overhang) into the exit trim throat
+    θ_top = 2π * n.spiral_turns
+    c_top = Float32(cos(θ_top)); s_top = Float32(sin(θ_top))
+    ref_pts[n_pts + 2]  = Vec3(r_ch_top_f * c_top, r_ch_top_f * s_top, Float32(z_trim_start))
+    ref_rads[n_pts + 2] = r_trim_f
+    ref_pts[n_pts + 3]  = Vec3(r_ch_top_f * c_top, r_ch_top_f * s_top, Float32(z_ch_end))
+    ref_rads[n_pts + 3] = r_trim_f
 
     n_ch = n.n_channels
     all_ch_pts = [Vector{Vec3}(undef, length(ref_pts)) for _ in 1:n_ch]
@@ -912,6 +945,9 @@ function build_rocket_engine(e::RocketEngineSizing;
     rc_throat = ch_center_r(0.0)
     throat_ch_centers = radial_copies(
         Vec3(Float32(rc_throat * cos(θ_throat)), Float32(rc_throat * sin(θ_throat)), 0f0),
+        n_ch - 1, z_axis...)
+    trim_ch_centers = radial_copies(
+        Vec3(r_ch_top_f * c_top, r_ch_top_f * s_top, Float32(z_trim_probe)),
         n_ch - 1, z_axis...)
 
     ch_lat = Lattice()
@@ -1038,7 +1074,7 @@ function build_rocket_engine(e::RocketEngineSizing;
     end
 
     RocketEngineModel(
-        e, res, solid_grid, throat_ch_centers, elem_centers, bolt_centers,
+        e, res, solid_grid, throat_ch_centers, trim_ch_centers, elem_centers, bolt_centers,
         fuel_inlet_pt, ox_inlet_pt, fuel_plenum_pt, chamber_probe_pt, throat_probe_pt)
 end
 
@@ -1123,6 +1159,10 @@ function verify_rocket_engine(model::RocketEngineModel; verbose::Bool = true)
     for pt in model.throat_ch_centers
         vis_fuel_int[_world_to_idx(g, pt)...] && (n_open_throat += 1)
     end
+    n_open_trim = 0
+    for pt in model.trim_ch_centers
+        vis_fuel_int[_world_to_idx(g, pt)...] && (n_open_trim += 1)
+    end
 
     # Pass B: open hot face — BOTH Fuel (via regen jacket!) and LOX must reach chamber & throat
     vis_fuel_open, _ = bfs_engine(fuel_idx; plug_chamber=false)
@@ -1134,6 +1174,7 @@ function verify_rocket_engine(model::RocketEngineModel; verbose::Bool = true)
         println("\n=== Monolithic Rocket Engine End-to-End Verification (3D flood-fill) ===")
         println("  Fuel skirt → regen ch → Injector plenum : $(fuel_to_plenum  ? "PASS" : "FAIL")  ($(n_fuel_int) vox)")
         println("  Channels open at throat              : $(n_open_throat) / $(n.n_channels)  $(n_open_throat == n.n_channels ? "PASS" : "FAIL")")
+        println("  CH4 exit trim orifices open          : $(n_open_trim) / $(n.n_channels)  $(n_open_trim == n.n_channels ? "PASS" : "FAIL")")
         println("  Fuel (regen) → chamber & throat      : $(fuel_to_chamber ? "PASS" : "FAIL")")
         println("  LOX  (swirl) → chamber & throat      : $(ox_to_chamber   ? "PASS" : "FAIL")  (internal=$(n_ox_int) vox)")
         println("  Internal LOX ↔ Fuel isolation        : $(zero_cross_leak ? "PASS (ZERO CROSS-LEAK)" : "FAIL (CROSS-LEAK!)")")
@@ -1142,6 +1183,7 @@ function verify_rocket_engine(model::RocketEngineModel; verbose::Bool = true)
 
     (fuel_regen_to_plenum     = fuel_to_plenum,
      channels_open_throat     = n_open_throat,
+     trim_orifices_open       = n_open_trim,
      n_channels               = n.n_channels,
      fuel_reaches_chamber     = fuel_to_chamber,
      ox_reaches_chamber       = ox_to_chamber,

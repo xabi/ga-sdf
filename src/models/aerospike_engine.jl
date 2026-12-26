@@ -94,6 +94,7 @@ struct AerospikeSpec
     dp_frac_fuel_inj   :: Float64
     Cd_ox              :: Float64
     Cd_fuel            :: Float64
+    Cd_trim            :: Float64       # channel-exit trim orifice Cd (unmeasured assumption)
     sleeve_t_mm        :: Float64
     gap_min_mm         :: Float64
     recess_mm          :: Float64
@@ -153,6 +154,7 @@ function AerospikeSpec(;
         dp_frac_fuel_inj          = 0.15,
         Cd_ox                     = 0.77,    # straight sharp-entry bore, L/D ≈ 7 (no swirl)
         Cd_fuel                   = 0.65,
+        Cd_trim                   = 0.70,
         sleeve_t_mm               = 1.2,
         gap_min_mm                = 0.6,
         recess_mm                 = 1.5,
@@ -197,7 +199,7 @@ function AerospikeSpec(;
         Float64(cowl_helix_lip_deg), Float64(cowl_helix_chamber_deg),
         Int(n_elements),
         Float64(dp_frac_ox), Float64(dp_frac_fuel_inj),
-        Float64(Cd_ox), Float64(Cd_fuel),
+        Float64(Cd_ox), Float64(Cd_fuel), Float64(Cd_trim),
         Float64(sleeve_t_mm), Float64(gap_min_mm), Float64(recess_mm),
         Int(n_bolts), Float64(r_bolt_mm),
         Float64(T_ox_in_K), Float64(p_fuel_cool_in_Pa), Float64(p_ox_cool_in_Pa),
@@ -261,8 +263,14 @@ struct AerospikeSizing
     dp_fuel_inj_Pa    :: Float64
     ox_injection      :: NamedTuple    # plenum T/ρ, exit v/ρ of the O₂ bore (`_injector_drop`)
     fuel_injection    :: NamedTuple    # same for the CH₄ annulus
-    dp_ox_trim_Pa     :: Float64       # excess jacket outlet pressure to throttle before the plenum
-    dp_fuel_trim_Pa   :: Float64
+    dp_ox_trim_Pa     :: Float64       # excess jacket outlet pressure dissipated across cowl exit trims
+    dp_fuel_trim_Pa   :: Float64       # excess jacket outlet pressure dissipated across spike exit trims
+    r_ox_trim_mm      :: Float64       # O₂ cowl channel exit trim throat radius [mm]
+    r_fuel_up_trim_mm :: Float64       # CH₄ upper spike channel exit trim throat radius [mm]
+    r_fuel_dn_trim_mm :: Float64       # CH₄ return-riser exit trim throat radius [mm]
+    ox_trim           :: NamedTuple    # `_trim_orifice` state for N_cowl O₂ exits
+    fuel_up_trim      :: NamedTuple    # `_trim_orifice` state for N_channels upper CH₄ exits
+    fuel_dn_trim      :: NamedTuple    # `_trim_orifice` state for 6 return-riser CH₄ exits
     # Head plenums & mounting flange [mm]
     t_face_mm         :: Float64
     h_fuel_plenum_mm  :: Float64
@@ -311,6 +319,12 @@ function Base.show(io::IO, a::AerospikeSizing)
                                 ("CH4", a.fuel_injection, a.dp_fuel_inj_Pa, a.dp_fuel_trim_Pa))
         @printf(io, "    %s      : plenum %.0f K, %.1f kg/m³  ΔP=%.0f kPa (%.0f%% p_c)  v=%.0f m/s  trim=%.2f MPa\n",
                 name, e.T_K, e.ρ, dp/1e3, 100*dp/p.p_c_Pa, e.v_m_s, trim/1e6)
+    end
+    for (lbl, cnt, tr) in (("O2 cowl  ", p.n_cowl_channels, a.ox_trim),
+                           ("CH4 upper", p.n_channels,      a.fuel_up_trim),
+                           ("CH4 riser", 6,                 a.fuel_dn_trim))
+        @printf(io, "  Trim %-9s: %2d× r=%.2f mm (v=%.0f m/s, %s, Cd=%.2f)\n",
+                lbl, cnt, tr.r_mm, tr.v_m_s, tr.choked ? "CHOKED" : "subsonic", p.Cd_trim)
     end
 end
 
@@ -506,9 +520,30 @@ function size_aerospike_engine(spec::AerospikeSpec; verbose::Bool = true)
     fuel_el       = _injector_drop(fuel_in, spec.p_c_Pa, dp_f_tgt, m_fuel_el / (spec.Cd_fuel * A_f_act))
     dp_fuel_inj   = fuel_el.dp_Pa
 
-    # Excess jacket outlet pressure to throttle before each plenum (not modelled in the geometry)
-    dp_ox_trim    = ox_c.p_out_Pa   - (spec.p_c_Pa + dp_ox_Pa)
-    dp_fuel_trim  = fuel_c.p_out_Pa - (spec.p_c_Pa + dp_fuel_inj)
+    # Excess jacket outlet pressure dissipated across channel-exit trim restrictions before each plenum
+    p_ox_plenum   = spec.p_c_Pa + dp_ox_Pa
+    p_fuel_plenum = spec.p_c_Pa + dp_fuel_inj
+    dp_ox_trim    = ox_c.p_out_Pa   - p_ox_plenum
+    dp_fuel_trim  = fuel_c.p_out_Pa - p_fuel_plenum
+
+    fu_c, fd_c = cooling.fuel_up, cooling.fuel_down
+    m_ox_ch    = m_dot_ox / spec.n_cowl_channels
+    m_fu_ch    = m_dot_fuel * (1.0 - cooling.fuel_split_dn) / spec.n_channels
+    m_fd_riser = m_dot_fuel * cooling.fuel_split_dn / 6.0
+    r_ret_mm   = 1.9   # matches `r_ret_f` in build_aerospike_engine
+
+    ox_trim = ox_c.status === :ok ?
+              _trim_orifice(:o2, ox_c.p_out_Pa, ox_c.T_out_K, p_ox_plenum,
+                            m_ox_ch, spec.Cd_trim, spec.r_ch_cowl_mm) :
+              _trim_orifice(:o2, NaN, NaN, p_ox_plenum, m_ox_ch, spec.Cd_trim, spec.r_ch_cowl_mm)
+    fuel_up_trim = fu_c.status === :ok ?
+                   _trim_orifice(:ch4, fu_c.p_out_Pa, fu_c.T_out_K, p_fuel_plenum,
+                                 m_fu_ch, spec.Cd_trim, spec.r_ch_base_mm) :
+                   _trim_orifice(:ch4, NaN, NaN, p_fuel_plenum, m_fu_ch, spec.Cd_trim, spec.r_ch_base_mm)
+    fuel_dn_trim = fd_c.status === :ok ?
+                   _trim_orifice(:ch4, fd_c.p_out_Pa, fd_c.T_out_K, p_fuel_plenum,
+                                 m_fd_riser, spec.Cd_trim, r_ret_mm) :
+                   _trim_orifice(:ch4, NaN, NaN, p_fuel_plenum, m_fd_riser, spec.Cd_trim, r_ret_mm)
 
     # 5. LPBF self-supporting (-Z) stacked annular head plenums + top mounting flange
     t_face_mm       = max(spec.recess_mm + 3.0, 4.6)
@@ -538,11 +573,13 @@ function size_aerospike_engine(spec::AerospikeSpec; verbose::Bool = true)
     total_height = z_top - z_tip
 
     # Both loops must finish single-phase, under the wall limit and the ΔP budget, and
-    # still feed their injector (outlet ≥ p_c + injector ΔP).
+    # still feed their injector (outlet ≥ p_c + injector ΔP) with single-phase trim expansion.
     feasible = fuel_c.status === :ok && ox_c.status === :ok &&
                (T_wall <= spec.T_wall_max_K) && (T_wall_cowl <= spec.T_wall_max_K) &&
                (dp_reg <= spec.dp_regen_max_Pa) && (dp_lox_reg <= spec.dp_regen_max_Pa) &&
-               ox_in.single_phase && fuel_in.single_phase && dp_fuel_trim >= 0.0 && dp_ox_trim >= 0.0
+               ox_in.single_phase && fuel_in.single_phase &&
+               ox_trim.single_phase && fuel_up_trim.single_phase && fuel_dn_trim.single_phase &&
+               dp_fuel_trim >= 0.0 && dp_ox_trim >= 0.0
 
     sizing = AerospikeSizing(
         spec, feasible,
@@ -554,6 +591,8 @@ function size_aerospike_engine(spec::AerospikeSpec; verbose::Bool = true)
         T_wall_cowl, dp_lox_reg, R_lox_sup_mm, r_lox_sup_mm,
         R_inj_ring, r_ox_mm, r_post_out_mm, gap_fuel_mm, r_fuel_out_mm,
         dp_ox_Pa, dp_fuel_inj, ox_el, fuel_el, dp_ox_trim, dp_fuel_trim,
+        ox_trim.r_mm, fuel_up_trim.r_mm, fuel_dn_trim.r_mm,
+        ox_trim, fuel_up_trim, fuel_dn_trim,
         t_face_mm, h_fpl_vault, t_bulkhead_mm, h_lox_vault, t_top_plate_mm,
         r_ox_port_mm, x_ox_port_mm, R_mount_flange, R_bolt_circle, z_top, total_height,
         cooling)
@@ -658,6 +697,9 @@ struct AerospikeModel
     lower_ch_centers    :: Vector{Vec3}
     return_riser_centers:: Vector{Vec3}
     cowl_ch_centers     :: Vector{Vec3}
+    ox_trim_centers     :: Vector{Vec3}
+    fuel_up_trim_centers:: Vector{Vec3}
+    fuel_dn_trim_centers:: Vector{Vec3}
     element_centers     :: Vector{Vec3}
     bolt_centers        :: Vector{Vec3}
     # End-to-end 3D verification probe points
@@ -1005,13 +1047,22 @@ function build_aerospike_engine(a::AerospikeSizing;
     sparse_union!(solid_grid, posts_grid)
 
     # ── 4. Carve 12 Tilted CH₄ Feeder Spokes + N Variable-Pitch Helical Spike-Skin Channels:
-    #       Central Hub → 12 tilted 42° spokes → Spike Distribution Torus (z ≈ z_cool_start) →
+    #       Central Hub → 6 tilted 42° spokes → Spike Split Torus (z ≈ -14 mm) →
     #       variable-pitch helical spike-skin channels (tight at throat, near-axial in chamber) →
-    #       DIRECTLY into Annular Fuel Injector Plenum!
-    n_pts    = 140
-    z_ch_lo  = z_sp_ring_d
-    z_ch_hi  = Float64(z_fpl_hi - 3.0f0)
-    z_samps  = collect(range(z_ch_lo, z_ch_hi; length = n_pts))
+    #       vertical sonic exit trim orifices → Annular Fuel Injector Plenum!
+    n_pts        = 140
+    z_ch_lo      = z_sp_ring_d
+    z_ch_hi      = Float64(z_fpl_hi - 3.0f0)
+    r_ch_up_end  = R_ch_in - Float64(t_hot_f + r_ch_bs_f) - 0.35
+    r_fup_trim_f = Float32(a.r_fuel_up_trim_mm)
+    # Anchor the 4 mm vertical sonic throat strictly below the sloped Fuel Plenum V-vault roof
+    # at the outer bore edge (r_ch_up_end + r_fup_trim) so the throat is 100% enclosed in solid wall.
+    z_roof_up_out = Float64(z_fpl_apex) + abs(r_ch_up_end + Float64(r_fup_trim_f) - Float64(R_fpl_mid)) * Float64(α_v)
+    z_up_trim_end = z_roof_up_out - 1.5
+    z_up_trim0    = max(z_face + 2.5, z_up_trim_end - 4.0)
+    z_up_taper0   = max(z_face + 0.5, z_up_trim0 - 2.0)
+    z_up_probe    = 0.5 * (z_up_trim0 + z_up_trim_end)
+    z_samps       = collect(range(z_ch_lo, z_up_taper0; length = n_pts))
 
     # Build raw wall points (r_wall, z_wall) along z_samps, then smooth for C¹ inward normal
     r_raw = [z <= z_face ? eval_spike_r(z) : R_ch_in for z in z_samps]
@@ -1061,8 +1112,8 @@ function build_aerospike_engine(a::AerospikeSizing;
         end
     end
 
-    ref_pts  = Vector{Vec3}(undef, n_pts + 2)
-    ref_rads = Vector{Float32}(undef, n_pts + 2)
+    ref_pts  = Vector{Vec3}(undef, n_pts + 4)
+    ref_rads = Vector{Float32}(undef, n_pts + 4)
     # Entry stub directly inside Spike Distribution Torus at θ = 0
     ref_pts[1]  = Vec3(r_sp_ring_c, 0f0, z_sp_ring)
     ref_rads[1] = r_rads[1]
@@ -1079,11 +1130,18 @@ function build_aerospike_engine(a::AerospikeSizing;
         end
     end
 
-    # Upper radial stub into the heart of the Annular Fuel Plenum (guarantees wide-open entry!)
+    # Vertical conical taper (≤ 8° from vertical → 0% LPBF overhang) into the sonic exit trim throat,
+    # rising straight through the Fuel Plenum V-vault roof + radial stub inside the plenum
     θ_end = θ_sp[end]
-    ref_pts[end]  = Vec3(Float32((R_fpl_in + 4.0f0) * cos(θ_end)),
-                         Float32((R_fpl_in + 4.0f0) * sin(θ_end)), Float32(z_ch_hi))
-    ref_rads[end] = r_rads[end]
+    c_sp_e = Float32(cos(θ_end)); s_sp_e = Float32(sin(θ_end))
+    r_up_e_f = Float32(r_ch_up_end)
+    ref_pts[n_pts + 2]  = Vec3(r_up_e_f * c_sp_e, r_up_e_f * s_sp_e, Float32(z_up_trim0))
+    ref_rads[n_pts + 2] = r_fup_trim_f
+    ref_pts[n_pts + 3]  = Vec3(r_up_e_f * c_sp_e, r_up_e_f * s_sp_e, Float32(z_ch_hi))
+    ref_rads[n_pts + 3] = r_fup_trim_f
+    ref_pts[n_pts + 4]  = Vec3((R_fpl_in + 4.0f0) * c_sp_e,
+                               (R_fpl_in + 4.0f0) * s_sp_e, Float32(z_ch_hi))
+    ref_rads[n_pts + 4] = r_fup_trim_f
 
     n_ch = p.n_channels
     all_ch_pts = [Vector{Vec3}(undef, length(ref_pts)) for _ in 1:n_ch]
@@ -1094,8 +1152,10 @@ function build_aerospike_engine(a::AerospikeSizing;
         end
     end
 
-    # Exact throat-station channel centers (taken directly from the voxelized reference polyline!)
+    # Exact throat-station and exit-trim centers (taken directly from the voxelized reference polyline!)
     throat_ch_centers = radial_copies(ref_pts[best_th_idx], n_ch - 1, z_axis...)
+    fuel_up_trim_centers = radial_copies(
+        Vec3(r_up_e_f * c_sp_e, r_up_e_f * s_sp_e, Float32(z_up_probe)), n_ch - 1, z_axis...)
 
     ch_lat = Lattice()
     # 6 tilted 42° feeder spokes (θ = 0° + 60k°): Central Hub → Spike Split Torus (0% LPBF overhang!)
@@ -1174,7 +1234,8 @@ function build_aerospike_engine(a::AerospikeSizing;
     end
 
     # 6 tilted collector spokes + 6 vertical return risers inside the 6 solid structural ribs (θ = 30° + 60k°):
-    # Base Collection Torus → Base Impingement Cavity → vertical riser (r = r_ret_vert) → 40° flare → Fuel Plenum!
+    # Base Collection Torus → Base Impingement Cavity → vertical riser (r = r_ret_vert) → 35° flare →
+    # gentle LPBF-safe (≤ 41°) taper into sonic exit trim orifice → Annular Fuel Plenum!
     θ_ret0  = Float32(π / 6)   # 30°: dead center inside the 6 solid ribs, 30° clear of the 6 feeder spokes!
     c_r0, s_r0 = cos(θ_ret0), sin(θ_ret0)
     r_in_bc    = max(r_base_cav - 3.5f0, 4.0f0)
@@ -1183,15 +1244,32 @@ function build_aerospike_engine(a::AerospikeSizing;
     r_ret_top  = R_fpl_in + 4.5f0
     z_ret_top  = z_fpl_hi - 3.0f0
     z_ret_k2   = z_ret_top - max(r_ret_top - r_ret_vert, 4.0f0) / tan(Float32(deg2rad(35.0)))
+    r_fdn_trim_f = Float32(a.r_fuel_dn_trim_mm)
+    p_ret_k2   = Vec3(r_ret_vert * c_r0, r_ret_vert * s_r0, z_ret_k2)
+    p_ret_top  = Vec3(r_ret_top  * c_r0, r_ret_top  * s_r0, z_ret_top)
+    dr_ret     = r_ret_top - r_ret_vert
+    dz_ret     = z_ret_top - z_ret_k2
+    L_ret_seg  = hypot(dr_ret, dz_ret)
+    # Exact entry point where the 35° riser pierces the Fuel Plenum V-vault roof (r < R_fpl_mid)
+    t_ret_ent  = clamp((z_fpl_apex + (R_fpl_mid - r_ret_vert) * α_v - z_ret_k2) /
+                       max(dz_ret + dr_ret * α_v, 1f-3), 0.5f0, 0.98f0)
+    s_ret_ent  = t_ret_ent * L_ret_seg
+    t_ret_t0   = clamp((s_ret_ent - 14.5f0) / L_ret_seg, 0.10f0, t_ret_ent - 0.10f0)
+    t_ret_tr   = clamp((s_ret_ent - 6.5f0)  / L_ret_seg, t_ret_t0 + 0.04f0, t_ret_ent - 0.04f0)
+    t_ret_pr   = clamp((s_ret_ent - 4.5f0)  / L_ret_seg, t_ret_tr + 0.01f0, t_ret_ent - 0.02f0)
     ret_ref = Vec3[
         Vec3(r_bot_ring_c * c_r0, r_bot_ring_c * s_r0, z_bot_ring),
         Vec3(r_in_bc      * c_r0, r_in_bc      * s_r0, z_in_bc),
         Vec3(r_ret_vert   * c_r0, r_ret_vert   * s_r0, z_ret_k1),
-        Vec3(r_ret_vert   * c_r0, r_ret_vert   * s_r0, z_ret_k2),
-        Vec3(r_ret_top    * c_r0, r_ret_top    * s_r0, z_ret_top),
+        p_ret_k2,
+        p_ret_k2 + t_ret_t0 * (p_ret_top - p_ret_k2),
+        p_ret_k2 + t_ret_tr * (p_ret_top - p_ret_k2),
+        p_ret_top,
     ]
+    ret_rads = Float32[r_ret_f, r_ret_f, r_ret_f, r_ret_f, r_ret_f, r_fdn_trim_f, r_fdn_trim_f]
     return_riser_centers = radial_copies(Vec3(r_ret_vert * c_r0, r_ret_vert * s_r0, 0.5f0 * (z_ret_k1 + z_ret_k2)),
                                          5, z_axis...)
+    fuel_dn_trim_centers = radial_copies(p_ret_k2 + t_ret_pr * (p_ret_top - p_ret_k2), 5, z_axis...)
     all_ret = [Vector{Vec3}(undef, length(ret_ref)) for _ in 1:6]
     for (vi, pt) in enumerate(ret_ref)
         copies = radial_copies(pt, 5, z_axis...)
@@ -1202,7 +1280,7 @@ function build_aerospike_engine(a::AerospikeSizing;
     for c in 1:6
         pts = all_ret[c]
         for seg in 1:(length(pts) - 1)
-            add_beam!(ch_lat, pts[seg], pts[seg + 1], r_ret_f, r_ret_f; round_caps = true)
+            add_beam!(ch_lat, pts[seg], pts[seg + 1], ret_rads[seg], ret_rads[seg + 1]; round_caps = true)
         end
     end
 
@@ -1271,20 +1349,28 @@ function build_aerospike_engine(a::AerospikeSizing;
     end
     θ_up_end = θ_cw[end]
     c_ue = Float32(cos(θ_up_end)); s_ue = Float32(sin(θ_up_end))
-    z_up_turn = Float64(z_lox_hi) - 9.5
-    z_up_end  = Float64(z_lox_hi) - 3.0
-    r_up_end  = Float64(R_lox_out) - 3.5
+    z_up_turn   = Float64(z_lox_hi) - 9.5
+    z_up_taper  = max(z_face + 5.0, z_up_turn - 3.0)
+    z_up_end    = Float64(z_lox_hi) - 3.0
+    r_up_end    = Float64(R_lox_out) - 3.5
+    r_ox_trim_f = Float32(a.r_ox_trim_mm)
+    p_up_turn   = Vec3(Float32(r_up_vert) * c_ue, Float32(r_up_vert) * s_ue, Float32(z_up_turn))
+    p_up_end    = Vec3(Float32(r_up_end)  * c_ue, Float32(r_up_end)  * s_ue, Float32(z_up_end))
     push!(up_ref,  Vec3(Float32(r_up_vert) * c_ue, Float32(r_up_vert) * s_ue, Float32(z_face + 4.0)))
     push!(up_rads, r_ch_cowl_f)
-    push!(up_ref,  Vec3(Float32(r_up_vert) * c_ue, Float32(r_up_vert) * s_ue, Float32(z_up_turn)))
+    # Vertical 3 mm cone taper (≤ 7° from vertical → 0% LPBF overhang) into sonic O₂ exit trim throat
+    push!(up_ref,  Vec3(Float32(r_up_vert) * c_ue, Float32(r_up_vert) * s_ue, Float32(z_up_taper)))
     push!(up_rads, r_ch_cowl_f)
-    push!(up_ref,  Vec3(Float32(r_up_end)  * c_ue, Float32(r_up_end)  * s_ue, Float32(z_up_end)))
-    push!(up_rads, r_ch_cowl_f)
+    push!(up_ref,  p_up_turn)
+    push!(up_rads, r_ox_trim_f)
+    push!(up_ref,  p_up_end)
+    push!(up_rads, r_ox_trim_f)
 
-    # Mid-chamber cowl channel probe points (all N_cowl helical UP channels!)
+    # Mid-chamber cowl channel & exit trim throat probe points (all N_cowl helical UP channels!)
     z_cowl_mid = 0.5 * (z_t_in + L_conv + z_face)
     mid_cw_idx = argmin([abs(z - z_cowl_mid) for z in z_cw_samps])
     cowl_ch_centers = radial_copies(up_ref[mid_cw_idx], n_cw - 1, z_axis...)
+    ox_trim_centers = radial_copies(p_up_turn + 0.25f0 * (p_up_end - p_up_turn), n_cw - 1, z_axis...)
 
     cowl_lat = Lattice()
     # Rasterize N_dn cold vertical outer downcomers
@@ -1459,7 +1545,8 @@ function build_aerospike_engine(a::AerospikeSizing;
 
     AerospikeModel(
         a, res, solid_grid, throat_ch_centers, lower_ch_centers, return_riser_centers,
-        cowl_ch_centers, elem_centers, bolt_centers,
+        cowl_ch_centers, ox_trim_centers, fuel_up_trim_centers, fuel_dn_trim_centers,
+        elem_centers, bolt_centers,
         fuel_inlet_pt, spike_base_cav_pt, spike_split_pt, fuel_plenum_pt,
         ox_inlet_pt, cowl_lip_probe_pt, ox_plenum_pt, chamber_probe_pt, throat_probe_pt)
 end
@@ -1597,6 +1684,18 @@ function verify_aerospike_engine(model::AerospikeModel; verbose::Bool = true)
     for pt in model.cowl_ch_centers
         vis_ox_int[_world_to_idx(g, pt)...] && (n_open_cowl += 1)
     end
+    n_open_ox_trim = 0
+    for pt in model.ox_trim_centers
+        vis_ox_int[_world_to_idx(g, pt)...] && (n_open_ox_trim += 1)
+    end
+    n_open_fup_trim = 0
+    for pt in model.fuel_up_trim_centers
+        vis_fuel_int[_world_to_idx(g, pt)...] && (n_open_fup_trim += 1)
+    end
+    n_open_fdn_trim = 0
+    for pt in model.fuel_dn_trim_centers
+        vis_fuel_int[_world_to_idx(g, pt)...] && (n_open_fdn_trim += 1)
+    end
 
     # Every injector element, above the plugged hot face: O₂ bore and full CH₄ annulus
     n_open_ox_el = n_open_fuel_el = 0
@@ -1640,6 +1739,7 @@ function verify_aerospike_engine(model::AerospikeModel; verbose::Bool = true)
         println("  Spike CH4 return risers open (6 ribs)  : $(n_open_risers) / 6  $(n_open_risers == 6 ? "PASS" : "FAIL")")
         println("  LOX port → $(a.spec.n_cowl_downcomers) dn → lip → $(n_cowl_tot) ch → plenum: $(ox_cowl_to_pl   ? "PASS" : "FAIL")  ($(n_ox_int) vox)")
         println("  Outer cowl LOX channels open           : $(n_open_cowl) / $(n_cowl_tot)  $(n_open_cowl == n_cowl_tot ? "PASS" : "FAIL")")
+        println("  Exit trim orifices open (O2/CH4u/CH4d) : $(n_open_ox_trim)/$(n_cowl_tot), $(n_open_fup_trim)/$(a.spec.n_channels), $(n_open_fdn_trim)/6  $((n_open_ox_trim == n_cowl_tot && n_open_fup_trim == a.spec.n_channels && n_open_fdn_trim == 6) ? "PASS" : "FAIL")")
         n_el = a.spec.n_elements
         println("  Injector O2 bores / CH4 annuli open    : $(n_open_ox_el) / $(n_open_fuel_el) of $(n_el)  $(n_open_ox_el == n_open_fuel_el == n_el ? "PASS" : "FAIL")")
         println("  Zero LOX supply-to-plenum short-circuit: $(zero_lox_bypass ? "PASS (FORCED THRU COWL)" : "FAIL (BYPASS!)")")
@@ -1663,6 +1763,9 @@ function verify_aerospike_engine(model::AerospikeModel; verbose::Bool = true)
      ox_cowl_loop_to_plenum    = ox_cowl_to_pl,
      cowl_channels_open        = n_open_cowl,
      n_cowl_channels           = n_cowl_tot,
+     ox_trim_open              = n_open_ox_trim,
+     fuel_up_trim_open         = n_open_fup_trim,
+     fuel_dn_trim_open         = n_open_fdn_trim,
      ox_elements_open          = n_open_ox_el,
      fuel_elements_open        = n_open_fuel_el,
      zero_lox_bypass           = zero_lox_bypass,
