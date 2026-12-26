@@ -259,48 +259,59 @@ Le détail des contrôles indépendants est consigné dans
    masse mais perdait `4,9–6,6 %` d’énergie convectée aux faces périodiques.
    Le passage à un maillage conforme 1:1 (`type cyclic;` + `type uniformJump;`,
    appariement des sommets `< 10⁻¹⁸ m`) ferme le bilan sur les flux aux faces
-   à mieux que `21 ppm` en stationnaire et `< 1 ppm` en instationnaire
-   (bilan volumique `< 0,66 %` en laminaire et `< 0,48 %` sur tous les cas nominaux).
+   à `≤ 21 ppm` sur `L3` et `≤ 98 ppm` sur `L4` en stationnaire, et `< 1 ppm`
+   en instationnaire (bilan volumique `< 0,66 %` en laminaire et `< 0,48 %` sur
+   tous les cas nominaux).
 2. **Raffinement stationnaire `c32_L4` côté froid (`1,63M` cellules, `15,63 µm`).**
    Par rapport à `c32_L3` (`402k` cellules, `31,25 µm`), la fraction d’aire paroi
    dépassant $y^+ = 1$ tombe de `12,35 %` à **`0,17 %`** (`99,83 %` de la paroi
-   à $y^+ \le 1$, $y^+_{\max} = 1,359$ restant en échec au seuil strict `≤ 1`).
-   Sur le plateau `800..1 200` ([summary_c32_L4_cold.csv](../validation/openfoam/gyroid/summary_c32_L4_cold.csv)),
-   $\Delta p_{\text{cell}}$ baisse de `224,1 → 206,5 Pa` (`−7,9 %`) et
+   à $y^+ \le 1$, `yplus_avg = 0,331` par faces à `t = 1 200` / `0,295` pondéré
+   par aire, $y^+_{\max} = 1,359$ restant en échec au seuil strict `≤ 1`).
+   Sur les itérations `800..1 200` ([summary_c32_L4_cold.csv](../validation/openfoam/gyroid/summary_c32_L4_cold.csv)),
+   $\Delta p_{\text{cell}}$ passe de `224,1 → 206,5 Pa` (`−7,9 %`) et
    $h_{\text{froid}}$ de `13 675 → 12 109 W/(m²·K)` (`11 962` sur `900..1 200`,
-   soit `−11,4 %` à `−12,5 %`). Fait physique clé : **`kOmegaSST` relaminarise
-   quasi complètement** (`volAvg(nut/nu) = 0,0000` sur `L4` froid, `0,0003` sur `L3`
-   froid, `0,0116` sur `L3` chaud), ce qui explique que `simpleFoam` stationnaire
-   oscille sans se figer.
+   soit `−11,4 %` à `−12,5 %`). Ces moyennes portant sur des **itérations de
+   `simpleFoam` non convergé** (2 instantanés sur `L3`, 5 sur `L4`), cet écart
+   est une indication et non une mesure de convergence en maillage. Par ailleurs,
+   **le modèle `kOmegaSST` éteint quasi complètement la viscosité turbulente**
+   (`volAvg(nut/nu) = 0,0000` sur `L4` froid, `0,0003` sur `L3` froid, `0,0116`
+   sur `L3` chaud) : c’est un comportement du modèle RANS (sans prouver que
+   l’écoulement réel est laminaire), compatible avec les oscillations de
+   `simpleFoam` ; l’instationnarité est ensuite montrée par `pimpleFoam`.
 3. **Calculs instationnaires `pimpleFoam` laminaire sur 30 traversées (`c32_L3`).**
    En passant en instationnaire d’ordre 2 (`backward` + `linearUpwind` sur `U` et `T`,
    `CFL ≤ 1`, `T` couplé à chaque pas, `preservePatches (zMin zMax)`), on écarte
    les 10 premières traversées (`FT`) puis on moyenne sur deux fenêtres pré-enregistrées
    égales `W1 = FT 11..20` et `W2 = FT 21..30`
-   ([checks_pimple_c32_L3.csv](../validation/openfoam/gyroid/checks_pimple_c32_L3.csv)) :
+   ([checks_pimple_c32_L3.csv](../validation/openfoam/gyroid/checks_pimple_c32_L3.csv)).
+   Les intervalles `±` ci-dessous désignent **l’erreur statistique seule**
+   (blocs corrélés de 1 FT, hors erreur de maillage et de schémas) :
 
 | Circuit (`c32_L3`, `FT 11..30`) | $\Delta p_{\text{cell}}$ (Pa) | $\Delta p_{\text{cœur}}$ (Pa) | $\Delta p_{\text{circuit}}$ (Pa) | $h_{\text{paroi}}$ (W/m²·K) | `stor/src` | $y^+_{\max}$ (aire `> 1`) | Statut `check_141cm3.py` |
 |---|---:|---:|---:|---:|---:|---:|---|
 | **Froid** (`Re = 860`) | `230,44 ± 6,69` | `2 190 ± 64` | `2 271 ± 64` | **`14 597 ± 115`** | `−0,31 %` | `3,29` (`13,7 %`) | PASS sauf `y_plus_max` |
-| **Chaud** (`Re = 2 435`) | `204,0 → 231,8` *(moy. `217,9`)* | `2 323 – 2 639` *(W1–W2)* | **`2 406 – 2 722`** *(W1–W2)* | **`19 236 ± 175`** *(W1 `19 006` / W2 `19 469`)* | `−0,75 %` | `7,07` (`64,1 %`) | FAIL `y_plus_max`, `dp_drift` (`12,7 %`), `h_drift` (`2,41 %`) |
+| **Chaud** (`Re = 2 435`) | `204,0 → 231,7` *(moy. `217,9`)* | `2 323 – 2 639` *(W1–W2)* | **`2 406 – 2 721`** *(W1–W2)* | **`19 236 ± 175`** *(W1 `19 006` / W2 `19 469`)* | `−0,75 %` | `7,07` (`64,1 %`) | FAIL `y_plus_max`, `dp_drift` (`12,7 %`), `h_drift` (`2,41 %`) |
 
 - **Puissance estimée sur le cœur de `141 cm³` (`performance_141cm3.jl`) :**
-  **`10 898 W`** (`W1 = 10 887 W`, `W2 = 10 908 W`, `U = 7 317 W/(m²·K)`).
-  À titre de comparaison, la LBM `80³` instationnaire n’est pas convergée en maillage
-  (`h_froid = 8 543 / 10 463 / 11 735` à `48/64/80³`, extrapolant vers `~14 000–16 800`
-  et `dp_froid ~ 2 180–2 300 Pa`), ce qui montre une **cohérence** entre méthodes
-  (et non une validation formelle, l’ordre de convergence restant non établi).
+  **`10 898 W`** (`W1 = 10 887 W`, `W2 = 10 908 W`, `U = 7 317 W/(m²·K)`), sous
+  les hypothèses du modèle global (cellule périodique répétée, débit uniforme,
+  sans mauvaise répartition ni encrassement). En LBM instationnaire, `h_froid`
+  progresse encore avec le raffinement (`8 543 / 10 463 / 11 735 W/(m²·K)` et
+  `Q = 7 198 / 8 337 / 9 051 W` à `48/64/80³`), dans le même sens sans constituer
+  une validation formelle.
 - **Robustesse et limites maintenues :** même en gardant tous les `FAIL` de `L3`
   (`y+ > 1` sur `13,7 %` à froid et `64,1 %` à chaud, dérive intermittente de `dp`
   chaud entre W1 et W2, dissipation numérique de `cellLimited + linearUpwind`, et
-  écart `L3 → L4` de `~12 %` observé à froid en stationnaire), **il faudrait
-  multiplier les deux coefficients `h` par `~0,34` pour redescendre le cœur de
-  `141 cm³` à `5 kW`**. Plutôt que de consacrer plusieurs jours à un `L4`
-  instationnaire sur ce cœur surdimensionné, la suite cible directement une
-  **recherche de volume minimal** sous critères explicites (budget `25 kPa` par
-  circuit cœur + forfait collecteurs `1,25 ρ v²`, **décote de marge `× 0,7` sur `h`**,
-  sans calage sur OpenFOAM ni règle de trois à partir des `10,9 kW`), suivie d’une
-  vérification OpenFOAM et d’une convergence en maillage sur le candidat compact retenu.
+  indication `L3 → L4` de `−11,4 %` à `−12,5 %` sur itérations `simpleFoam` non
+  convergées), **il faudrait multiplier les deux coefficients `h` par `~0,34`
+  pour redescendre le cœur de `141 cm³` à `5 kW` (`5 011 W`)**. Plutôt que de
+  consacrer plusieurs jours à un `L4` instationnaire sur ce cœur surdimensionné,
+  la suite cible directement une **recherche de volume minimal** sous critères
+  explicites (budget `25 kPa` par circuit cœur + forfait collecteurs `1,25 ρ v²`,
+  **décote de marge `× 0,7` appliquée aux coefficients `h` 1D**, géométrie mesurée
+  et `Δp` LBM directe, sans calage sur OpenFOAM ni règle de trois à partir des
+  `10,9 kW`), suivie d’une vérification OpenFOAM et d’une convergence en maillage
+  sur le candidat compact retenu.
 
 ### Exemple reproductible sur grille grossière
 

@@ -16,20 +16,20 @@ dans [checks_pimple_c32_L3.csv](checks_pimple_c32_L3.csv) (entrées
 | Cas (`c32_L3`, `FT 11..30`) | $\Delta p_{\text{cell}}$ (Pa) | $\Delta p_{\text{cœur}}$ (Pa) | $\Delta p_{\text{circuit}}$ (Pa) | $h_{\text{paroi}}$ (W/m²/K) | Stockage / source | Bilan `phi` / `src` | $y^+_{\max}$ (aire `> 1`) | Échecs `check_141cm3.py` |
 |---|---:|---:|---:|---:|---:|---:|---:|---|
 | **Froid** (`Re = 860`, `1 FT = 31,50 ms`) | `230,44 ± 6,69` | `2 190 ± 64` | `2 271 ± 64` | `14 597 ± 115` | `−0,31 %` (`W1 −0,93 / W2 +0,31`) | `< 1 ppm` / `0,440 %` | `3,29` (`13,7 %`) | `y_plus_max` |
-| **Chaud** (`Re = 2 435`, `1 FT = 30,66 ms`) | `204,0 → 231,8` *(moy. `217,9`)* | `2 323 – 2 639` *(plage W1–W2)* | `2 406 – 2 722` *(plage W1–W2)* | `19 236 ± 175` *(W1 `19 006` / W2 `19 469`)* | `−0,75 %` (`W1 −0,10 / W2 −1,40`) | `< 1 ppm` / `0,381 %` | `7,07` (`64,1 %`) | `y_plus_max`, `dp_drift` (`12,7 %`), `h_drift` (`2,41 %`) |
+| **Chaud** (`Re = 2 435`, `1 FT = 30,66 ms`) | `204,0 → 231,7` *(moy. `217,9`)* | `2 323 – 2 639` *(plage W1–W2)* | `2 406 – 2 721` *(plage W1–W2)* | `19 236 ± 175` *(W1 `19 006` / W2 `19 469`)* | `−0,75 %` (`W1 −0,10 / W2 −1,40`) | `< 1 ppm` / `0,381 %` | `7,07` (`64,1 %`) | `y_plus_max`, `dp_drift` (`12,7 %`), `h_drift` (`2,41 %`) |
 
 - **Erreurs statistiques par blocs de 1 FT (`FT 11..30`, 20 blocs) :**
-  côté froid, $r_1 = +0,462$ ($N_{\text{eff}} = 7,4$) sur $\Delta p$ et $r_1 = +0,405$ ($N_{\text{eff}} = 8,5$) sur $h$, avec des dérives W1/W2 qui passent sous le seuil de `2 %` (`dp_drift = 1,09 %`, `h_drift = 1,28 %`). Côté chaud, la seconde fenêtre subit des rafales intermittentes (`dp` W1 `204,0` → W2 `231,8 Pa`, écart `~2,9 σ`), donc la perte de charge chaude n’est pas stabilisée et se rapporte comme plage `2 406 – 2 722 Pa` plutôt que `± 67 Pa`.
-- **Puissance globale exploratoire (`performance_141cm3.jl`) :** **`10 898 W`** sur les moyennes `FT 11..30` (`W1 = 10 887 W`, `W2 = 10 908 W`, `U = 7 317 W/(m²·K)`). Il faudrait multiplier les deux coefficients `h` par `~0,34` pour redescendre à `5 kW`.
+  les intervalles `±` ci-dessus représentent **l’erreur statistique seule** (hors erreur de maillage et de schémas). Côté froid, $r_1 = +0,462$ ($N_{\text{eff}} = 7,4$) sur $\Delta p$ et $r_1 = +0,405$ ($N_{\text{eff}} = 8,5$) sur $h$, avec des dérives W1/W2 sous le seuil de `2 %` (`dp_drift = 1,09 %`, `h_drift = 1,28 %`). Côté chaud, la seconde fenêtre subit des rafales intermittentes (`dp` W1 `204,0` → W2 `231,7 Pa`, écart `~2,9 σ`), donc la perte de charge chaude n’est pas stabilisée et se rapporte comme plage `2 406 – 2 721 Pa` plutôt que `± 67 Pa`.
+- **Puissance globale exploratoire (`performance_141cm3.jl`) :** **`10 898 W`** sur les moyennes `FT 11..30` (`W1 = 10 887 W`, `W2 = 10 908 W`, `U = 7 317 W/(m²·K)`), sous les hypothèses du modèle global (cellule périodique répétée, débit uniforme, sans mauvaise répartition ni encrassement). Il faudrait multiplier les deux coefficients `h` par `~0,34` pour redescendre à `5 kW` (`5 011 W`).
 - **Réserves maintenues :** tous les seuils et `FAIL` restent inchangés. `c32_L3` ne résout pas la paroi (`13,7 %` d’aire `> 1` à froid, `64,1 %` à chaud), la dissipation numérique de `cellLimited + linearUpwind` n’est pas chiffrée, et aucune convergence de maillage instationnaire (`L4`) n’a été exécutée sur ce cœur de `141 cm³`.
 
 ## Raffinement stationnaire `c32_L4` côté froid (`1,63M` cellules)
 
 Un maillage 1:1 plus fin (`mesh_c32_L4`, `32³` + niveau 4 paroi, `15,63 µm`, `1 628 168` cellules, `5 414` faces périodiques homologues à `1,24 × 10⁻¹⁸ m`, aire `+0,002 %`, porosité `+0,080 %`) a été testé en stationnaire `kOmegaSST` côté froid ([summary_c32_L4_cold.csv](summary_c32_L4_cold.csv), `endTime = 1 200`, 5 instantanés plateau `800..1 200`) :
 
-- **Paroi :** $y^+_{\text{avg}}$ (pondéré aire) `= 0,295`, $y^+_{\max} = 1,359$ (`[1,26 ; 1,53]`, toujours `FAIL` au seuil `≤ 1`), **fraction d’aire paroi à $y^+ > 1$ = `0,17 %`** (moyenne `0,14 %`, contre `12,35 %` sur `L3`) : `99,83 %` de la paroi vérifie $y^+ \le 1$.
-- **Bilan et sensibilité `L3 → L4` :** `bal_phi = 3 à 98 ppm` (`34 ppm` à `1 200`), `bal_src = 0,37–0,47 %`. Sur le plateau `800..1 200`, $\Delta p_{\text{cell}} = 206,5\ \text{Pa}$ (`−7,9 %` vs `224,1 Pa` sur `L3`) et $h_{\text{paroi}} = 12\,109\ \text{W/(m²·K)}$ (`11 962` sur `900..1 200`, soit **`−11,4 %` à `−12,5 %`** vs `13 675` sur `L3`).
-- **Relaminarisation `kOmegaSST` :** `volAvg(nut/nu) = 0,0000` (`max = 0,00`) sur `L4` froid, `0,0003` sur `L3` froid et `0,0116` (`max = 0,12`) sur `L3` chaud. L’extinction de la viscosité turbulente explique les oscillations persistantes de `simpleFoam` (`dp_drift = 10,2 %`, `h_drift = 3,2 %` à `t = 1 200`).
+- **Paroi :** `yplus_avg = 0,331` à `t = 1 200` (moyenne OpenFOAM par faces, `0,295` pondéré par aire à `t = 1 200`, `0,284–0,303` sur `800..1 200`), $y^+_{\max} = 1,359$ (`[1,26 ; 1,53]`, toujours `FAIL` au seuil `≤ 1`), **fraction d’aire paroi à $y^+ > 1$ = `0,17 %`** (moyenne `0,14 %`, contre `12,35 %` sur `L3`) : `99,83 %` de la paroi vérifie $y^+ \le 1$.
+- **Bilan et indication `L3 → L4` :** `bal_phi = 3 à 98 ppm` (`34 ppm` à `1 200`), `bal_src = 0,37–0,47 %`. Sur les itérations `800..1 200`, $\Delta p_{\text{cell}} = 206,5\ \text{Pa}$ (`−7,9 %` vs `224,1 Pa` sur `L3`) et $h_{\text{paroi}} = 12\,109\ \text{W/(m²·K)}$ (`11 962` sur `900..1 200`, soit `−11,4 %` à `−12,5 %` vs `13 675` sur `L3`). Ces moyennes portent sur des **itérations de `simpleFoam` non convergé** (2 instantanés sur `L3`, 5 sur `L4`) : elles constituent une indication, non une mesure de convergence en maillage.
+- **Comportement du modèle `kOmegaSST` :** `volAvg(nut/nu) = 0,0000` (`max = 0,00`) sur `L4` froid, `0,0003` sur `L3` froid et `0,0116` (`max = 0,12`) sur `L3` chaud. L’extinction quasi totale de la viscosité turbulente est un comportement du modèle RANS (sans prouver que l’écoulement réel est laminaire) ; elle est compatible avec les oscillations persistantes de `simpleFoam` (`dp_drift = 10,2 %`, `h_drift = 3,2 %` à `t = 1 200`), l’instationnarité étant ensuite montrée par `pimpleFoam`.
 
 ## Faces coïncidentes et raffinement local (`c32_L3` stationnaire)
 
@@ -180,9 +180,9 @@ circuit complet (`performance_141cm3.jl` / `GaSdf._eval_hx_candidate`) :
 - **Débits par cellule :** imposés sur le débit volumique de chaque circuit divisé
   uniformément sur les cellules parallèles du cœur de rayon $R = 22,2\ \text{mm}$ :
   - **Chaud (eau 80 °C, $\rho = 971,8$, $\nu = 3,6427 \times 10^{-7}$, $\text{Pr} = 2,218$) :**
-    $Q_{\text{cell}} = 5,10421 \times 10^{-6}\ \text{m}^3/\text{s}$, $\bar{U} = 0,2609\ \text{m/s}$, $\text{Re} = 2\,435$.
+    $Q_{\text{cell}} = 5,10421 \times 10^{-6}\ \text{m}^3/\text{s}$, $v_{\text{nom}} = 0,2611\ \text{m/s}$ (`0,2609 m/s` sur la porosité de `mesh_c32_L3`), $\text{Re} = 2\,435$.
   - **Froid (eau 20 °C, $\rho = 998,2$, $\nu = 1,0038 \times 10^{-6}$, $\text{Pr} = 7,007$) :**
-    $Q_{\text{cell}} = 4,96922 \times 10^{-6}\ \text{m}^3/\text{s}$, $\bar{U} = 0,2540\ \text{m/s}$, $\text{Re} = 860$.
+    $Q_{\text{cell}} = 4,96922 \times 10^{-6}\ \text{m}^3/\text{s}$, $v_{\text{nom}} = 0,2542\ \text{m/s}$ (`0,2540 m/s` sur la porosité de `mesh_c32_L3`), $\text{Re} = 860$.
 - **Conditions thermiques :** paroi à température linéairement croissante
   $T_{\text{wall}} = z$ ($\gamma = 1\ \text{K/m}$) sur `gyroidWall`, saut périodique
   exact $T(z_{\max}) - T(z_{\min}) = +0,008\ \text{K}$ (`uniformJump` sur `zMin`),
