@@ -19,6 +19,18 @@ using GaSdf
     @test sizing.dp_lox_regen_Pa <= spec.dp_regen_max_Pa
     @test isapprox(sizing.m_dot_ox_kg_s / sizing.m_dot_fuel_kg_s, spec.OF_ratio; rtol = 1e-6)
 
+    # Cooling march: the narrow flux peak at the sonic throat must be resolved, and the
+    # subsonic area seen by the spike must join the sonic line continuously.
+    @test sizing.T_wall_hot_K <= spec.T_wall_max_K - 20.0
+    c_star = spec.p_c_Pa * sizing.A_throat_mm2 * 1e-6 / sizing.m_dot_tot_kg_s
+    fine = GaSdf.aerospike_cooling(sizing, spec, c_star; n_stations = 1920)
+    @test isapprox(fine.fuel.T_wall_hot_max_K, sizing.T_wall_hot_K; atol = 5.0)
+    @test isapprox(fine.ox.T_wall_hot_max_K, sizing.T_wall_cowl_K; atol = 5.0)
+    @test isapprox(fine.fuel.dp_Pa, sizing.dp_regen_Pa; rtol = 0.01)
+    @test isapprox(GaSdf._aerospike_subsonic_area(sizing, true)(sizing.z_throat_in_mm), 1.0; atol = 0.02)
+    p_crit_O2 = 5.043e6
+    @test sizing.cooling.ox.p_out_Pa > 1.1 * p_crit_O2       # stays clear of the critical point
+
     # 2. Build monolithic 3D SparseGrid
     model = build_aerospike_engine(sizing; resolution = 0.50f0, verbose = true)
     @test length(model.throat_ch_centers)    == spec.n_channels

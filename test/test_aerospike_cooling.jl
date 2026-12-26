@@ -74,7 +74,9 @@ using GaSdf
     for loop in (c.fuel_up, c.fuel_down, c.ox)
         prof = loop.profile
         @test all(diff([st.T_cool_K for st in prof]) .>= 0)       # coolant only heats up
-        @test all(diff([st.p_Pa for st in prof]) .< 0)            # and loses pressure
+        # and loses total pressure: static pressure may recover where a channel widens
+        p_total = [st.p_Pa + 0.5 * cryo_props(loop.fluid, st.p_Pa, st.T_cool_K).ρ * st.v_m_s^2 for st in prof]
+        @test all(diff(p_total) .< 0)
         @test all(st -> st.T_wall_hot_K > st.T_wall_cold_K > st.T_cool_K, prof)
         @test isnan(loop.min_subcooling_K)                        # stays supercritical
     end

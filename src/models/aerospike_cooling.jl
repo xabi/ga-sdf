@@ -23,6 +23,8 @@
 # w_eff = w_hot·(ds/dl) = w_hot·cos β). Heat raises the coolant enthalpy; Colebrook
 # (× Dean factor) lowers its pressure. Below the critical pressure the march stops
 # where the bulk coolant reaches saturated liquid.
+# The coolant acceleration lowers its static pressure, and meridional conduction in the
+# hot wall smooths the narrow flux peak at the sonic throat.
 # Not modelled: circumferential conduction between channels (fin effect), radiation,
 # film cooling, supercritical near-wall property deterioration, and two-phase flow.
 # =============================================================================
@@ -39,7 +41,7 @@ end
 end
 
 @inline function _aerospike_spike_helix_deg(g, spec, z::Real)
-    w = exp(-((z - g.z_throat_in_mm) / 20.0)^2)
+    w = exp(-((z - g.z_throat_in_mm) / 14.0)^2)
     spec.spike_helix_chamber_deg + (spec.spike_helix_throat_deg - spec.spike_helix_chamber_deg) * w
 end
 
@@ -83,15 +85,32 @@ function _aerospike_spike_mach(g, spec)
     z -> _lin(zs, Ms, clamp(z, first(zs), last(zs)))
 end
 
-# Local (A/A_t, M) of the hot gas next to a wall station.
-function _aerospike_gas_state(g, spec, spike_mach, z, on_spike::Bool)
+# Subsonic (A/A_t) seen by each wall upstream of the sonic line: conical area of the
+# shortest segment to the facing wall, as in `_aerospike_min_throat_area`. It tends to 1
+# at the throat, where the radial annulus at constant z would jump to ≈ 2.
+function _aerospike_subsonic_area(g, on_spike::Bool; n::Int = 400)
+    z0 = on_spike ? g.z_throat_in_mm : 0.0
+    z_facing = collect(range(on_spike ? 0.0 : g.z_throat_in_mm, g.z_face_mm; length = 4n))
+    own    = on_spike ? _aerospike_spike_r   : _aerospike_cowl_in_r
+    facing = on_spike ? _aerospike_cowl_in_r : _aerospike_spike_r
+    r_facing = [facing(g, z) for z in z_facing]
+    zs = z0 .+ (g.z_face_mm - z0) .* range(0.0, 1.0; length = n) .^ 2   # denser at the throat
+    AR = map(zs) do z
+        r = own(g, z)
+        d, k = findmin(hypot.(z_facing .- z, r_facing .- r))
+        max(π * (r + r_facing[k]) * d / g.A_throat_mm2, 1.0)
+    end
+    z -> _lin(zs, AR, clamp(z, first(zs), last(zs)))
+end
+
+# Local (A/A_t, M) of the hot gas next to a wall station. `subsonic_area` comes from
+# `_aerospike_subsonic_area` for the same wall.
+function _aerospike_gas_state(g, spec, spike_mach, subsonic_area, z, on_spike::Bool)
     if on_spike && z <= g.z_throat_in_mm
         M = spike_mach(z)
         return (area_ratio = area_mach_ratio(M, spec.γ_gas), M = M)
     end
-    z <= g.z_throat_in_mm && return (area_ratio = 1.0, M = 1.0)  # cowl lip, sonic line
-    A = π * (_aerospike_cowl_in_r(g, z)^2 - _aerospike_spike_r(g, z)^2)
-    AR = max(A / g.A_throat_mm2, 1.0)
+    AR = subsonic_area(z)
     (area_ratio = AR, M = AR ≈ 1.0 ? 1.0 : mach_from_area_ratio(AR, spec.γ_gas; supersonic = false))
 end
 
@@ -113,6 +132,29 @@ function _aerospike_wall(spec, gas, c_star, D_t, T_cool, h_c, w_eff, D_ch)
     (; q, T_wg, T_wc = T_cool + q * w_eff / (h_c * π * D_ch), h_g, T_aw, σ)
 end
 
+# Meridional conduction in the hot wall. The march balances each station alone, so a flux
+# peak narrower than √(λt/h) ≈ 2 mm is overestimated. Solve λ t T'' + U_g (T_aw − T)
+# − U_c (T − T_cool) = 0 at mid-wall (adiabatic ends) with the marched coolant state and
+# film coefficients. Only the `t_hot` liner conducts: ribs and body are ignored.
+function _smooth_hot_wall(spec, prof, stations)
+    n = length(prof)
+    n < 3 && return prof
+    λ, t = spec.λ_wall_W_mK, spec.t_hot_mm * 1e-3
+    ds = [stations[i].ds for i in 1:n]
+    link = [λ * t / (0.5 * (ds[i] + ds[i + 1])) for i in 1:n-1]
+    U_g = [1.0 / (1.0 / q.h_g + 0.5t / λ) for q in prof]
+    U_c = [1.0 / (0.5t / λ + (q.T_wall_cold_K - q.T_cool_K) / (q.q_MW_m2 * 1e6)) for q in prof]
+    diag = [(U_g[i] + U_c[i]) * ds[i] + (i > 1 ? link[i - 1] : 0.0) + (i < n ? link[i] : 0.0) for i in 1:n]
+    rhs  = [(U_g[i] * prof[i].T_aw_K + U_c[i] * prof[i].T_cool_K) * ds[i] for i in 1:n]
+    T = SymTridiagonal(diag, -link) \ rhs
+    map(1:n) do i
+        q = U_g[i] * (prof[i].T_aw_K - T[i])
+        merge(prof[i], (; T_wall_hot_K = prof[i].T_aw_K - q / prof[i].h_g,
+                          T_wall_cold_K = T[i] - 0.5t / λ * U_c[i] * (T[i] - prof[i].T_cool_K),
+                          q_MW_m2 = q * 1e-6))
+    end
+end
+
 # Unheated feeder / downcomer / return-riser friction + minor loss (K) at constant state.
 function _feeder_dp(spec, fluid::Symbol, m_duct, p_in, T_in, D_m, L_m, K_minor)
     ε = spec.roughness_um * 1e-6
@@ -125,17 +167,18 @@ end
 """
     _march_coolant(spec, fluid, m_ch, p_in, T_in, stations, gas_at, c_star, D_t;
                    dp_inlet_Pa=0.0, unheated_in_m=0.0, unheated_out_m=0.0, turn=nothing,
-                   momentum=false)
+                   K_in=0.0)
 
 March one channel. `stations` is a vector of `(z, r_wall, r_ch, w_hot, dl, ds, κ)` in
 flow order (mm, except `dl`, `ds` in m); `dp_inlet_Pa` accounts for an upstream
-cold feeder/downcomer drop, and `turn = (index, K)` adds a local loss. With
-`momentum = true`, the static-pressure change `(ṁ/A)·Δv` of the expanding, accelerating
-coolant is included (used by `regen_nozzle`; the aerospike loops neglect it).
+cold feeder/downcomer drop, and `turn = (index, K)` adds a local loss. The static-pressure
+change `(ṁ/A)·Δv` of the expanding, accelerating coolant is included. `K_in` scales the
+dynamic head at the first station: 1 for the acceleration from a manifold at rest, plus
+the entrance loss coefficient. The exit dynamic head is not recovered.
 """
 function _march_coolant(spec, fluid::Symbol, m_ch, p_in, T_in, stations, gas_at, c_star, D_t;
                         dp_inlet_Pa = 0.0, unheated_in_m = 0.0, unheated_out_m = 0.0, turn = nothing,
-                        momentum::Bool = false)
+                        K_in = 0.0)
     ε = spec.roughness_um * 1e-6
     p = p_in - dp_inlet_Pa
     h = cryo_props(fluid, p, T_in).h
@@ -145,6 +188,8 @@ function _march_coolant(spec, fluid::Symbol, m_ch, p_in, T_in, stations, gas_at,
         colebrook_friction(Re, ε / D) * coil_friction_factor(κ) * (len / D) * 0.5 * props.ρ * v^2
     end
     D0 = 2e-3 * first(stations).r_ch
+    v0 = m_ch / (cryo_props(fluid, p, T_in).ρ * π * D0^2 / 4)
+    p -= K_in * 0.5 * m_ch / (π * D0^2 / 4) * v0
     unheated_in_m > 0 && (p -= friction(cryo_props(fluid, p, T_in), D0, unheated_in_m, 0.0))
     prof = NamedTuple[]
     status = :ok
@@ -164,7 +209,7 @@ function _march_coolant(spec, fluid::Symbol, m_ch, p_in, T_in, stations, gas_at,
         props = cryo_props(fluid, p, T)
         D = 2e-3 * st.r_ch
         v = m_ch / (props.ρ * π * D^2 / 4)
-        momentum && i > 1 && (p -= m_ch / (π * D^2 / 4) * (v - v_prev))
+        i > 1 && (p -= m_ch / (π * D^2 / 4) * (v - v_prev))
         v_prev = v
         Re = reynolds(props.ρ, v, D, props.μ)
         h_c = gnielinski(Re, props.Pr, props.k, D) * coil_nusselt_factor(st.κ)
@@ -173,7 +218,7 @@ function _march_coolant(spec, fluid::Symbol, m_ch, p_in, T_in, stations, gas_at,
         dQ = w.q * st.w_hot * st.ds
         Q += dQ
         push!(prof, (; z_mm = st.z, T_cool_K = T, p_Pa = p, T_wall_hot_K = w.T_wg,
-                       T_wall_cold_K = w.T_wc, q_MW_m2 = w.q * 1e-6, h_g = w.h_g, σ = w.σ,
+                       T_wall_cold_K = w.T_wc, q_MW_m2 = w.q * 1e-6, h_g = w.h_g, T_aw_K = w.T_aw, σ = w.σ,
                        h_c, v_m_s = v, Re, M = gas.M, area_ratio = gas.area_ratio,
                        T_sat_K = sat === nothing ? NaN : sat.T_sat))
         h += dQ / m_ch
@@ -201,7 +246,7 @@ function _march_coolant(spec, fluid::Symbol, m_ch, p_in, T_in, stations, gas_at,
             p -= friction(cryo_props(fluid, p, T_out), 2e-3 * last(stations).r_ch, unheated_out_m, 0.0)
         end
     end
-    _cooling_summary(fluid, status, prof, p_in, p, T_in, T_out, Q, m_ch)
+    _cooling_summary(fluid, status, _smooth_hot_wall(spec, prof, stations), p_in, p, T_in, T_out, Q, m_ch)
 end
 
 function _cooling_summary(fluid, status, prof, p_in, p_out, T_in, T_out, Q_ch, m_ch)
@@ -224,7 +269,7 @@ function _cooling_summary(fluid, status, prof, p_in, p_out, T_in, T_out, Q_ch, m
 end
 
 """
-    aerospike_cooling(g, spec, c_star; n_stations=240) → NamedTuple
+    aerospike_cooling(g, spec, c_star; n_stations=960) → NamedTuple
 
 Station-by-station march of both variable-pitch helical regenerative loops (see file
 header). On the CH₄ spike loop, solves the parallel flow split `fuel_split_dn` between
@@ -235,10 +280,11 @@ branches match pressure drop into the Annular Fuel Plenum.
 Returns `fuel` (merged spike envelope), `fuel_up`, `fuel_down`, `fuel_split_dn`, `ox`,
 and total heat loads `Q_fuel_W`, `Q_fuel_up_W`, `Q_fuel_down_W`, `Q_ox_W`.
 """
-function aerospike_cooling(g, spec, c_star; n_stations::Int = 240)
+function aerospike_cooling(g, spec, c_star; n_stations::Int = 960)
     D_t = 2.0 * g.throat_gap_mm * 1e-3
     spike_mach = _aerospike_spike_mach(g, spec)
-    gas_sp = z -> _aerospike_gas_state(g, spec, spike_mach, z, true)
+    area_sp, area_cw = _aerospike_subsonic_area(g, true), _aerospike_subsonic_area(g, false)
+    gas_sp = z -> _aerospike_gas_state(g, spec, spike_mach, area_sp, z, true)
 
     # ── CH₄ full-spike split-flow loop: 6 spokes → split torus (z_split) → UP + DOWN ──
     z_sp = _aerospike_spike_split_z(g, spec)
@@ -285,9 +331,9 @@ function aerospike_cooling(g, spec, c_star; n_stations::Int = 240)
         m_up_ch = g.m_dot_fuel_kg_s * (1.0 - f_dn) / spec.n_channels
         m_dn_ch = g.m_dot_fuel_kg_s * f_dn / spec.n_lower_channels
         fu = _march_coolant(spec, :ch4, m_up_ch, p_split, spec.T_fuel_in_K,
-                            up_st, gas_sp, c_star, D_t; unheated_out_m = 0.015)
+                            up_st, gas_sp, c_star, D_t; unheated_out_m = 0.015, K_in = 1.5)
         fl = _march_coolant(spec, :ch4, m_dn_ch, p_split, spec.T_fuel_in_K,
-                            dn_st, gas_sp, c_star, D_t)
+                            dn_st, gas_sp, c_star, D_t; K_in = 1.5)
         dp_ret = if fl.status === :ok && fl.p_out_Pa >= 1.0e6
             _feeder_dp(spec, :ch4, g.m_dot_fuel_kg_s * f_dn / 6.0,
                        fl.p_out_Pa, fl.T_out_K, 3.8e-3, L_ret_m, 2.0)
@@ -377,8 +423,8 @@ function aerospike_cooling(g, spec, c_star; n_stations::Int = 240)
                           2e-3 * spec.r_cowl_downcomer_mm, L_dn_m, 1.5)
     m_ox_ch = g.m_dot_ox_kg_s / spec.n_cowl_channels
     ox = _march_coolant(spec, :o2, m_ox_ch, spec.p_ox_cool_in_Pa, spec.T_ox_in_K,
-                        cowl_st, z -> _aerospike_gas_state(g, spec, spike_mach, z, false),
-                        c_star, D_t; dp_inlet_Pa = dp_ox_dn, unheated_out_m = 0.055)
+                        cowl_st, z -> _aerospike_gas_state(g, spec, spike_mach, area_cw, z, false),
+                        c_star, D_t; dp_inlet_Pa = dp_ox_dn, unheated_out_m = 0.055, K_in = 1.5)
 
     (; fuel, fuel_up, fuel_down, fuel_split_dn, ox,
        Q_fuel_W, Q_fuel_up_W, Q_fuel_down_W,
