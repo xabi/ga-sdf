@@ -31,6 +31,29 @@ using GaSdf
     p_crit_O2 = 5.043e6
     @test sizing.cooling.ox.p_out_Pa > 1.1 * p_crit_O2       # stays clear of the critical point
 
+    # Injector sized on the hot gases leaving both jackets, not on cold liquids
+    ox, ch4 = sizing.ox_injection, sizing.fuel_injection
+    @test 60.0 < ox.ρ < 150.0 && 10.0 < ch4.ρ < 25.0
+    @test ox.T_K < sizing.cooling.ox.T_out_K - 10.0           # throttling cools the oxygen
+    @test cryo_props(:o2, spec.p_c_Pa + sizing.dp_ox_Pa, ox.T_K).h ≈
+          cryo_props(:o2, sizing.cooling.ox.p_out_Pa, sizing.cooling.ox.T_out_K).h rtol = 1e-4
+    @test sizing.dp_ox_Pa       ≈ spec.dp_frac_ox * spec.p_c_Pa       rtol = 1e-3
+    @test sizing.dp_fuel_inj_Pa ≈ spec.dp_frac_fuel_inj * spec.p_c_Pa rtol = 1e-3
+    @test !ox.choked && !ch4.choked
+    A_ox   = π * sizing.r_ox_mm^2 * 1e-6
+    A_fuel = π * (sizing.r_fuel_out_mm^2 - sizing.r_post_out_mm^2) * 1e-6
+    @test spec.n_elements * spec.Cd_ox   * A_ox   * ox.ρ_exit  * ox.v_m_s  ≈ sizing.m_dot_ox_kg_s   rtol = 1e-3
+    @test spec.n_elements * spec.Cd_fuel * A_fuel * ch4.ρ_exit * ch4.v_m_s ≈ sizing.m_dot_fuel_kg_s rtol = 1e-3
+    @test sizing.dp_ox_trim_Pa > 0.0 && sizing.dp_fuel_trim_Pa > 0.0
+    # A wider printed gap must lower the fuel pressure drop
+    wide = size_aerospike_engine(AerospikeSpec(gap_min_mm = 1.2); verbose = false)
+    @test wide.gap_fuel_mm == 1.2 && wide.dp_fuel_inj_Pa < 0.5 * sizing.dp_fuel_inj_Pa
+    # Oxygen leaving the jacket too cold would condense in the throttle: no crash, infeasible
+    cold = (status = :ok, p_out_Pa = 7.5e6, T_out_K = 150.0)
+    @test !GaSdf._injector_supply(:o2, cold, spec.fluid_ox, spec.p_c_Pa, sizing.dp_ox_Pa).single_phase
+    # A boiling jacket falls back to the liquid state and stays infeasible
+    @test !size_aerospike_engine(AerospikeSpec(p_ox_cool_in_Pa = 5.2e6); verbose = false).feasible
+
     # 2. Build monolithic 3D SparseGrid
     model = build_aerospike_engine(sizing; resolution = 0.50f0, verbose = true)
     @test length(model.throat_ch_centers)    == spec.n_channels
@@ -51,6 +74,8 @@ using GaSdf
     @test verif.return_risers_open   == 6
     @test verif.ox_cowl_loop_to_plenum
     @test verif.cowl_channels_open == spec.n_cowl_channels
+    @test verif.ox_elements_open   == spec.n_elements
+    @test verif.fuel_elements_open == spec.n_elements
     @test verif.zero_lox_bypass
     @test verif.fuel_reaches_chamber
     @test verif.ox_reaches_chamber

@@ -134,7 +134,7 @@ export analyze_overhang, find_best_build_orientation, check_build_volume, export
 
 # Physics constants & fluid properties
 export R_univ, g0, σ_SB
-export fluid, FLUIDS, cryo_props, cryo_saturation, cryo_temperature, cryo_critical
+export fluid, FLUIDS, cryo_props, cryo_saturation, cryo_temperature, cryo_critical, cryo_orifice_flow
 export lbm_flow, lbm_mean_flow, periodic_heat
 
 # Turbulent flow

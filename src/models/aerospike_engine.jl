@@ -90,7 +90,6 @@ struct AerospikeSpec
     cowl_helix_chamber_deg  :: Float64     # cowl helix angle in chamber [deg]
     # Annular coaxial injector ring
     n_elements         :: Int         # PGA coaxial elements around toroidal ring
-    n_swirl_slots      :: Int         # tangential LOX swirl slots per element
     dp_frac_ox         :: Float64
     dp_frac_fuel_inj   :: Float64
     Cd_ox              :: Float64
@@ -113,7 +112,7 @@ function AerospikeSpec(;
         p_c_Pa            = 3.0e6,
         OF_ratio          = 3.2,
         fluid_ox          = fluid(:lox),
-        fluid_fuel        = fluid(:lch4),    # liquid CH₄ @ 114 K (injector sizing only)
+        fluid_fuel        = fluid(:lch4),    # liquid CH₄ @ 114 K (inlet bore)
         γ_gas             = 1.20,
         T_c_K             = 3550.0,
         M_mol             = 0.020,
@@ -150,13 +149,12 @@ function AerospikeSpec(;
         cowl_helix_lip_deg        = 62.0,
         cowl_helix_chamber_deg    = 15.0,
         n_elements                = 18,
-        n_swirl_slots             = 3,
         dp_frac_ox                = 0.20,
         dp_frac_fuel_inj          = 0.15,
-        Cd_ox                     = 0.58,
+        Cd_ox                     = 0.77,    # straight sharp-entry bore, L/D ≈ 7 (no swirl)
         Cd_fuel                   = 0.65,
-        sleeve_t_mm               = 1.6,
-        gap_min_mm                = 1.2,
+        sleeve_t_mm               = 1.2,
+        gap_min_mm                = 0.6,
         recess_mm                 = 1.5,
         n_bolts                   = 12,
         r_bolt_mm                 = 2.6,
@@ -197,7 +195,7 @@ function AerospikeSpec(;
         Int(n_cowl_channels), Int(n_cowl_downcomers), Float64(r_cowl_downcomer_mm),
         Float64(r_ch_cowl_lip_mm), Float64(r_ch_cowl_mm),
         Float64(cowl_helix_lip_deg), Float64(cowl_helix_chamber_deg),
-        Int(n_elements), Int(n_swirl_slots),
+        Int(n_elements),
         Float64(dp_frac_ox), Float64(dp_frac_fuel_inj),
         Float64(Cd_ox), Float64(Cd_fuel),
         Float64(sleeve_t_mm), Float64(gap_min_mm), Float64(recess_mm),
@@ -256,12 +254,15 @@ struct AerospikeSizing
     # Annular coaxial injector ring [mm]
     R_inj_ring_mm     :: Float64
     r_ox_mm           :: Float64
-    r_slot_mm         :: Float64
     r_post_out_mm     :: Float64
     gap_fuel_mm       :: Float64
     r_fuel_out_mm     :: Float64
     dp_ox_Pa          :: Float64
     dp_fuel_inj_Pa    :: Float64
+    ox_injection      :: NamedTuple    # plenum T/ρ, exit v/ρ of the O₂ bore (`_injector_drop`)
+    fuel_injection    :: NamedTuple    # same for the CH₄ annulus
+    dp_ox_trim_Pa     :: Float64       # excess jacket outlet pressure to throttle before the plenum
+    dp_fuel_trim_Pa   :: Float64
     # Head plenums & mounting flange [mm]
     t_face_mm         :: Float64
     h_fuel_plenum_mm  :: Float64
@@ -306,6 +307,11 @@ function Base.show(io::IO, a::AerospikeSizing)
             ox.T_in_K, ox.T_out_K, ox.p_in_Pa/1e6, ox.p_out_Pa/1e6, ox.dp_Pa/1e3, a.cooling.Q_ox_W/1e3, ox.min_subcooling_K)
     @printf(io, "  Injector   : %d coaxial elems on R=%.1f mm  r_ox=%.2f  gap_fuel=%.2f mm\n",
             p.n_elements, a.R_inj_ring_mm, a.r_ox_mm, a.gap_fuel_mm)
+    for (name, e, dp, trim) in (("O2 ", a.ox_injection, a.dp_ox_Pa, a.dp_ox_trim_Pa),
+                                ("CH4", a.fuel_injection, a.dp_fuel_inj_Pa, a.dp_fuel_trim_Pa))
+        @printf(io, "    %s      : plenum %.0f K, %.1f kg/m³  ΔP=%.0f kPa (%.0f%% p_c)  v=%.0f m/s  trim=%.2f MPa\n",
+                name, e.T_K, e.ρ, dp/1e3, 100*dp/p.p_c_Pa, e.v_m_s, trim/1e6)
+    end
 end
 
 # ─────────────────────────────────────────────────────────────
@@ -362,6 +368,43 @@ function _compute_angelino_spike(R_e_mm::Float64, ε::Float64, γ::Float64,
         rs[i] = raw_r[j] + t * (raw_r[j + 1] - raw_r[j])
     end
     (zs = zs, rs = rs, L_full = L_full, ν_e = ν_e)
+end
+
+# Propellant reaching the injector: real fluid at the jacket outlet enthalpy, or the cold
+# incompressible liquid (and `single_phase = false`, infeasible) when the cooling march did not reach
+# the end of the jacket or the throttled stream would condense on its way to `p_c`.
+function _injector_supply(name::Symbol, loop, liquid::FluidProps, p_c, dp)
+    cold = (; name, h = NaN, ρ_liq = liquid.ρ, single_phase = false)
+    loop.status === :ok || return cold
+    s = (; name, h = cryo_props(name, loop.p_out_Pa, loop.T_out_K).h, ρ_liq = NaN, single_phase = true)
+    try
+        _injector_flow(s, p_c, dp)
+        s
+    catch e
+        e isa DomainError || rethrow()
+        cold
+    end
+end
+
+function _injector_flow(s, p_c, dp)
+    isnan(s.h) || return cryo_orifice_flow(s.name, s.h, p_c + dp, p_c)
+    v = sqrt(2.0 * dp / s.ρ_liq)
+    (G = s.ρ_liq * v, ρ = s.ρ_liq, v = v, T = NaN, choked = false)
+end
+
+# Pressure drop that passes the ideal mass flux `G` [kg/m²/s] into `p_c`, with the plenum
+# and exit states. `dp_max` brackets it: DFM floors only ever enlarge the passages.
+function _injector_drop(s, p_c, dp_max, G)
+    lo, hi = 0.0, 1.001 * dp_max
+    for _ in 1:40
+        mid = 0.5 * (lo + hi)
+        _injector_flow(s, p_c, mid).G < G ? (lo = mid) : (hi = mid)
+    end
+    dp = 0.5 * (lo + hi)
+    out = _injector_flow(s, p_c, dp)
+    T = isnan(s.h) ? NaN : cryo_temperature(s.name, p_c + dp, s.h; vapour = true)
+    ρ = isnan(s.h) ? s.ρ_liq : cryo_props(s.name, p_c + dp, T).ρ
+    (dp_Pa = dp, T_K = T, ρ = ρ, v_m_s = out.v, ρ_exit = out.ρ, choked = out.choked)
 end
 
 """
@@ -440,22 +483,32 @@ function size_aerospike_engine(spec::AerospikeSpec; verbose::Bool = true)
     m_ox_el    = m_dot_ox   / spec.n_elements
     m_fuel_el  = m_dot_fuel / spec.n_elements
 
+    # Both jackets deliver hot, gas-like propellants. Size gas/gas shear-coaxial elements on
+    # the plenum state left by an isenthalpic throttle from the jacket outlet, with real-gas
+    # expansion to p_c. A failed jacket falls back to the cold liquid.
     dp_ox_tgt  = spec.dp_frac_ox * spec.p_c_Pa
-    A_ox_m2    = m_ox_el / (spec.Cd_ox * sqrt(2.0 * spec.fluid_ox.ρ * dp_ox_tgt))
-    r_ox_mm    = max(sqrt(A_ox_m2 / π) * 1e3, 1.5)
-    A_ox_act   = π * (r_ox_mm * 1e-3)^2
-    dp_ox_Pa   = (m_ox_el / (spec.Cd_ox * A_ox_act))^2 / (2.0 * spec.fluid_ox.ρ)
+    dp_f_tgt   = spec.dp_frac_fuel_inj * spec.p_c_Pa
+    ox_in      = _injector_supply(:o2,  ox_c,   spec.fluid_ox,   spec.p_c_Pa, dp_ox_tgt)
+    fuel_in    = _injector_supply(:ch4, fuel_c, spec.fluid_fuel, spec.p_c_Pa, dp_f_tgt)
 
-    r_slot_mm     = clamp(sqrt(0.85 * A_ox_act / spec.n_swirl_slots / π) * 1e3, 0.85, 0.56 * r_ox_mm)
+    A_ox_m2    = m_ox_el / (spec.Cd_ox * _injector_flow(ox_in, spec.p_c_Pa, dp_ox_tgt).G)
+    r_ox_mm    = max(sqrt(A_ox_m2 / π) * 1e3, 1.5)
+    ox_el      = _injector_drop(ox_in, spec.p_c_Pa, dp_ox_tgt,
+                                m_ox_el / (spec.Cd_ox * π * (r_ox_mm * 1e-3)^2))
+    dp_ox_Pa   = ox_el.dp_Pa
     r_post_out_mm = r_ox_mm + spec.sleeve_t_mm
 
-    dp_f_tgt      = spec.dp_frac_fuel_inj * spec.p_c_Pa
-    A_f_tgt       = m_fuel_el / (spec.Cd_fuel * sqrt(2.0 * fl.ρ * dp_f_tgt))
+    A_f_tgt       = m_fuel_el / (spec.Cd_fuel * _injector_flow(fuel_in, spec.p_c_Pa, dp_f_tgt).G)
     r_f_hyd       = sqrt((r_post_out_mm * 1e-3)^2 + A_f_tgt / π) * 1e3
     gap_fuel_mm   = max(r_f_hyd - r_post_out_mm, spec.gap_min_mm)
     r_fuel_out_mm = r_post_out_mm + gap_fuel_mm
     A_f_act       = π * ((r_fuel_out_mm * 1e-3)^2 - (r_post_out_mm * 1e-3)^2)
-    dp_fuel_inj   = (m_fuel_el / (spec.Cd_fuel * A_f_act))^2 / (2.0 * fl.ρ)
+    fuel_el       = _injector_drop(fuel_in, spec.p_c_Pa, dp_f_tgt, m_fuel_el / (spec.Cd_fuel * A_f_act))
+    dp_fuel_inj   = fuel_el.dp_Pa
+
+    # Excess jacket outlet pressure to throttle before each plenum (not modelled in the geometry)
+    dp_ox_trim    = ox_c.p_out_Pa   - (spec.p_c_Pa + dp_ox_Pa)
+    dp_fuel_trim  = fuel_c.p_out_Pa - (spec.p_c_Pa + dp_fuel_inj)
 
     # 5. LPBF self-supporting (-Z) stacked annular head plenums + top mounting flange
     t_face_mm       = max(spec.recess_mm + 3.0, 4.6)
@@ -489,8 +542,7 @@ function size_aerospike_engine(spec::AerospikeSpec; verbose::Bool = true)
     feasible = fuel_c.status === :ok && ox_c.status === :ok &&
                (T_wall <= spec.T_wall_max_K) && (T_wall_cowl <= spec.T_wall_max_K) &&
                (dp_reg <= spec.dp_regen_max_Pa) && (dp_lox_reg <= spec.dp_regen_max_Pa) &&
-               fuel_c.p_out_Pa >= spec.p_c_Pa + dp_fuel_inj &&
-               ox_c.p_out_Pa   >= spec.p_c_Pa + dp_ox_Pa
+               ox_in.single_phase && fuel_in.single_phase && dp_fuel_trim >= 0.0 && dp_ox_trim >= 0.0
 
     sizing = AerospikeSizing(
         spec, feasible,
@@ -500,8 +552,8 @@ function size_aerospike_engine(spec::AerospikeSpec; verbose::Bool = true)
         R_ch_in, R_ch_out, R_cowl_out, L_conv_mm, z_face,
         r_core_supply, h_g, h_cool, T_wall, q_flux * 1e-6, v_th, dp_reg,
         T_wall_cowl, dp_lox_reg, R_lox_sup_mm, r_lox_sup_mm,
-        R_inj_ring, r_ox_mm, r_slot_mm, r_post_out_mm, gap_fuel_mm, r_fuel_out_mm,
-        dp_ox_Pa, dp_fuel_inj,
+        R_inj_ring, r_ox_mm, r_post_out_mm, gap_fuel_mm, r_fuel_out_mm,
+        dp_ox_Pa, dp_fuel_inj, ox_el, fuel_el, dp_ox_trim, dp_fuel_trim,
         t_face_mm, h_fpl_vault, t_bulkhead_mm, h_lox_vault, t_top_plate_mm,
         r_ox_port_mm, x_ox_port_mm, R_mount_flange, R_bolt_circle, z_top, total_height,
         cooling)
@@ -726,7 +778,6 @@ function build_aerospike_engine(a::AerospikeSizing;
     R_bolt_f    = Float32(a.R_bolt_circle_mm)
     r_bolt_f    = Float32(p.r_bolt_mm)
     r_ox_f      = Float32(a.r_ox_mm)
-    r_slot_f    = Float32(a.r_slot_mm)
     r_post_o_f  = Float32(a.r_post_out_mm)
     r_fuel_o_f  = Float32(a.r_fuel_out_mm)
     recess_f    = Float32(p.recess_mm)
@@ -1547,6 +1598,18 @@ function verify_aerospike_engine(model::AerospikeModel; verbose::Bool = true)
         vis_ox_int[_world_to_idx(g, pt)...] && (n_open_cowl += 1)
     end
 
+    # Every injector element, above the plugged hot face: O₂ bore and full CH₄ annulus
+    n_open_ox_el = n_open_fuel_el = 0
+    z_el  = Float32(a.z_face_mm + 0.5 * (a.spec.recess_mm + a.t_face_mm))
+    r_gap = Float32(a.r_post_out_mm + 0.5 * a.gap_fuel_mm)
+    for c in model.element_centers
+        vis_ox_int[_world_to_idx(g, Vec3(c[1], c[2], z_el))...] && (n_open_ox_el += 1)
+        all(0:7) do k
+            pt = Vec3(c[1] + r_gap * cospi(k / 4f0), c[2] + r_gap * sinpi(k / 4f0), z_el)
+            vis_fuel_int[_world_to_idx(g, pt)...]
+        end && (n_open_fuel_el += 1)
+    end
+
     # Pass C: cowl mid-plane plugged — prove LOX CANNOT bypass the cowl jacket to reach Upper LOX Plenum!
     vis_ox_bypass, _ = bfs_spike(ox_idx; plug_chamber = true, plug_cowl = true)
     zero_lox_bypass  = !vis_ox_bypass[opl_idx...] && !vis_ox_bypass[lip_idx...]
@@ -1577,6 +1640,8 @@ function verify_aerospike_engine(model::AerospikeModel; verbose::Bool = true)
         println("  Spike CH4 return risers open (6 ribs)  : $(n_open_risers) / 6  $(n_open_risers == 6 ? "PASS" : "FAIL")")
         println("  LOX port → $(a.spec.n_cowl_downcomers) dn → lip → $(n_cowl_tot) ch → plenum: $(ox_cowl_to_pl   ? "PASS" : "FAIL")  ($(n_ox_int) vox)")
         println("  Outer cowl LOX channels open           : $(n_open_cowl) / $(n_cowl_tot)  $(n_open_cowl == n_cowl_tot ? "PASS" : "FAIL")")
+        n_el = a.spec.n_elements
+        println("  Injector O2 bores / CH4 annuli open    : $(n_open_ox_el) / $(n_open_fuel_el) of $(n_el)  $(n_open_ox_el == n_open_fuel_el == n_el ? "PASS" : "FAIL")")
         println("  Zero LOX supply-to-plenum short-circuit: $(zero_lox_bypass ? "PASS (FORCED THRU COWL)" : "FAIL (BYPASS!)")")
         println("  CH4 full path → chamber & throat       : $(fuel_to_chamber ? "PASS" : "FAIL")")
         println("  LOX full path → chamber & throat       : $(ox_to_chamber   ? "PASS" : "FAIL")")
@@ -1598,6 +1663,8 @@ function verify_aerospike_engine(model::AerospikeModel; verbose::Bool = true)
      ox_cowl_loop_to_plenum    = ox_cowl_to_pl,
      cowl_channels_open        = n_open_cowl,
      n_cowl_channels           = n_cowl_tot,
+     ox_elements_open          = n_open_ox_el,
+     fuel_elements_open        = n_open_fuel_el,
      zero_lox_bypass           = zero_lox_bypass,
      fuel_reaches_chamber      = fuel_to_chamber,
      ox_reaches_chamber        = ox_to_chamber,
