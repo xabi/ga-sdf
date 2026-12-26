@@ -2,8 +2,8 @@
 
 **Le premier candidat de la grille occupe 86,38 cm³** (diamètre 30 mm,
 longueur 122,2 mm dont 96,056 mm actifs, pas 8 mm). La pression à chaud
-laisse **407 Pa** sur le budget de 25 kPa. Une hausse de 1,69 % de la
-perte du cœur chaud suffit à le dépasser. Le volume exclut l’enveloppe,
+laisse **407 Pa** sur le budget de 25 kPa. Cela représente une marge de
+1,68 % par rapport à la perte du cœur chaud seul. Le volume exclut l’enveloppe,
 les collecteurs et les raccords.
 
 ## Méthode et domaine
