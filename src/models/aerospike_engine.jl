@@ -21,15 +21,15 @@
 #    1. Liquid Methane (CH₄ Fuel) cools 100% of the CENTRAL PRANDTL-MEYER SPIKE + TRUNCATED BASE:
 #       axial top port (+Z, r = 0) → central core → 6 tilted 42° spokes → spike split
 #       torus (z ≈ -14 mm) feeding TWO Kirchhoff-balanced parallel branches:
-#       • Upper (~75%): 48 variable-pitch helical channels (68° at throat → 28° in chamber)
+#       • Upper (~75%): 48 variable-pitch helical channels (73° at throat → 32° in chamber)
 #         → Annular Fuel Plenum (47° V-vault)
-#       • Lower (~25%): 32 variable-pitch helical channels (62° → 22°) down to z_tip →
+#       • Lower (~25%): 32 variable-pitch helical channels (62° → 24°) down to z_tip →
 #         Base Collection Torus → Base Impingement Cavity (cools flat base!) → 6 vertical
 #         return risers inside the 6 structural ribs → Annular Fuel Plenum → 18 fuel annuli!
 #    2. Liquid Oxygen (LOX) cools the OUTER TOROIDAL COWL & SONIC LIP (1-pass UP):
 #       radial teardrop port (-X) → Outer LOX Supply Torus → 12 cold vertical outer
 #       downcomers → Cowl Lip Distribution Torus (z ≈ +5.5 mm, fresh 90 K LOX on
-#       sonic lip!) → 48 1-pass variable-pitch helical UP channels (tight 65° helix
+#       sonic lip!) → 48 1-pass variable-pitch helical UP channels (tight 62° helix
 #       at lip, 15° in chamber) → Upper Annular LOX Plenum (47° V-vault) → 18 PGA
 #       coaxial LOX posts → toroidal chamber!
 #    3. Designed natively for inverted LPBF metal printing (`build_dir = -Z`,
@@ -132,22 +132,22 @@ function AerospikeSpec(;
         t_hot_mm                = 1.0,
         t_cold_mm               = 2.2,
         n_channels                = 48,
-        r_ch_throat_mm            = 0.70,
-        r_ch_base_mm              = 1.02,
-        spike_helix_throat_deg    = 68.0,
-        spike_helix_chamber_deg   = 28.0,
+        r_ch_throat_mm            = 0.80,
+        r_ch_base_mm              = 0.98,
+        spike_helix_throat_deg    = 73.0,
+        spike_helix_chamber_deg   = 32.0,
         spike_split_z_mm          = -14.0,
         n_lower_channels          = 32,
-        r_ch_lower_top_mm         = 0.65,
-        r_ch_lower_tip_mm         = 0.74,
-        spike_lower_helix_top_deg = 58.0,
-        spike_lower_helix_tip_deg = 20.0,
+        r_ch_lower_top_mm         = 0.67,
+        r_ch_lower_tip_mm         = 0.67,
+        spike_lower_helix_top_deg = 62.0,
+        spike_lower_helix_tip_deg = 24.0,
         n_cowl_channels           = 48,
         n_cowl_downcomers         = 12,
         r_cowl_downcomer_mm       = 2.0,
-        r_ch_cowl_lip_mm          = 0.75,
-        r_ch_cowl_mm              = 1.15,
-        cowl_helix_lip_deg        = 65.0,
+        r_ch_cowl_lip_mm          = 0.80,
+        r_ch_cowl_mm              = 1.25,
+        cowl_helix_lip_deg        = 62.0,
         cowl_helix_chamber_deg    = 15.0,
         n_elements                = 18,
         n_swirl_slots             = 3,
@@ -166,9 +166,9 @@ function AerospikeSpec(;
         p_ox_cool_in_Pa           = nothing,
         roughness_um              = 15.0)
     p_fuel_cool_in_Pa = something(p_fuel_cool_in_Pa,
-                                  max(p_c_Pa * (1 + dp_frac_fuel_inj) + dp_regen_max_Pa, 6.8e6))
+                                  max(p_c_Pa * (1 + dp_frac_fuel_inj) + dp_regen_max_Pa, 9.0e6))
     p_ox_cool_in_Pa   = something(p_ox_cool_in_Pa,
-                                  max(p_c_Pa * (1 + dp_frac_ox) + dp_regen_max_Pa, 6.8e6))
+                                  max(p_c_Pa * (1 + dp_frac_ox) + dp_regen_max_Pa, 9.0e6))
     n_channels >= 8 || error("AerospikeSpec: n_channels must be ≥ 8")
     n_lower_channels >= 8 || error("AerospikeSpec: n_lower_channels must be ≥ 8")
     n_cowl_channels >= 8 || error("AerospikeSpec: n_cowl_channels must be ≥ 8")

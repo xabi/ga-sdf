@@ -253,13 +253,11 @@ function _regen_nozzle_march(spec, g, n_ch, r_t, r_w; n_stations::Int = 240)
          M = AR < 1.0001 ? 1.0 : mach_from_area_ratio(AR, spec.γ_gas; supersonic = z < 0.0))
     end
     m_ch = g.m_dot_cool / n_ch
-    ρ_in = cryo_props(spec.coolant, spec.p_cool_in_Pa, spec.T_cool_in_K).ρ
-    v_in = m_ch / (ρ_in * π * (first(stations).r_ch * 1e-3)^2)
     # Manifold → channel: flow acceleration + sharp entry (K = 0.5). The outlet dynamic
     # head is lost in the collector, so its static pressure equals the channel's.
     _march_coolant(spec, spec.coolant, m_ch, spec.p_cool_in_Pa, spec.T_cool_in_K, stations,
                    gas_at, g.c_star, 2e-3 * g.R_t;
-                   dp_inlet_Pa = 1.5 * 0.5 * ρ_in * v_in^2, momentum = true)
+                   K_in = 1.5)
 end
 
 # ─────────────────────────────────────────────────────────────
