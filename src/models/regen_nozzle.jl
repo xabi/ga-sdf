@@ -233,7 +233,7 @@ end
 
 # March one helical channel (skirt → chamber top) with real coolant properties.
 function _regen_nozzle_march(spec, g, n_ch, r_t, r_w; n_stations::Int = 240,
-                             film_model::Symbol = :none)
+                             film_model::Symbol = :none, rough_htc::Bool = false)
     r_in(z) = _nozzle_inner_radius(z, g.R_t, g.R_c, g.R_e, g.L_conv, g.L_div)
     H  = g.z_top - g.z_exit
     zs = collect(range(g.z_exit, g.z_top; length = n_stations + 1))
@@ -258,7 +258,7 @@ function _regen_nozzle_march(spec, g, n_ch, r_t, r_w; n_stations::Int = 240,
     # head is lost in the collector, so its static pressure equals the channel's.
     _march_coolant(spec, spec.coolant, m_ch, spec.p_cool_in_Pa, spec.T_cool_in_K, stations,
                    gas_at, g.c_star, 2e-3 * g.R_t;
-                   K_in = 1.5, film_model)
+                   K_in = 1.5, film_model, rough_htc)
 end
 
 # ─────────────────────────────────────────────────────────────

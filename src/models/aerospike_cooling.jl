@@ -197,7 +197,7 @@ the entrance loss coefficient. The exit dynamic head is not recovered.
 """
 function _march_coolant(spec, fluid::Symbol, m_ch, p_in, T_in, stations, gas_at, c_star, D_t;
                         dp_inlet_Pa = 0.0, unheated_in_m = 0.0, unheated_out_m = 0.0, turn = nothing,
-                        K_in = 0.0, film_model::Symbol = :none)
+                        K_in = 0.0, film_model::Symbol = :none, rough_htc::Bool = false)
     ε = spec.roughness_um * 1e-6
     p = p_in - dp_inlet_Pa
     h = cryo_props(fluid, p, T_in).h
@@ -231,7 +231,9 @@ function _march_coolant(spec, fluid::Symbol, m_ch, p_in, T_in, stations, gas_at,
         i > 1 && (p -= m_ch / (π * D^2 / 4) * (v - v_prev))
         v_prev = v
         Re = reynolds(props.ρ, v, D, props.μ)
-        h_c_base = gnielinski(Re, props.Pr, props.k, D) * coil_nusselt_factor(st.κ)
+        f_r = colebrook_friction(Re, ε / D)
+        r_enh = rough_htc ? norris_roughness_factor(f_r, colebrook_friction(Re, 0.0), props.Pr) : 1.0
+        h_c_base = gnielinski(Re, props.Pr, props.k, D) * coil_nusselt_factor(st.κ) * r_enh
         gas = gas_at(st.z)
         w = _aerospike_wall(spec, gas, c_star, D_t, T, h_c_base, st.w_hot * (st.ds / st.dl), D;
                             fluid, p_Pa = p, film_model)
@@ -239,11 +241,11 @@ function _march_coolant(spec, fluid::Symbol, m_ch, p_in, T_in, stations, gas_at,
         Q += dQ
         push!(prof, (; z_mm = st.z, T_cool_K = T, p_Pa = p, T_wall_hot_K = w.T_wg,
                        T_wall_cold_K = w.T_wc, q_MW_m2 = w.q * 1e-6, h_g = w.h_g, T_aw_K = w.T_aw, σ = w.σ,
-                       h_c = w.h_c, jh_factor = w.jh_factor, film_clamped = w.film_clamped,
+                       h_c = w.h_c, jh_factor = w.jh_factor, rough_factor = r_enh, film_clamped = w.film_clamped,
                        v_m_s = v, Re, M = gas.M, area_ratio = gas.area_ratio,
                        T_sat_K = sat === nothing ? NaN : sat.T_sat))
         h += dQ / m_ch
-        p -= colebrook_friction(Re, ε / D) * coil_friction_factor(st.κ) * (st.dl / D) * 0.5 * props.ρ * v^2
+        p -= f_r * coil_friction_factor(st.κ) * (st.dl / D) * 0.5 * props.ρ * v^2
         if turn !== nothing && i == turn[1]
             p -= turn[2] * 0.5 * props.ρ * v^2
         end
@@ -303,7 +305,8 @@ branches match pressure drop into the Annular Fuel Plenum.
 Returns `fuel` (merged spike envelope), `fuel_up`, `fuel_down`, `fuel_split_dn`, `ox`,
 and total heat loads `Q_fuel_W`, `Q_fuel_up_W`, `Q_fuel_down_W`, `Q_ox_W`.
 """
-function aerospike_cooling(g, spec, c_star; n_stations::Int = 960, film_model::Symbol = :none)
+function aerospike_cooling(g, spec, c_star; n_stations::Int = 960,
+                           film_model::Symbol = :none, rough_htc::Bool = false)
     D_t = 2.0 * g.throat_gap_mm * 1e-3
     spike_mach = _aerospike_spike_mach(g, spec)
     area_sp, area_cw = _aerospike_subsonic_area(g, true), _aerospike_subsonic_area(g, false)
@@ -355,9 +358,9 @@ function aerospike_cooling(g, spec, c_star; n_stations::Int = 960, film_model::S
         m_dn_ch = g.m_dot_fuel_kg_s * f_dn / spec.n_lower_channels
         fu = _march_coolant(spec, :ch4, m_up_ch, p_split, spec.T_fuel_in_K,
                             up_st, gas_sp, c_star, D_t; unheated_out_m = 0.015, K_in = 1.5,
-                            film_model)
+                            film_model, rough_htc)
         fl = _march_coolant(spec, :ch4, m_dn_ch, p_split, spec.T_fuel_in_K,
-                            dn_st, gas_sp, c_star, D_t; K_in = 1.5, film_model)
+                            dn_st, gas_sp, c_star, D_t; K_in = 1.5, film_model, rough_htc)
         dp_ret = if fl.status === :ok && fl.p_out_Pa >= 1.0e6
             _feeder_dp(spec, :ch4, g.m_dot_fuel_kg_s * f_dn / 6.0,
                        fl.p_out_Pa, fl.T_out_K, 3.8e-3, L_ret_m, 2.0)
@@ -449,7 +452,7 @@ function aerospike_cooling(g, spec, c_star; n_stations::Int = 960, film_model::S
     ox = _march_coolant(spec, :o2, m_ox_ch, spec.p_ox_cool_in_Pa, spec.T_ox_in_K,
                         cowl_st, z -> _aerospike_gas_state(g, spec, spike_mach, area_cw, z, false),
                         c_star, D_t; dp_inlet_Pa = dp_ox_dn, unheated_out_m = 0.055, K_in = 1.5,
-                        film_model)
+                        film_model, rough_htc)
 
     (; fuel, fuel_up, fuel_down, fuel_split_dn, ox,
        Q_fuel_W, Q_fuel_up_W, Q_fuel_down_W,

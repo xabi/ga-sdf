@@ -127,10 +127,25 @@ using GaSdf
     @test lip_jh.T_lip_tip_K > lip_f.T_lip_tip_K            # supercritical film deterioration raises tip T
     @test lip_near.T_lip_tip_K < lip_f.T_lip_tip_K - 400.0  # bringing torus near tip dramatically lowers T
 
-    # 7. End-to-end diagnostic audit runs cleanly without altering default sizing
+    # 7. Norris (1971) rough-wall enhancement factor & smooth/rough diagnostic audits
+    @test norris_roughness_factor(0.02, 0.02, 1.0) == 1.0
+    @test 1.5 < norris_roughness_factor(0.06, 0.02, 1.0) < 3.0
+    @test norris_roughness_factor(0.20, 0.02, 1.0) == norris_roughness_factor(0.08, 0.02, 1.0)  # capped at 4x
+
     aud = audit_aerospike_thermal_2d(a; verbose = false)
-    @test aud.cooling_jh_fixed.fuel_up.T_wall_hot_max_K > aud.cooling_base.fuel_up.T_wall_hot_max_K + 200.0
-    @test aud.cooling_jh_fixed.ox.T_wall_hot_max_K      > aud.cooling_base.ox.T_wall_hot_max_K + 400.0
+    @test aud.cooling_base_rough.fuel_up.T_wall_hot_max_K < aud.cooling_base.fuel_up.T_wall_hot_max_K
+    @test aud.cooling_jh_rough.ox.T_wall_hot_max_K        < aud.cooling_jh_fixed.ox.T_wall_hot_max_K
+    @test aud.cooling_jh_fixed.fuel_up.T_wall_hot_max_K   > aud.cooling_base.fuel_up.T_wall_hot_max_K + 200.0
+    @test aud.cooling_jh_fixed.ox.T_wall_hot_max_K        > aud.cooling_base.ox.T_wall_hot_max_K + 400.0
+    @test aud.cooling_jh2002.ox.film_clamped_stations == length(aud.cooling_jh2002.ox.profile)
+    @test aud.rib_cowl.T_2d_asbuilt_base_K > aud.rib_cowl.T_2d_base_K   # 1.35 mm > 1.00 mm
     @test aud.lip_2side.T_lip_tip_K >= aud.lip_jh.T_lip_tip_K
     @test aud.lip_jh_lam.T_lip_tip_K > aud.lip_jh.T_lip_tip_K
+
+    e = size_rocket_engine(RocketEngineSpec(); verbose = false)
+    raud = audit_rocket_thermal_2d(e; verbose = false)
+    @test raud.cooling_base_rough.T_wall_hot_max_K < raud.cooling_base.T_wall_hot_max_K
+    @test raud.cooling_jh_rough.T_wall_hot_max_K   < raud.cooling_jh_fixed.T_wall_hot_max_K
+    @test raud.cooling_jh_fixed.film_clamped_stations == 0
+    @test raud.rib_base.dT_2d_vs_1d_K > 20.0
 end

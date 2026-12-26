@@ -11,11 +11,9 @@
 # perimeter bias while keeping the discrete operator symmetric positive-definite.
 # =============================================================================
 
-# CuCrZr-IG approximate thermal conductivity λ(T) [W/(m·K)] (300–1100 K).
-# Reference: ITER Material Properties Handbook / CuCrZr-IG (aged): ~320 at 300 K,
-# ~345 near 500–600 K? Note: aged CuCrZr rises slightly from 300→600 K (~320→340)
-# in some lots and declines in LPBF as-built/stress-relieved (~320→290 W/mK).
-# We provide a conservative linear sensitivity ramp 320 (300 K) → 285 (900 K).
+# Sensitivity assumption for LPBF CuCrZr thermal conductivity λ(T) [W/(m·K)]:
+# linear decline from 320 (300 K) to 285 (900 K), clamped to [260, 340] W/(m·K).
+# (Aged wrought CuCrZr-IG stays near 320–340 W/(m·K) while LPBF/unaged lots can drop.)
 @inline _cucrzr_lambda_conservative(T_K::Float64) =
     clamp(320.0 - 35.0 * (T_K - 300.0) / 600.0, 260.0, 340.0)
 
@@ -686,9 +684,12 @@ end
     audit_aerospike_thermal_2d(a::AerospikeSizing; verbose=true) → NamedTuple
 
 Diagnostic thermal audit of an existing `AerospikeSizing` (without redesigning it),
-isolating three effects currently omitted by the 1D station march:
+isolating:
 1. Supercritical film property variation (`:cook`, `:fixed_n` `n=0.4`, `:jackson2002`)
-2. 2D inter-channel cross-section conduction (rib fin effect vs 1D `η_f = 1`)
+   bracketed between smooth-tube Gnielinski (`rough_htc=false`) and Norris (1971)
+   rough-wall enhancement (`rough_htc=true`, `ε = 15 µm`, empirical upper bound)
+2. 2D inter-channel cross-section conduction (rib fin effect vs 1D `η_f = 1`) at both
+   nominal `t_hot = 1.00 mm` and the as-built 3D voxel offset `t_hot + 0.35 = 1.35 mm`
 3. 2D axisymmetric conduction at the sonic cowl lip (`z ∈ [0, 16 mm]`) including
    the actual `-Z` teardrop lip distribution torus (`z_lip = 5.5 mm`, apex `3.03 mm`,
    `10.84 mm` from the `71.3°` Angelino sonic lip tip).
@@ -698,17 +699,22 @@ function audit_aerospike_thermal_2d(a::AerospikeSizing; verbose::Bool = true)
     c_star = p.p_c_Pa * a.A_throat_mm2 * 1e-6 / a.m_dot_tot_kg_s
     D_t    = 2.0 * a.throat_gap_mm * 1e-3
 
-    # 1. Full 1D station march under all supercritical film variants
-    c_base   = a.cooling
-    c_cook   = aerospike_cooling(a, p, c_star; film_model = :cook)
-    c_jh_fix = aerospike_cooling(a, p, c_star; film_model = :fixed_n)
-    c_jh2002 = aerospike_cooling(a, p, c_star; film_model = :jackson2002)
+    # 1. Full 1D station march: smooth vs Norris-rough bracket under all film variants
+    c_base        = a.cooling
+    c_cook        = aerospike_cooling(a, p, c_star; film_model = :cook,        rough_htc = false)
+    c_jh_fix      = aerospike_cooling(a, p, c_star; film_model = :fixed_n,     rough_htc = false)
+    c_jh2002      = aerospike_cooling(a, p, c_star; film_model = :jackson2002, rough_htc = false)
+    c_base_rough  = aerospike_cooling(a, p, c_star; film_model = :none,        rough_htc = true)
+    c_cook_rough  = aerospike_cooling(a, p, c_star; film_model = :cook,        rough_htc = true)
+    c_jh_rough    = aerospike_cooling(a, p, c_star; film_model = :fixed_n,     rough_htc = true)
 
-    # 2. 2D inter-channel cross-section audit at peak station (baseline & +fixed_n JH)
+    # 2. 2D inter-channel cross-section audit at peak station:
+    #    both nominal `t_hot` (1.00 mm) and as-built 3D geometry `t_hot + 0.35` (1.35 mm)!
+    t_hot_asbuilt = p.t_hot_mm + 0.35
     function audit_branch_2d(loop_base, loop_jh, fluid::Symbol, r_ch_fn, β_fn, n_ch::Int, on_spike::Bool)
         spike_mach = _aerospike_spike_mach(a, p)
         area_fn    = _aerospike_subsonic_area(a, on_spike)
-        function at_station(st, fm::Symbol)
+        function at_station(st, fm::Symbol, t_hot_mm::Float64)
             z = st.z_mm
             r_w = on_spike ? _aerospike_spike_r(a, z) : _aerospike_cowl_in_r(a, z)
             r_ch = r_ch_fn(z)
@@ -723,7 +729,7 @@ function audit_aerospike_thermal_2d(a::AerospikeSizing; verbose::Bool = true)
             end
             hc0 = st.h_c / get(st, :jh_factor, 1.0)
             solve_channel_wall_2d(w_eff_m = w_eff, r_ch_m = r_ch * 1e-3,
-                                  t_hot_m = p.t_hot_mm * 1e-3, t_cold_m = p.t_cold_mm * 1e-3,
+                                  t_hot_m = t_hot_mm * 1e-3, t_cold_m = p.t_cold_mm * 1e-3,
                                   λ_wall = p.λ_wall_W_mK, h_g = st.h_g, T_aw_K = st.T_aw_K,
                                   h_c = hc0, T_cool_K = st.T_cool_K,
                                   fluid = fluid, p_Pa = st.p_Pa,
@@ -731,15 +737,23 @@ function audit_aerospike_thermal_2d(a::AerospikeSizing; verbose::Bool = true)
         end
         st_b  = loop_base.profile[argmax([s.T_wall_hot_K for s in loop_base.profile])]
         st_jh = loop_jh.profile[argmax([s.T_wall_hot_K for s in loop_jh.profile])]
-        r2d_b  = at_station(st_b, :none)
-        r2d_jh = at_station(st_jh, :fixed_n)
+        r2d_b_nom = at_station(st_b,  :none,    p.t_hot_mm)
+        r2d_b_asb = at_station(st_b,  :none,    t_hot_asbuilt)
+        r2d_jh_nom = at_station(st_jh, :fixed_n, p.t_hot_mm)
+        r2d_jh_asb = at_station(st_jh, :fixed_n, t_hot_asbuilt)
         (; z_base_mm = st_b.z_mm, T_1d_smooth_base_K = st_b.T_wall_hot_K,
-           T_1d_local_base_K = r2d_b.T_1d_hot_K, T_2d_base_K = r2d_b.T_wall_hot_max_K,
-           dT_2d_base_K = r2d_b.dT_2d_vs_1d_K,
+           T_1d_local_base_K = r2d_b_nom.T_1d_hot_K,
+           T_2d_base_K = r2d_b_nom.T_wall_hot_max_K,
+           dT_2d_base_K = r2d_b_nom.dT_2d_vs_1d_K,
+           T_2d_asbuilt_base_K = r2d_b_asb.T_wall_hot_max_K,
+           dT_asbuilt_base_K = r2d_b_asb.T_wall_hot_max_K - r2d_b_nom.T_wall_hot_max_K,
            z_jh_mm = st_jh.z_mm, T_1d_smooth_jh_K = st_jh.T_wall_hot_K,
-           T_1d_local_jh_K = r2d_jh.T_1d_hot_K, T_2d_jh_K = r2d_jh.T_wall_hot_max_K,
-           dT_2d_jh_K = r2d_jh.dT_2d_vs_1d_K,
-           jh_factor_at_pk = st_jh.jh_factor, res_base = r2d_b, res_jh = r2d_jh)
+           T_1d_local_jh_K = r2d_jh_nom.T_1d_hot_K,
+           T_2d_jh_K = r2d_jh_nom.T_wall_hot_max_K,
+           dT_2d_jh_K = r2d_jh_nom.dT_2d_vs_1d_K,
+           T_2d_asbuilt_jh_K = r2d_jh_asb.T_wall_hot_max_K,
+           jh_factor_at_pk = st_jh.jh_factor,
+           res_base = r2d_b_nom, res_asbuilt = r2d_b_asb, res_jh = r2d_jh_nom)
     end
 
     rib_up   = audit_branch_2d(c_base.fuel_up,   c_jh_fix.fuel_up,   :ch4,
@@ -762,21 +776,22 @@ function audit_aerospike_thermal_2d(a::AerospikeSizing; verbose::Bool = true)
 
     if verbose
         println("\n=== Aerospike Thermal 2D & Supercritical Film Audit (diagnostic, no redesign) ===")
-        println("  1. 1D march — supercritical film models (Gnielinski×Dean baseline vs film):")
-        for (lbl, b, ck, jf, j2) in (
-                ("CH4 spike UP", c_base.fuel_up,   c_cook.fuel_up,   c_jh_fix.fuel_up,   c_jh2002.fuel_up),
-                ("CH4 spike DN", c_base.fuel_down, c_cook.fuel_down, c_jh_fix.fuel_down, c_jh2002.fuel_down),
-                ("O2  cowl    ", c_base.ox,        c_cook.ox,        c_jh_fix.ox,        c_jh2002.ox))
-            @printf("     %-12s : base=%6.1f | Cook=%6.1f | JH(n=0.4)=%6.1f (clamp=%d) | J2002=%6.1f (clamp=%d)\n",
-                    lbl, b.T_wall_hot_max_K, ck.T_wall_hot_max_K,
-                    jf.T_wall_hot_max_K, jf.film_clamped_stations,
+        println("  1. 1D march — rough(Norris) .. smooth bracket (Gnielinski×Dean vs supercritical film):")
+        for (lbl, br, b, ckr, ck, jfr, jf, j2) in (
+                ("CH4 spike UP", c_base_rough.fuel_up,   c_base.fuel_up,   c_cook_rough.fuel_up,   c_cook.fuel_up,   c_jh_rough.fuel_up,   c_jh_fix.fuel_up,   c_jh2002.fuel_up),
+                ("CH4 spike DN", c_base_rough.fuel_down, c_base.fuel_down, c_cook_rough.fuel_down, c_cook.fuel_down, c_jh_rough.fuel_down, c_jh_fix.fuel_down, c_jh2002.fuel_down),
+                ("O2  cowl    ", c_base_rough.ox,        c_base.ox,        c_cook_rough.ox,        c_cook.ox,        c_jh_rough.ox,        c_jh_fix.ox,        c_jh2002.ox))
+            @printf("     %-12s : base=%5.0f..%5.0f | Cook=%5.0f..%5.0f | JH(0.4)=%5.0f..%5.0f (clamp %d..%d) | J2002=%5.0f (clamp=%d)\n",
+                    lbl, br.T_wall_hot_max_K, b.T_wall_hot_max_K,
+                    ckr.T_wall_hot_max_K, ck.T_wall_hot_max_K,
+                    jfr.T_wall_hot_max_K, jf.T_wall_hot_max_K, jfr.film_clamped_stations, jf.film_clamped_stations,
                     j2.T_wall_hot_max_K, j2.film_clamped_stations)
         end
-        println("  2. 2D inter-channel cross-section (rib fin effect vs local unsmoothed 1D):")
+        println("  2. 2D inter-channel cross-section (nominal t_hot=1.00 mm vs as-built 1.35 mm):")
         for (lbl, rb) in (("CH4 spike UP", rib_up), ("CH4 spike DN", rib_dn), ("O2  cowl    ", rib_cowl))
-            @printf("     %-12s : base 1D_loc=%6.1f -> 2D=%6.1f K (%+5.1f K) | +JH(0.4) 1D_loc=%6.1f -> 2D=%6.1f K (%+5.1f K)\n",
-                    lbl, rb.T_1d_local_base_K, rb.T_2d_base_K, rb.dT_2d_base_K,
-                    rb.T_1d_local_jh_K, rb.T_2d_jh_K, rb.dT_2d_jh_K)
+            @printf("     %-12s : base 1D_loc=%5.1f -> 2D(1.00)=%5.1f (%+4.1f) -> 2D(1.35)=%5.1f K | +JH(0.4) 2D(1.00)=%6.1f -> 2D(1.35)=%6.1f K\n",
+                    lbl, rb.T_1d_local_base_K, rb.T_2d_base_K, rb.dT_2d_base_K, rb.T_2d_asbuilt_base_K,
+                    rb.T_2d_jh_K, rb.T_2d_asbuilt_jh_K)
         end
         println("  3. 2D axisymmetric sonic cowl lip (current torus: z=5.5 mm, tip distance=$(round(lip_base.tip_to_torus_mm, digits=2)) mm):")
         @printf("     Base (Gnielinski, λ=320)       : T_tip=%6.1f K  (T_wc_max=%6.1f K, bal=%.1e)\n",
@@ -792,6 +807,69 @@ function audit_aerospike_thermal_2d(a::AerospikeSizing; verbose::Bool = true)
     end
 
     (; cooling_base = c_base, cooling_cook = c_cook, cooling_jh_fixed = c_jh_fix, cooling_jh2002 = c_jh2002,
+       cooling_base_rough = c_base_rough, cooling_cook_rough = c_cook_rough, cooling_jh_rough = c_jh_rough,
        rib_up, rib_dn, rib_cowl,
        lip_base, lip_jh, lip_jh_lam, lip_2side, lip_near)
+end
+
+"""
+    audit_rocket_thermal_2d(e::RocketEngineSizing; verbose=true) → NamedTuple
+
+Diagnostic thermal audit of the monolithic bell `RocketEngineSizing`, bracketing
+smooth-tube Gnielinski vs Norris (1971) rough-wall convection under `:none`, `:cook`,
+`:fixed_n` (`n = 0.4`), and `:jackson2002`, plus 2D inter-channel rib conduction.
+"""
+function audit_rocket_thermal_2d(e::RocketEngineSizing; verbose::Bool = true)
+    n = e.nozzle; ns = n.spec
+    g_n = (R_t = n.R_throat_mm, R_c = n.R_chamber_mm, R_e = n.R_exit_mm,
+           L_conv = n.L_conv_mm, L_div = n.L_div_mm, z_exit = n.z_exit_mm,
+           z_top = n.z_top_mm, c_star = n.c_star_m_s, m_dot_cool = n.m_dot_cool_kg_s)
+    run(fm, rh) = _regen_nozzle_march(ns, g_n, n.n_channels, n.r_ch_throat_mm, n.r_ch_max_mm;
+                                      n_stations = 480, film_model = fm, rough_htc = rh)
+    c_base       = run(:none,        false)
+    c_cook       = run(:cook,        false)
+    c_jh_fix     = run(:fixed_n,     false)
+    c_jh2002     = run(:jackson2002, false)
+    c_base_rough = run(:none,        true)
+    c_cook_rough = run(:cook,        true)
+    c_jh_rough   = run(:fixed_n,     true)
+
+    function rib_at(loop, fm::Symbol)
+        st = loop.profile[argmax([s.T_wall_hot_K for s in loop.profile])]
+        z = st.z_mm
+        r_in = _nozzle_inner_radius(z, g_n.R_t, g_n.R_c, g_n.R_e, g_n.L_conv, g_n.L_div)
+        r_ch = _nozzle_channel_radius(z, n.r_ch_throat_mm, n.r_ch_max_mm, g_n.R_t)
+        H = g_n.z_top - g_n.z_exit; r_c = r_in + ns.t_hot_mm + r_ch
+        sl = _nozzle_inner_slope(z, g_n.R_t, g_n.R_c, g_n.R_e, g_n.L_conv, g_n.L_div)
+        ds_dz = hypot(1.0, sl); arc_dz = 2π * abs(ns.spiral_turns) / H * r_c
+        w_eff = (2π * r_in / n.n_channels) * (ds_dz / hypot(ds_dz, arc_dz)) * 1e-3
+        hc0 = st.h_c / get(st, :jh_factor, 1.0)
+        solve_channel_wall_2d(w_eff_m = w_eff, r_ch_m = r_ch * 1e-3,
+                              t_hot_m = ns.t_hot_mm * 1e-3, t_cold_m = ns.t_cold_mm * 1e-3,
+                              λ_wall = ns.λ_wall_W_mK, h_g = st.h_g, T_aw_K = st.T_aw_K,
+                              h_c = hc0, T_cool_K = st.T_cool_K,
+                              fluid = :ch4, p_Pa = st.p_Pa, film_model = fm)
+    end
+    rib_base       = rib_at(c_base,       :none)
+    rib_jh_smooth  = rib_at(c_jh_fix,     :fixed_n)
+    rib_jh_rough   = rib_at(c_jh_rough,   :fixed_n)
+
+    if verbose
+        println("\n=== Classic Rocket Engine Thermal Audit (rough Norris .. smooth bracket) ===")
+        @printf("  1D base    : %5.1f .. %5.1f K  (2D smooth rib: %5.1f K, %+4.1f K)\n",
+                c_base_rough.T_wall_hot_max_K, c_base.T_wall_hot_max_K,
+                rib_base.T_wall_hot_max_K, rib_base.dT_2d_vs_1d_K)
+        @printf("  1D Cook    : %5.1f .. %5.1f K\n",
+                c_cook_rough.T_wall_hot_max_K, c_cook.T_wall_hot_max_K)
+        @printf("  1D JH(0.4) : %5.1f .. %5.1f K  (clamp %d..%d; 2D rib %5.1f .. %5.1f K)\n",
+                c_jh_rough.T_wall_hot_max_K, c_jh_fix.T_wall_hot_max_K,
+                c_jh_rough.film_clamped_stations, c_jh_fix.film_clamped_stations,
+                rib_jh_rough.T_wall_hot_max_K, rib_jh_smooth.T_wall_hot_max_K)
+        @printf("  1D J2002   : %5.1f K (smooth, clamp=%d)\n",
+                c_jh2002.T_wall_hot_max_K, c_jh2002.film_clamped_stations)
+    end
+
+    (; cooling_base = c_base, cooling_cook = c_cook, cooling_jh_fixed = c_jh_fix, cooling_jh2002 = c_jh2002,
+       cooling_base_rough = c_base_rough, cooling_cook_rough = c_cook_rough, cooling_jh_rough = c_jh_rough,
+       rib_base, rib_jh_smooth, rib_jh_rough)
 end

@@ -163,6 +163,22 @@ function gnielinski(Re, Pr, k, D)
     Nu * k / D
 end
 
+"""
+    norris_roughness_factor(f_rough, f_smooth, Pr) → Float64
+
+Norris (1971) rough-wall Nusselt enhancement factor for turbulent internal flow:
+
+    Nu_rough / Nu_smooth = min(f_rough / f_smooth, 4.0)^n,   n = 0.68 * Pr^0.215
+
+Note: empirical upper-bound estimate; uncertain at high LPBF relative roughness
+(`f_rough / f_smooth ≈ 2.5–3.2`), so use to bracket smooth vs rough convection.
+"""
+function norris_roughness_factor(f_rough::Real, f_smooth::Real, Pr::Real)
+    r = clamp(Float64(f_rough) / max(Float64(f_smooth), 1e-12), 1.0, 4.0)
+    n = 0.68 * Float64(Pr)^0.215
+    r^n
+end
+
 # ─────────────────────────────────────────────────────────────
 # TUBE/PIPE SIZING
 # ─────────────────────────────────────────────────────────────
