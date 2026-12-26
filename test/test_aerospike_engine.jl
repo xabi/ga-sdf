@@ -127,7 +127,8 @@ using GaSdf
     @test verif.no_bbox_clipping
 
     # 4. Native LPBF DFM verification (manifold-down, spike-tip-up: build_dir = -Z)
-    # 20 bar Ø_flange ≈ 267 mm exceeds EOS M290 (250 mm); target machines: SLM 280 / Velo3D Sapphire / EOS M400
+    # 20 bar Ø_flange ≈ 267 mm (X ≈ 275.4 mm) exceeds EOS M290 (250 mm); SLM 280 is borderline
+    # (2.3 mm/side, no practical margin) → recommended machines: Velo3D Sapphire / EOS M400
     dfm = analyze_overhang(model.solid; build_dir = Vec3(0f0, 0f0, -1f0), max_pct = 2.0, verbose = true)
     @test dfm.overhang_pct < 2.0
     @test dfm.severe_pct   < 1.0

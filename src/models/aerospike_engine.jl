@@ -35,8 +35,8 @@
 #       helical UP channels (tight 62° helix at lip, 15° in chamber) → sonic exit trims →
 #       Upper Annular LOX Plenum (47° V-vault) → 18 PGA coaxial LOX posts → toroidal chamber!
 #    3. Designed natively for inverted LPBF metal printing (`build_dir = -Z`,
-#       manifold flat on build plate, spike tip pointing UP): EOS M400 / Velo3D Sapphire fit
-#       (Ø_flange ≈ 272 mm exceeds EOS M290 250 mm envelope).
+#       manifold flat on build plate, spike tip pointing UP): Velo3D Sapphire / EOS M400
+#       recommended (Ø_flange ≈ 267 mm exceeds EOS M290 250 mm; SLM 280 borderline with 2.3 mm/side).
 
 # ─────────────────────────────────────────────────────────────
 # 1. SPECIFICATION & SIZING TYPES
@@ -1075,8 +1075,8 @@ function build_aerospike_engine(a::AerospikeSizing;
         # (e) Outer LOX Supply Torus (48° -Z teardrop, radially separated from Upper LOX Plenum by >6 mm!)
         d_lox_sup  = _sdf_teardrop_2d_negz(r - R_lox_sup_f, z - z_ox_port, r_lox_sup_f)
 
-        # (f) Swirled Cowl Lip Distribution Torus (48° -Z teardrop at z = -1.4 mm inside blunt lip nose)
-        #     + N_dn horizontal tangential -Z teardrop feeder jets (z = -2.2 mm, 25° from tangent → 0% overhang!)
+        # (f) Swirled Cowl Lip Distribution Torus (48° -Z teardrop at z = -2.0 mm inside blunt lip nose)
+        #     + N_dn horizontal tangential -Z teardrop feeder jets (z = -2.5 mm, 25° from tangent → 0% overhang!)
         d_lip_ring = _sdf_teardrop_2d_negz(r - r_lip_center, z - z_lip_ring, r_lip_ring)
         d_lip_jets = 100f0
         if abs(z - z_jet_f) < 4.5f0 && r > r_lip_center - 3.5f0 && r < r_dn_vert_f + 3.5f0

@@ -36,9 +36,10 @@ function run_aerospike_demo(; resolution::Float32 = 0.35f0,
     @assert verif.no_bbox_clipping          "Aerospike clipped against domain bounding box!"
 
     # LPBF additive manufacturing DFM audit (inverted build: manifold flat on plate, spike tip UP!)
-    # 20 bar Ø_flange ≈ 267 mm exceeds EOS M290 (250 mm) → target SLM 280 / Velo3D Sapphire / EOS M400
+    # 20 bar Ø_flange ≈ 267 mm (X ≈ 275.4 mm) exceeds EOS M290 (250 mm); SLM 280 is borderline
+    # (2.3 mm/side, no practical margin) → recommended: Velo3D Sapphire / EOS M400
     dfm = analyze_overhang(model.solid; build_dir = Vec3(0f0, 0f0, -1f0), max_pct = 2.0, verbose = true)
-    for mach in (:slm_280, :velo3d_sapphire, :eos_m400)
+    for mach in (:velo3d_sapphire, :eos_m400, :slm_280)
         chk = check_build_volume(dfm; machine = mach)
         println("  $(mach) fit : $(chk.fits)  margins=$(round.(chk.margin_mm, digits=1)) mm")
     end

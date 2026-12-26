@@ -128,6 +128,19 @@ using GaSdf
     @test lip_f.T_lip_tip_K < 850.0                         # passes < 900 K at v_min with 25% plume (Norris rough)
     @test lip_f.T_lip_tip_K > lip_base.T_lip_tip_K          # supercritical film deterioration raises tip T
     @test lip_stag.T_lip_tip_K > lip_f.T_lip_tip_K + 300.0  # tangential swirl is essential vs stagnation
+    # Verify the 80/20 axisymmetric slot calibration against the 2D rib solver at z = 14 mm
+    j14   = argmin([abs(z * 1e3 - 14.0) for z in lip_c.zs])
+    i14   = findfirst(i -> lip_c.solid[i, j14], 1:length(lip_c.rs))
+    T_lip14 = lip_c.T_field[i14, j14]
+    st14  = a.cooling.ox.profile[argmin([abs(s.z_mm - 14.0) for s in a.cooling.ox.profile])]
+    w14   = (2π * GaSdf._aerospike_cowl_in_r(a, st14.z_mm) / a.spec.n_cowl_channels) *
+            cosd(GaSdf._aerospike_cowl_helix_deg(a.spec, st14.z_mm)) * 1e-3
+    rib14 = solve_channel_wall_2d(w_eff_m = w14, r_ch_m = GaSdf._aerospike_cowl_ch_r(a.spec, st14.z_mm) * 1e-3,
+                                  t_hot_m = a.spec.t_hot_mm * 1e-3, t_cold_m = a.spec.t_cold_mm * 1e-3,
+                                  λ_wall = a.spec.λ_wall_W_mK, h_g = st14.h_g, T_aw_K = st14.T_aw_K,
+                                  h_c = st14.h_c / st14.jh_factor, T_cool_K = st14.T_cool_K,
+                                  fluid = :o2, p_Pa = st14.p_Pa, film_model = :fixed_n)
+    @test isapprox(T_lip14, rib14.T_wall_hot_mean_K; rtol = 0.03)
 
     # 7. Norris (1971) rough-wall enhancement factor & smooth/rough diagnostic audits
     @test norris_roughness_factor(0.02, 0.02, 1.0) == 1.0

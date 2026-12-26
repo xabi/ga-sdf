@@ -448,9 +448,10 @@ function solve_cowl_lip_2d(a::AerospikeSizing;
     # Tabulate inner cowl profile & channel centerline along zs (exact spec.t_hot_mm, no +0.35!)
     # `f_wet_tot_z = π D_ch / w_eff` is the total helical wetted area per unit meridional hot-wall area.
     # Because an axisymmetric void slot disconnects the outer backing shell from the hot wall,
-    # splitting 80 % onto the inner (hot-wall) face and 20 % onto the outer face preserves total
-    # wetted area while representing the real 3D rib fin efficiency (η_f ≈ 0.85 from 2D rib solves)
-    # instead of artificially halving h_c above the lip.
+    # splitting 80 % onto the inner (hot-wall) face and 20 % onto the outer face is an explicit
+    # calibration against `solve_channel_wall_2d` (50/50 leaves the hot wall above the lip around
+    # ~1 050 K because the outer slot face carries no rib conduction in 2D axisymmetric; 80/20
+    # matches `solve_channel_wall_2d` at z = 14 mm to ~1 %, audited by unit test).
     r_in_z      = Vector{Float64}(undef, nz)
     sl_in_z     = Vector{Float64}(undef, nz)
     r_ch_c_z    = Vector{Float64}(undef, nz)
@@ -727,9 +728,9 @@ function solve_cowl_lip_2d(a::AerospikeSizing;
 end
 
 # Elastic hot-wall bending thermal stress σ_th = E α q'' t_hot / (2 (1 - ν) λ) [MPa]
-# compared against CuCrZr hot 0.2% yield strength σ_y(T) (order-of-magnitude interpolation
-# from ITER Material Properties Handbook / Edwards et al., J. Nucl. Mater. 367-370, 2007:
-# ~290 MPa at 300 K, ~220 MPa at 600 K, ~175 MPa at 700 K, ~125 MPa at 800 K, ~85 MPa at 873 K).
+# compared against an order-of-magnitude CuCrZr hot 0.2% yield strength curve σ_y(T)
+# (indicative values only — to be sourced against a qualified hot CuCrZr material datasheet
+# before mechanical qualification: ~290 MPa at 300 K → ~125 MPa at 800 K → ~85 MPa at 873 K).
 function _hot_wall_thermal_stress(q_MW_m2::Real, t_hot_mm::Real, T_hot_K::Real;
                                   E_GPa::Real = 110.0, α_per_K::Real = 18.5e-6,
                                   ν::Real = 0.34, λ_W_mK::Real = 320.0)
@@ -751,14 +752,16 @@ Full 1D + 2D thermal & hot-wall thermal-stress audit of an `AerospikeSizing` at 
 1. Supercritical film property variation (`:none`, `:cook`, `:fixed_n` `n=0.4`, `:jackson2002`)
    bracketed explicitly between Norris (1971) LPBF roughness (`rough_htc=true`) and
    smooth-tube Gnielinski (`rough_htc=false`).
-2. 2D inter-channel cross-section conduction swept across stations along every branch
-   (locating the true global 2D maximum, not only the 1D peak station) at exact
-   `spec.t_hot_mm` for **both** Norris-rough and smooth-tube `JH (n = 0.4)`.
+2. 2D inter-channel cross-section conduction swept across ~17 stations along every branch
+   (15 evenly spaced stations plus endpoints and 1D peak, locating the 2D maximum at exact
+   `spec.t_hot_mm`) for **both** Norris-rough and smooth-tube `JH (n = 0.4)`.
 3. 2D axisymmetric conduction at the blunt cooled sonic cowl lip (`_aerospike_lip_geom`)
    at the worst swirled torus velocity `v_min` with `25 %` external plume/recirculation
-   heating (rough + smooth + `λ(T)` + stagnant comparison).
+   heating (unmeasured hypothesis; high sensitivity to plume fraction and torus `h_c` —
+   margin is not demonstrated).
 4. Order-of-magnitude hot-wall elastic thermal stress `σ_th = E α q'' t_hot / (2 (1 - ν) λ)`
-   compared to hot CuCrZr yield strength `σ_y(T)` (flags elasto-plastic LCF regime).
+   compared to an indicative hot CuCrZr yield curve `σ_y(T)` (to be sourced; flags
+   elasto-plastic LCF regime).
 """
 function audit_aerospike_thermal_2d(a::AerospikeSizing; verbose::Bool = true)
     p = a.spec
@@ -871,7 +874,7 @@ function audit_aerospike_thermal_2d(a::AerospikeSizing; verbose::Bool = true)
                     jfr.T_wall_hot_max_K, jf.T_wall_hot_max_K, jfr.film_clamped_stations, jf.film_clamped_stations,
                     j2.T_wall_hot_max_K, j2.film_clamped_stations)
         end
-        println("  2. 2D inter-channel cross-section (swept global max @ exact t_hot=$(p.t_hot_mm) mm, Norris-rough .. smooth):")
+        println("  2. 2D inter-channel cross-section (~17-station sweep @ exact t_hot=$(p.t_hot_mm) mm, Norris-rough .. smooth):")
         for (lbl, rb) in (("CH4 spike UP", rib_up), ("CH4 spike DN", rib_dn), ("O2  cowl    ", rib_cowl))
             ts = rb.thermal_stress_qmax
             @printf("     %-12s : JH(0.4) 2D rough=%5.1f K @ z=%5.1f mm (%+4.1f vs 1D) .. smooth=%6.1f K @ z=%5.1f mm | σ_th@qmax=%.0f MPa (z=%.1f) vs σ_y≈%.0f MPa (%s)\n",
