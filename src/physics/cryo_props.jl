@@ -135,28 +135,57 @@ function cryo_props(name::Symbol, p::Real, T::Real)
 end
 
 """
-    cryo_temperature(fluid, p_Pa, h_J_kg) → T_K
+    cryo_temperature(fluid, p_Pa, h_J_kg; vapour=false) → T_K
 
 Invert `cryo_props(fluid, p, T).h = h` by bisection on single-phase states. Below
-the critical pressure, enthalpies between the liquid and vapour lines throw.
+the critical pressure, enthalpies between the liquid and vapour lines throw, and so
+do vapour ones unless `vapour=true`: a coolant march must stop at saturation.
 """
-function cryo_temperature(name::Symbol, p::Real, h::Real)
+function cryo_temperature(name::Symbol, p::Real, h::Real; vapour::Bool = false)
     f = _cryo_fluid(name)
     T_lo, T_hi = first(f.isobars[1].T), last(f.isobars[1].T)
     sat = cryo_saturation(name, p)
     if sat !== nothing
         if h < sat.h_liq
             T_hi = sat.T_sat - 1e-6
+        elseif vapour && h >= cryo_props(name, p, sat.T_sat + 1e-6).h
+            T_lo = sat.T_sat + 1e-6
         else
             throw(DomainError(h, "enthalpy at or above saturated liquid: two-phase or vapour"))
         end
     end
     cryo_props(name, p, T_lo).h <= h || throw(DomainError(h, "enthalpy below the table"))
-    sat === nothing && (h <= cryo_props(name, p, T_hi).h || throw(DomainError(h, "enthalpy above the table ($(T_hi) K)")))
+    (sat === nothing || T_lo > sat.T_sat) && (h <= cryo_props(name, p, T_hi).h || throw(DomainError(h, "enthalpy above the table ($(T_hi) K)")))
     for _ in 1:60
         T = 0.5 * (T_lo + T_hi)
         cryo_props(name, p, T).h < h ? (T_lo = T) : (T_hi = T)
         T_hi - T_lo < 1e-6 && break
     end
     0.5 * (T_lo + T_hi)
+end
+
+"""
+    cryo_orifice_flow(fluid, h0_J_kg, p0_Pa, p_Pa; n=24) → (G, ρ, v, T, choked)
+
+Ideal (loss-free) expansion of a single-phase fluid from stagnation state `(p0, h0)`
+to `p`, integrating `dh = dp/ρ` with the real density. `G = ρv` [kg/m²/s] is the mass
+flux per unit throat area: multiply it by a discharge coefficient. If the flux peaks
+before `p`, the state returned is that sonic throat and `choked` is true.
+"""
+function cryo_orifice_flow(name::Symbol, h0::Real, p0::Real, p::Real; n::Int = 24)
+    p < p0 || throw(ArgumentError("cryo_orifice_flow: p must be below p0"))
+    state(q, h) = (T = cryo_temperature(name, q, h; vapour = true); (T, cryo_props(name, q, T).ρ))
+    dp, h = (p0 - p) / n, Float64(h0)
+    T, ρ = state(p0, h)
+    best = (G = 0.0, ρ = ρ, v = 0.0, T = T, choked = false)
+    for i in 1:n
+        q = p0 - (i - 1) * dp
+        _, ρ_mid = state(q - 0.5 * dp, h - 0.5 * dp / ρ)
+        h -= dp / ρ_mid
+        T, ρ = state(q - dp, h)
+        v = sqrt(2.0 * (h0 - h))
+        ρ * v < best.G && return merge(best, (; choked = true))
+        best = (G = ρ * v, ρ = ρ, v = v, T = T, choked = false)
+    end
+    best
 end

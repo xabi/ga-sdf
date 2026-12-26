@@ -13,6 +13,22 @@ using GaSdf
     h = cryo_props(:o2, 4.2e6, 120.0).h
     @test cryo_temperature(:o2, 4.2e6, h) ≈ 120.0 atol=1e-4
     @test_throws DomainError cryo_temperature(:ch4, 4e6, cryo_saturation(:ch4, 4e6).h_liq + 1.0)
+    h_v = cryo_props(:o2, 3.6e6, 180.0).h                        # vapour branch is opt-in
+    @test_throws DomainError cryo_temperature(:o2, 3.6e6, h_v)
+    @test cryo_temperature(:o2, 3.6e6, h_v; vapour=true) ≈ 180.0 atol=1e-4
+
+    # Real-gas orifice: liquid tends to Bernoulli, gas to the ideal-gas isentrope, then chokes
+    liq = cryo_props(:o2, 8e6, 95.0)
+    @test cryo_orifice_flow(:o2, liq.h, 8e6, 7.4e6).G ≈ sqrt(2 * liq.ρ * 6e5) rtol=5e-3
+    gas = cryo_props(:ch4, 1.4e6, 450.0)
+    γ = gas.cp / (gas.cp - R_univ / 0.016043)
+    pr = 1.2 / 1.4
+    G_ideal = sqrt(2γ / (γ - 1) * gas.ρ * 1.4e6 * (pr^(2 / γ) - pr^((γ + 1) / γ)))
+    @test cryo_orifice_flow(:ch4, gas.h, 1.4e6, 1.2e6).G ≈ G_ideal rtol=2e-2
+    hot = cryo_props(:ch4, 7.5e6, 430.0)
+    sonic = cryo_orifice_flow(:ch4, hot.h, 7.5e6, 3.45e6)
+    @test sonic.choked
+    @test cryo_orifice_flow(:ch4, hot.h, 7.5e6, 2.0e6).G ≈ sonic.G rtol=2e-2
     @test_throws DomainError cryo_props(:ch4, 20e6, 150.0)
     @test_throws ArgumentError cryo_props(:n2, 4e6, 80.0)
     # Liquid side between isobars never blends a vapour row.

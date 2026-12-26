@@ -23,6 +23,7 @@ function run_aerospike_demo(; resolution::Float32 = 0.35f0,
     @assert verif.return_risers_open   == 6 "Blocked CH4 return riser in structural ribs!"
     @assert verif.ox_cowl_loop_to_plenum    "LOX port → downcomers → lip → $(verif.n_cowl_channels) ch → plenum blocked!"
     @assert verif.cowl_channels_open == verif.n_cowl_channels "Blocked LOX outer cowl cooling channel!"
+    @assert verif.ox_elements_open == verif.fuel_elements_open == spec.n_elements "Blocked injector element!"
     @assert verif.zero_lox_bypass           "LOX bypassed outer cowl jacket directly into Upper LOX Plenum!"
     @assert verif.fuel_reaches_chamber      "CH4 cannot reach toroidal chamber & throat!"
     @assert verif.ox_reaches_chamber        "LOX cannot reach toroidal chamber & throat!"
