@@ -114,22 +114,41 @@ function _aerospike_gas_state(g, spec, spike_mach, subsonic_area, z, on_spike::B
     (area_ratio = AR, M = AR ≈ 1.0 ? 1.0 : mach_from_area_ratio(AR, spec.γ_gas; supersonic = false))
 end
 
-# Wall balance at one station: iterate T_wg because σ depends on it.
+# Wall balance at one station: iterate T_wg (for Bartz σ) and, when `supercritical_film`
+# is true, T_wc (for the Jackson-Hall supercritical film factor `(ρ_w/ρ_b)^0.3 (c̄_p/c_pb)^n`).
 # `w_eff` is the hot-wall area per unit channel length: `w_hot * (ds / dl) = w_hot * cos(β)`.
-function _aerospike_wall(spec, gas, c_star, D_t, T_cool, h_c, w_eff, D_ch)
+function _aerospike_wall(spec, gas, c_star, D_t, T_cool, h_c_base, w_eff, D_ch;
+                         fluid::Union{Nothing,Symbol} = nothing,
+                         p_Pa::Real = NaN,
+                         film_model::Symbol = :none)
     T_wg = 0.5 * (spec.T_c_K + T_cool) * 0.3
+    T_wc = T_cool + 200.0
     local h_g, T_aw, σ, q
-    for _ in 1:40
+    h_c = h_c_base
+    jh_fac = 1.0
+    clamped = false
+    for _ in 1:60
         (h_g, T_aw, σ) = bartz_htc_local(spec.p_c_Pa, D_t, c_star, spec.mu_g, spec.cp_g,
                                          spec.Pr_g, spec.T_c_K, spec.γ_gas;
                                          area_ratio = gas.area_ratio, M = gas.M, T_wall_K = T_wg)
+        if film_model !== :none && fluid !== nothing && !isnan(p_Pa)
+            jh = jackson_hall_factor(fluid, p_Pa, T_cool, T_wc; variant = film_model)
+            jh_fac = jh.factor
+            clamped = jh.clamped
+            h_c = h_c_base * jh_fac
+        end
         R = 1.0 / h_g + spec.t_hot_mm * 1e-3 / spec.λ_wall_W_mK + w_eff / (h_c * π * D_ch)
         q = (T_aw - T_cool) / R
-        T_new = T_aw - q / h_g
-        abs(T_new - T_wg) < 1e-3 && (T_wg = T_new; break)
-        T_wg = 0.5 * (T_wg + T_new)
+        T_wg_new = T_aw - q / h_g
+        T_wc_new = T_cool + q * w_eff / (h_c * π * D_ch)
+        if abs(T_wg_new - T_wg) < 1e-3 && abs(T_wc_new - T_wc) < 1e-3
+            T_wg, T_wc = T_wg_new, T_wc_new
+            break
+        end
+        T_wg = 0.5 * (T_wg + T_wg_new)
+        T_wc = 0.5 * (T_wc + T_wc_new)
     end
-    (; q, T_wg, T_wc = T_cool + q * w_eff / (h_c * π * D_ch), h_g, T_aw, σ)
+    (; q, T_wg, T_wc, h_g, T_aw, σ, h_c, jh_factor = jh_fac, film_clamped = clamped)
 end
 
 # Meridional conduction in the hot wall. The march balances each station alone, so a flux
@@ -178,7 +197,7 @@ the entrance loss coefficient. The exit dynamic head is not recovered.
 """
 function _march_coolant(spec, fluid::Symbol, m_ch, p_in, T_in, stations, gas_at, c_star, D_t;
                         dp_inlet_Pa = 0.0, unheated_in_m = 0.0, unheated_out_m = 0.0, turn = nothing,
-                        K_in = 0.0)
+                        K_in = 0.0, film_model::Symbol = :none, rough_htc::Bool = false)
     ε = spec.roughness_um * 1e-6
     p = p_in - dp_inlet_Pa
     h = cryo_props(fluid, p, T_in).h
@@ -212,17 +231,21 @@ function _march_coolant(spec, fluid::Symbol, m_ch, p_in, T_in, stations, gas_at,
         i > 1 && (p -= m_ch / (π * D^2 / 4) * (v - v_prev))
         v_prev = v
         Re = reynolds(props.ρ, v, D, props.μ)
-        h_c = gnielinski(Re, props.Pr, props.k, D) * coil_nusselt_factor(st.κ)
+        f_r = colebrook_friction(Re, ε / D)
+        r_enh = rough_htc ? norris_roughness_factor(f_r, colebrook_friction(Re, 0.0), props.Pr) : 1.0
+        h_c_base = gnielinski(Re, props.Pr, props.k, D) * coil_nusselt_factor(st.κ) * r_enh
         gas = gas_at(st.z)
-        w = _aerospike_wall(spec, gas, c_star, D_t, T, h_c, st.w_hot * (st.ds / st.dl), D)
+        w = _aerospike_wall(spec, gas, c_star, D_t, T, h_c_base, st.w_hot * (st.ds / st.dl), D;
+                            fluid, p_Pa = p, film_model)
         dQ = w.q * st.w_hot * st.ds
         Q += dQ
         push!(prof, (; z_mm = st.z, T_cool_K = T, p_Pa = p, T_wall_hot_K = w.T_wg,
                        T_wall_cold_K = w.T_wc, q_MW_m2 = w.q * 1e-6, h_g = w.h_g, T_aw_K = w.T_aw, σ = w.σ,
-                       h_c, v_m_s = v, Re, M = gas.M, area_ratio = gas.area_ratio,
+                       h_c = w.h_c, jh_factor = w.jh_factor, rough_factor = r_enh, film_clamped = w.film_clamped,
+                       v_m_s = v, Re, M = gas.M, area_ratio = gas.area_ratio,
                        T_sat_K = sat === nothing ? NaN : sat.T_sat))
         h += dQ / m_ch
-        p -= colebrook_friction(Re, ε / D) * coil_friction_factor(st.κ) * (st.dl / D) * 0.5 * props.ρ * v^2
+        p -= f_r * coil_friction_factor(st.κ) * (st.dl / D) * 0.5 * props.ρ * v^2
         if turn !== nothing && i == turn[1]
             p -= turn[2] * 0.5 * props.ρ * v^2
         end
@@ -254,10 +277,11 @@ function _cooling_summary(fluid, status, prof, p_in, p_out, T_in, T_out, Q_ch, m
                              z_peak_mm = NaN, q_max_MW_m2 = NaN, T_wall_cold_max_K = NaN,
                              T_in_K = T_in, T_out_K = T_out, p_in_Pa = p_in, p_out_Pa = p_out,
                              dp_Pa = p_in - p_out, Q_channel_W = Q_ch, min_subcooling_K = NaN,
-                             max_wall_superheat_K = NaN)
+                             max_wall_superheat_K = NaN, film_clamped_stations = 0)
     i = argmax([s.T_wall_hot_K for s in prof])
     sub = [s.T_sat_K - s.T_cool_K for s in prof if !isnan(s.T_sat_K)]
     sup = [s.T_wall_cold_K - s.T_sat_K for s in prof if !isnan(s.T_sat_K)]
+    n_clamped = count(s -> get(s, :film_clamped, false), prof)
     (; fluid, status, profile = prof,
        T_wall_hot_max_K = prof[i].T_wall_hot_K, z_peak_mm = prof[i].z_mm,
        q_max_MW_m2 = maximum(s.q_MW_m2 for s in prof),
@@ -265,7 +289,8 @@ function _cooling_summary(fluid, status, prof, p_in, p_out, T_in, T_out, Q_ch, m
        T_in_K = T_in, T_out_K = T_out, p_in_Pa = p_in, p_out_Pa = p_out, dp_Pa = p_in - p_out,
        Q_channel_W = Q_ch,
        min_subcooling_K = isempty(sub) ? NaN : minimum(sub),     # NaN: supercritical
-       max_wall_superheat_K = isempty(sup) ? NaN : maximum(sup)) # > 0: nucleate boiling at wall
+       max_wall_superheat_K = isempty(sup) ? NaN : maximum(sup), # > 0: nucleate boiling at wall
+       film_clamped_stations = n_clamped)
 end
 
 """
@@ -280,7 +305,8 @@ branches match pressure drop into the Annular Fuel Plenum.
 Returns `fuel` (merged spike envelope), `fuel_up`, `fuel_down`, `fuel_split_dn`, `ox`,
 and total heat loads `Q_fuel_W`, `Q_fuel_up_W`, `Q_fuel_down_W`, `Q_ox_W`.
 """
-function aerospike_cooling(g, spec, c_star; n_stations::Int = 960)
+function aerospike_cooling(g, spec, c_star; n_stations::Int = 960,
+                           film_model::Symbol = :none, rough_htc::Bool = false)
     D_t = 2.0 * g.throat_gap_mm * 1e-3
     spike_mach = _aerospike_spike_mach(g, spec)
     area_sp, area_cw = _aerospike_subsonic_area(g, true), _aerospike_subsonic_area(g, false)
@@ -331,9 +357,10 @@ function aerospike_cooling(g, spec, c_star; n_stations::Int = 960)
         m_up_ch = g.m_dot_fuel_kg_s * (1.0 - f_dn) / spec.n_channels
         m_dn_ch = g.m_dot_fuel_kg_s * f_dn / spec.n_lower_channels
         fu = _march_coolant(spec, :ch4, m_up_ch, p_split, spec.T_fuel_in_K,
-                            up_st, gas_sp, c_star, D_t; unheated_out_m = 0.015, K_in = 1.5)
+                            up_st, gas_sp, c_star, D_t; unheated_out_m = 0.015, K_in = 1.5,
+                            film_model, rough_htc)
         fl = _march_coolant(spec, :ch4, m_dn_ch, p_split, spec.T_fuel_in_K,
-                            dn_st, gas_sp, c_star, D_t; K_in = 1.5)
+                            dn_st, gas_sp, c_star, D_t; K_in = 1.5, film_model, rough_htc)
         dp_ret = if fl.status === :ok && fl.p_out_Pa >= 1.0e6
             _feeder_dp(spec, :ch4, g.m_dot_fuel_kg_s * f_dn / 6.0,
                        fl.p_out_Pa, fl.T_out_K, 3.8e-3, L_ret_m, 2.0)
@@ -424,7 +451,8 @@ function aerospike_cooling(g, spec, c_star; n_stations::Int = 960)
     m_ox_ch = g.m_dot_ox_kg_s / spec.n_cowl_channels
     ox = _march_coolant(spec, :o2, m_ox_ch, spec.p_ox_cool_in_Pa, spec.T_ox_in_K,
                         cowl_st, z -> _aerospike_gas_state(g, spec, spike_mach, area_cw, z, false),
-                        c_star, D_t; dp_inlet_Pa = dp_ox_dn, unheated_out_m = 0.055, K_in = 1.5)
+                        c_star, D_t; dp_inlet_Pa = dp_ox_dn, unheated_out_m = 0.055, K_in = 1.5,
+                        film_model, rough_htc)
 
     (; fuel, fuel_up, fuel_down, fuel_split_dn, ox,
        Q_fuel_W, Q_fuel_up_W, Q_fuel_down_W,

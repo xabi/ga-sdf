@@ -21,17 +21,24 @@ import CoolProp
 from CoolProp.CoolProp import PropsSI
 
 OUT = Path(__file__).resolve().parent.parent / "src" / "physics" / "data"
-FLUIDS = {"ch4": ("Methane", 96.0, 520.0), "o2": ("Oxygen", 70.0, 400.0)}
+# Extended to 1200 K so supercritical film/wall corrections (Jackson-Hall) can evaluate
+# ρ(p, T_wc) and h(p, T_wc) at hot-channel wall temperatures. Note: CH4 above 625 K
+# extrapolates smoothly beyond Setzmann & Wagner's nominal fit (ideal-gas limit).
+FLUIDS = {"ch4": ("Methane", 96.0, 1200.0), "o2": ("Oxygen", 70.0, 1200.0)}
 PRESSURES_MPA = [1.0, 2.0, 3.0, 4.0, 4.5, 5.0, 6.0, 8.0, 10.0, 12.0]
 
 
 def temperatures(t_lo, t_hi):
-    # 2 K steps across the liquid, saturation and pseudo-critical regions, 5 K above.
+    # 2 K across liquid/saturation/pseudo-critical, 5 K up to 520 K, 20 K above (smooth gas).
     ts = [t_lo + 2.0 * i for i in range(int((250.0 - t_lo) // 2) + 1)]
     t = ts[-1] + 5.0
-    while t <= t_hi + 1e-9:
+    while t <= min(520.0, t_hi) + 1e-9:
         ts.append(t)
         t += 5.0
+    t = ts[-1] + 20.0
+    while t <= t_hi + 1e-9:
+        ts.append(t)
+        t += 20.0
     return ts
 
 

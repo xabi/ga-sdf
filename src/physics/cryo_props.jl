@@ -89,6 +89,95 @@ end
 """
 cryo_critical(name::Symbol) = (f = _cryo_fluid(name); (p_crit=f.p_crit, T_crit=f.T_crit))
 
+"""
+    cryo_pseudocritical_T(fluid, p_Pa) → T_pc [K]
+
+Pseudocritical temperature (peak `c_p(p, T)`) for supercritical pressures `p >= p_crit`,
+or the saturation temperature `T_sat(p)` for subcritical pressures.
+"""
+function cryo_pseudocritical_T(name::Symbol, p::Real)
+    f = _cryo_fluid(name)
+    p < f.p_crit && return cryo_saturation_T(f, p)
+    ps = [iso.p for iso in f.isobars]
+    first(ps) <= p <= last(ps) ||
+        throw(DomainError(p, "pressure outside the table ($(first(ps)/1e6)–$(last(ps)/1e6) MPa)"))
+    peak_T(iso) = begin
+        k = argmax(iso.cp)
+        (k == 1 || k == length(iso.cp)) && return iso.T[k]
+        # Quadratic refinement around the discrete cp peak
+        t1, t2, t3 = iso.T[k - 1], iso.T[k], iso.T[k + 1]
+        y1, y2, y3 = iso.cp[k - 1], iso.cp[k], iso.cp[k + 1]
+        denom = (t1 - t2) * (t1 - t3) * (t2 - t3)
+        a = (t3 * (y2 - y1) + t2 * (y1 - y3) + t1 * (y3 - y2)) / denom
+        b = (t3^2 * (y1 - y2) + t2^2 * (y3 - y1) + t1^2 * (y2 - y3)) / denom
+        a < 0 ? clamp(-b / (2a), t1, t3) : t2
+    end
+    i = clamp(searchsortedlast(ps, p), 1, length(ps) - 1)
+    lo, hi = f.isobars[i], f.isobars[i + 1]
+    lo.p < f.p_crit && return peak_T(hi)
+    w = (p - lo.p) / (hi.p - lo.p)
+    (1 - w) * peak_T(lo) + w * peak_T(hi)
+end
+
+"""
+    jackson_hall_factor(fluid, p_Pa, T_bulk_K, T_wall_K; variant=:fixed_n) → NamedTuple
+
+Supercritical property-variation multiplier on forced-convection Nusselt number:
+
+    Nu / Nu_b = (ρ_w / ρ_b)^0.3 * (c̄_p / c_pb)^n,   c̄_p = (h_w - h_b) / (T_w - T_b)
+
+Variants:
+- `:fixed_n` (default): `n = 0.4` (standard rocket property-ratio form replacing `c_pb^0.4`
+  with `c̄_p^0.4`; stays well-behaved at rocket wall ratios `T_w / T_pc = 3–6` and tracks
+  Cook's 1984 supercritical CH₄ `(T_b/T_w)^0.45` correlation within a few percent).
+- `:jackson2002`: exact Jackson (2002) piecewise exponent `n = 0.4 + 0.2*(T_w/T_pc - 1)`
+  for `T_b <= T_pc < T_w` (fitted to nuclear water/CO₂ with `T_w / T_pc ≲ 1.5–2`; strongly
+  extrapolated when `T_w / T_pc > 3`).
+- `:cook`: Cook (1984) supercritical CH₄ temperature-ratio factor `(T_b / T_w)^0.45`.
+
+Returns `(factor, ρ_ratio, cp_ratio, n, T_pc_K, clamped, extrapolated_eos)`:
+- `clamped = true` if `T_wall_K` exceeded the property table (`1200 K`),
+- `extrapolated_eos = true` if `:ch4` was evaluated above Setzmann & Wagner's 625 K fit.
+"""
+function jackson_hall_factor(name::Symbol, p_Pa::Real, T_bulk_K::Real, T_wall_K::Real;
+                             variant::Symbol = :fixed_n)
+    T_pc = cryo_pseudocritical_T(name, p_Pa)
+    T_wall_K <= T_bulk_K &&
+        return (factor = 1.0, ρ_ratio = 1.0, cp_ratio = 1.0, n = 0.4,
+                T_pc_K = T_pc, clamped = false, extrapolated_eos = false)
+    if variant === :cook
+        fac = (Float64(T_bulk_K) / Float64(T_wall_K))^0.45
+        return (factor = fac, ρ_ratio = NaN, cp_ratio = NaN, n = 0.45,
+                T_pc_K = T_pc, clamped = false, extrapolated_eos = false)
+    end
+    f = _cryo_fluid(name)
+    T_max = last(f.isobars[1].T)
+    clamped = T_wall_K > T_max
+    T_w = min(Float64(T_wall_K), T_max)
+    T_b = Float64(T_bulk_K)
+    extrapolated_eos = (name === :ch4 && T_w > 625.0)
+    pb = cryo_props(name, p_Pa, T_b)
+    pw = cryo_props(name, p_Pa, T_w)
+    ρ_ratio = pw.ρ / pb.ρ
+    cp_bar = (T_w - T_b) > 1e-3 ? (pw.h - pb.h) / (T_w - T_b) : pb.cp
+    cp_ratio = max(cp_bar / pb.cp, 1e-6)
+    n = if variant === :fixed_n
+        0.4
+    elseif variant === :jackson2002
+        if T_w <= T_pc || T_b >= 1.2 * T_pc
+            0.4
+        elseif T_b <= T_pc
+            0.4 + 0.2 * (T_w / T_pc - 1.0)
+        else
+            0.4 + 0.2 * (T_w / T_pc - 1.0) * (1.0 - 5.0 * (T_b / T_pc - 1.0))
+        end
+    else
+        throw(ArgumentError("unknown supercritical film variant :$variant (use :fixed_n, :jackson2002, or :cook)"))
+    end
+    factor = ρ_ratio^0.3 * cp_ratio^n
+    (; factor, ρ_ratio, cp_ratio, n, T_pc_K = T_pc, clamped, extrapolated_eos)
+end
+
 # Same phase as the requested state? (subcritical rows only)
 function _same_side(f::_CryoFluid, iso::_CryoIsobar, T, liquid::Bool)
     iso.p >= f.p_crit && return true
