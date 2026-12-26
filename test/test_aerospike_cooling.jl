@@ -67,8 +67,8 @@ using GaSdf
     @test_throws DomainError bartz_htc_local(args...; area_ratio=0.5, M=1.0, T_wall_K=800.0)
 
     # Helical wetted-area scaling: tilting channels by cos(β) = ds/dl reduces peak T_wall.
-    s_straight = AerospikeSpec(cowl_helix_lip_deg=0.0, cowl_helix_chamber_deg=0.0, p_ox_cool_in_Pa=7.5e6)
-    s_helical  = AerospikeSpec(cowl_helix_lip_deg=65.0, cowl_helix_chamber_deg=15.0, p_ox_cool_in_Pa=7.5e6)
+    s_straight = AerospikeSpec(cowl_helix_lip_deg=0.0, cowl_helix_chamber_deg=0.0, p_ox_cool_in_Pa=9.0e6)
+    s_helical  = AerospikeSpec(cowl_helix_lip_deg=65.0, cowl_helix_chamber_deg=15.0, p_ox_cool_in_Pa=9.0e6)
     c_straight = size_aerospike_engine(s_straight; verbose=false).cooling.ox
     c_helical  = size_aerospike_engine(s_helical;  verbose=false).cooling.ox
     @test c_helical.T_wall_hot_max_K < c_straight.T_wall_hot_max_K - 250.0
@@ -91,8 +91,16 @@ using GaSdf
     @test c.fuel_up.T_wall_hot_max_K   <= s.T_wall_max_K
     @test c.fuel_down.T_wall_hot_max_K <= s.T_wall_max_K
     @test c.ox.T_wall_hot_max_K        <= s.T_wall_max_K
-    @test isapprox(c.fuel_up.dp_Pa, c.fuel_down.dp_Pa; rtol=0.02) # Kirchhoff parallel hydraulic balance!
+    @test 0.10 < c.fuel_split_dn < 0.55                           # strictly interior to bisection bounds [0.05, 0.65]
+    @test c.fuel_split_dp_rel < 1e-3                              # Kirchhoff parallel ΔP residual converged!
+    @test isapprox(c.fuel_up.dp_Pa, c.fuel_down.dp_Pa; rtol=1e-3)
     @test first(c.fuel.profile).z_mm < a.z_tip_mm + 2.0           # cools all the way to truncated spike tip!
+    # Swirled lip torus periodic azimuthal profile: strictly positive flow & convection around 360°
+    ls = c.lip_swirl
+    @test ls.v_min_m_s > 10.0 && ls.v_max_m_s > ls.v_min_m_s
+    @test ls.h_c_min_rough > ls.h_c_min_smooth > 15_000.0
+    @test length(ls.θ_deg) == 21 && ls.θ_deg[1] == 0.0 && isapprox(ls.θ_deg[end], 360.0 / s.n_cowl_downcomers)
+    @test all(diff(ls.m_profile_kg_s) .< 0.0) && ls.m_profile_kg_s[end] ≈ ls.m_min_kg_s
 
     # Energy balance on upper CH₄, lower CH₄, and LOX loops
     m_up = a.m_dot_fuel_kg_s * (1.0 - c.fuel_split_dn)

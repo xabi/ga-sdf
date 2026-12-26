@@ -114,18 +114,20 @@ using GaSdf
     @test r48.dT_2d_vs_1d_K > 15.0                          # real fin resistance > 1D η_f = 1
     @test abs(r48.T_wall_hot_max_K - r24.T_wall_hot_max_K) / r48.T_wall_hot_max_K < 0.01
 
-    # 6. 2D axisymmetric sonic cowl lip solver: energy balance, grid convergence & near-tip cooling effect
-    lip_c = solve_cowl_lip_2d(a; dr_mm = 0.25, dz_mm = 0.25, film_model = :none)
-    lip_f = solve_cowl_lip_2d(a; dr_mm = 0.15, dz_mm = 0.15, film_model = :none)
-    lip_jh = solve_cowl_lip_2d(a; dr_mm = 0.20, dz_mm = 0.20, film_model = :fixed_n)
-    lip_near = solve_cowl_lip_2d(a; dr_mm = 0.20, dz_mm = 0.20,
-                                 z_lip_ring_mm = 2.0, r_lip_ring_mm = 1.2,
-                                 r_lip_center_mm = a.R_e_mm + 4.5, film_model = :none)
-    @test lip_f.Q_balance_rel < 1e-9 && lip_jh.Q_balance_rel < 1e-9
-    @test abs(lip_f.T_lip_tip_K - lip_c.T_lip_tip_K) / lip_f.T_lip_tip_K < 0.02
-    @test lip_f.tip_to_torus_mm > 9.0                       # documents the current uncooled lip cantilever
-    @test lip_jh.T_lip_tip_K > lip_f.T_lip_tip_K            # supercritical film deterioration raises tip T
-    @test lip_near.T_lip_tip_K < lip_f.T_lip_tip_K - 400.0  # bringing torus near tip dramatically lowers T
+    # 6. 2D axisymmetric blunt cooled sonic cowl lip solver (20 bar, swirled v_min, 25% plume):
+    #    energy balance, grid convergence, zero-stagnation effect & rough vs smooth bracket
+    lip_c    = solve_cowl_lip_2d(a; dr_mm = 0.15, dz_mm = 0.15, film_model = :fixed_n, rough_htc = true, torus_v_mode = :min, plume_frac = 0.25)
+    lip_f    = solve_cowl_lip_2d(a; dr_mm = 0.08, dz_mm = 0.08, film_model = :fixed_n, rough_htc = true, torus_v_mode = :min, plume_frac = 0.25)
+    lip_base = solve_cowl_lip_2d(a; dr_mm = 0.15, dz_mm = 0.15, film_model = :none,    rough_htc = true, torus_v_mode = :min, plume_frac = 0.25)
+    lip_stag = solve_cowl_lip_2d(a; dr_mm = 0.15, dz_mm = 0.15, film_model = :fixed_n, rough_htc = true, torus_v_mode = :stagnant, plume_frac = 0.25)
+    @test lip_f.Q_balance_rel < 1e-9 && lip_base.Q_balance_rel < 1e-9 && lip_stag.Q_balance_rel < 1e-9
+    @test abs(lip_f.Q_in_W - lip_c.Q_in_W) / lip_f.Q_in_W < 0.015
+    @test abs(lip_f.T_lip_tip_K - lip_c.T_lip_tip_K) / lip_f.T_lip_tip_K < 0.03
+    @test lip_f.t_min_mm >= 1.40 && lip_f.σ_hoop_MPa < 15.0
+    @test lip_f.tip_to_torus_mm < 3.0                       # blunt nose brings swirled torus close to sonic corner
+    @test lip_f.T_lip_tip_K < 850.0                         # passes < 900 K at v_min with 25% plume (Norris rough)
+    @test lip_f.T_lip_tip_K > lip_base.T_lip_tip_K          # supercritical film deterioration raises tip T
+    @test lip_stag.T_lip_tip_K > lip_f.T_lip_tip_K + 300.0  # tangential swirl is essential vs stagnation
 
     # 7. Norris (1971) rough-wall enhancement factor & smooth/rough diagnostic audits
     @test norris_roughness_factor(0.02, 0.02, 1.0) == 1.0
@@ -138,9 +140,18 @@ using GaSdf
     @test aud.cooling_jh_fixed.fuel_up.T_wall_hot_max_K   > aud.cooling_base.fuel_up.T_wall_hot_max_K + 200.0
     @test aud.cooling_jh_fixed.ox.T_wall_hot_max_K        > aud.cooling_base.ox.T_wall_hot_max_K + 400.0
     @test aud.cooling_jh2002.ox.film_clamped_stations == length(aud.cooling_jh2002.ox.profile)
-    @test aud.rib_cowl.T_2d_asbuilt_base_K > aud.rib_cowl.T_2d_base_K   # 1.35 mm > 1.00 mm
-    @test aud.lip_2side.T_lip_tip_K >= aud.lip_jh.T_lip_tip_K
-    @test aud.lip_jh_lam.T_lip_tip_K > aud.lip_jh.T_lip_tip_K
+    # 2D swept ribs & blunt lip pass < 900 K under Norris roughness, while smooth-tube JH exceeds 900 K
+    @test aud.rib_up.T_2d_jh_rough_K   < 900.0 && aud.rib_up.T_2d_jh_smooth_K   > 900.0
+    @test aud.rib_dn.T_2d_jh_rough_K   < 900.0 && aud.rib_dn.T_2d_jh_smooth_K   > 900.0
+    @test aud.rib_cowl.T_2d_jh_rough_K < 900.0 && aud.rib_cowl.T_2d_jh_smooth_K > 900.0
+    @test aud.lip_rough.T_lip_tip_K     < 850.0
+    @test aud.lip_rough_lam.T_lip_tip_K < 850.0
+    @test aud.lip_rough_lam.T_lip_tip_K > aud.lip_rough.T_lip_tip_K
+    @test aud.lip_smooth.T_lip_tip_K    > 900.0
+    @test aud.lip_stagnant.T_lip_tip_K  > 1100.0
+    # Hot-wall thermal stress explicitly flags LCF plastic regime at peak heat flux
+    @test aud.rib_up.thermal_stress_qmax.σ_th_MPa > 150.0
+    @test aud.lip_stress.σ_th_MPa > 150.0 && aud.lip_stress.plastic_lcf_regime
 
     e = size_rocket_engine(RocketEngineSpec(); verbose = false)
     raud = audit_rocket_thermal_2d(e; verbose = false)

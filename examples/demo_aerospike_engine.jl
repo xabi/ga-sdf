@@ -23,6 +23,7 @@ function run_aerospike_demo(; resolution::Float32 = 0.35f0,
     @assert verif.return_risers_open   == 6 "Blocked CH4 return riser in structural ribs!"
     @assert verif.ox_cowl_loop_to_plenum    "LOX port → downcomers → lip → $(verif.n_cowl_channels) ch → plenum blocked!"
     @assert verif.cowl_channels_open == verif.n_cowl_channels "Blocked LOX outer cowl cooling channel!"
+    @assert verif.lip_jets_open      == verif.n_lip_jets      "Blocked tangential cowl-lip jet!"
     @assert verif.ox_elements_open == verif.fuel_elements_open == spec.n_elements "Blocked injector element!"
     @assert verif.zero_lox_bypass           "LOX bypassed outer cowl jacket directly into Upper LOX Plenum!"
     @assert verif.fuel_reaches_chamber      "CH4 cannot reach toroidal chamber & throat!"
@@ -35,9 +36,12 @@ function run_aerospike_demo(; resolution::Float32 = 0.35f0,
     @assert verif.no_bbox_clipping          "Aerospike clipped against domain bounding box!"
 
     # LPBF additive manufacturing DFM audit (inverted build: manifold flat on plate, spike tip UP!)
+    # 20 bar Ø_flange ≈ 267 mm exceeds EOS M290 (250 mm) → target SLM 280 / Velo3D Sapphire / EOS M400
     dfm = analyze_overhang(model.solid; build_dir = Vec3(0f0, 0f0, -1f0), max_pct = 2.0, verbose = true)
-    chk = check_build_volume(dfm; machine = :eos_m290)
-    println("  EOS M290 fit : $(chk.fits)  margins=$(round.(chk.margin_mm, digits=1)) mm")
+    for mach in (:slm_280, :velo3d_sapphire, :eos_m400)
+        chk = check_build_volume(dfm; machine = mach)
+        println("  $(mach) fit : $(chk.fits)  margins=$(round.(chk.margin_mm, digits=1)) mm")
+    end
 
     exports = export_aerospike_engine(model;
                                       prefix = prefix,
