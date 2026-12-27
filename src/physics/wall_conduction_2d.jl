@@ -338,74 +338,105 @@ end
 
 """
     solve_cowl_lip_2d(a::AerospikeSizing; z_top_mm=16.0, dz_mm=0.15, dr_mm=0.15,
-                      z_lip_ring_mm=5.5, r_lip_ring_mm=1.65,
-                      supercritical_film=false, λ_fn=nothing,
-                      torus_hc_mode=:torus) → NamedTuple
+                      z_bot_mm=nothing, z_lip_ring_mm=nothing, r_lip_ring_mm=nothing,
+                      r_lip_center_mm=nothing, film_model=:fixed_n, rough_htc=true,
+                      λ_fn=nothing, torus_v_mode=:min, plume_frac=0.25,
+                      outer_lip_flux_frac=0.0) → NamedTuple
 
 Solve steady 2D axisymmetric `(r, z)` heat conduction in the aerospike outer cowl
-near the sonic lip (`z ∈ [0, z_top_mm]`, `r ∈ [R_e, R_cowl_out]`):
-- Exact inner hot-gas profile `_aerospike_cowl_in_r(a, z)` with local Bartz `h_g(z, T_wg)`
-- Exact `-Z` 48° teardrop LOX lip distribution torus (`z_lip_ring_mm`, `r_lip_ring_mm`)
-  whose apex reaches `z = z_lip_ring_mm - r_lip_ring_mm / cos(48°)`
-- Axisymmetric equivalent of the `N_cowl` helical UP channels above `z_lip_ring_mm`,
-  weighted so total wetted area per unit meridional length equals `π D_ch / w_eff(z)`
-- Optional Jackson-Hall supercritical film factor (`supercritical_film=true`) and
-  temperature-dependent CuCrZr conductivity (`λ_fn`).
+near the blunt cooled sonic lip (`z ∈ [z_bot_mm, z_top_mm]`, `r ∈ [R_e, R_cowl_out]`):
+- Exact inner hot-gas profile `_aerospike_cowl_in_r(a, z)` for `z ≥ 0` with local Bartz
+  `h_g(z, T_wg)`
+- Blunt outer nose (`z ∈ [z_bot_mm, 0]`, `r ≥ R_e`) with external plume/recirculation
+  heating `plume_frac × h_g(z = 0)` on the vertical inner cylinder `r = R_e` and bottom
+  face `z = z_bot_mm` (`r ≤ R_e + 4 mm`)
+- Exact `-Z` 48° teardrop LOX lip distribution torus (`_aerospike_lip_geom`), cooled at
+  the periodic swirled torus velocity (`torus_v_mode = :min` audits the worst azimuthal
+  point just upstream of each tangential jet; `:avg` uses sector average; `:stagnant`
+  sets `v = 0.5 m/s` for comparison)
+- Axisymmetric equivalent of the `N_cowl` helical UP channels above `z = 0`, using
+  exact `spec.t_hot_mm` (zero hidden offset) and Norris LPBF roughness (`rough_htc=true`)
+  or smooth-tube Gnielinski (`rough_htc=false`).
 """
 function solve_cowl_lip_2d(a::AerospikeSizing;
                            z_top_mm::Real = 16.0,
                            dz_mm::Real = 0.15,
                            dr_mm::Real = 0.15,
-                           z_lip_ring_mm::Real = 5.5,
-                           r_lip_ring_mm::Real = 1.65,
+                           z_bot_mm::Union{Nothing,Real} = nothing,
+                           z_lip_ring_mm::Union{Nothing,Real} = nothing,
+                           r_lip_ring_mm::Union{Nothing,Real} = nothing,
                            r_lip_center_mm::Union{Nothing,Real} = nothing,
-                           film_model::Symbol = :none,
+                           film_model::Symbol = :fixed_n,
+                           rough_htc::Bool = true,
                            λ_fn = nothing,
-                           torus_hc_mode::Symbol = :torus,
+                           torus_v_mode::Symbol = :min,
+                           plume_frac::Float64 = 0.25,
                            outer_lip_flux_frac::Float64 = 0.0)
-    p = a.spec
+    p  = a.spec
+    lg = _aerospike_lip_geom(a, p)
     R_e      = a.R_e_mm
     R_out    = a.R_cowl_out_mm
     z_top    = Float64(z_top_mm)
-    z_lip    = Float64(z_lip_ring_mm)
-    r_lip    = Float64(r_lip_ring_mm)
-    r_lip_c  = r_lip_center_mm === nothing ?
-               (_aerospike_cowl_in_r(a, z_lip) + p.t_hot_mm + r_lip + 0.35) :
-               Float64(r_lip_center_mm)
+    z_bot    = z_bot_mm === nothing ? lg.z_bot : Float64(z_bot_mm)
+    z_lip    = z_lip_ring_mm === nothing ? lg.z_lip : Float64(z_lip_ring_mm)
+    r_lip    = r_lip_ring_mm === nothing ? lg.r_tor : Float64(r_lip_ring_mm)
+    r_lip_c  = r_lip_center_mm === nothing ? lg.r_lip_c : Float64(r_lip_center_mm)
     z_tor_tip = z_lip - r_lip / cos(deg2rad(48.0))
     tip_to_torus_mm = hypot(r_lip_c - R_e, z_lip) - r_lip
 
-    # Gas & coolant reference states near the lip from `a.cooling.ox`
+    # Minimum solid wall around the lip torus (inner cowl, vertical r=R_e, bottom z=z_bot)
+    d_in_cowl = minimum(hypot(_aerospike_cowl_in_r(a, z) - r_lip_c, z - z_lip)
+                        for z in range(0.0, 15.0; length = 601)) - r_lip
+    d_vert_bl = (r_lip_c - R_e) - r_lip
+    d_bot_bl  = z_tor_tip - z_bot
+    t_min_mm  = min(d_in_cowl, d_vert_bl, d_bot_bl)
+    σ_hoop_MPa = (p.p_ox_cool_in_Pa * r_lip / max(t_min_mm, 0.1)) * 1e-6
+
+    # Gas & coolant reference states near the lip from `a.cooling` (rough or smooth!)
     c_star = p.p_c_Pa * a.A_throat_mm2 * 1e-6 / a.m_dot_tot_kg_s
     D_t    = 2.0 * a.throat_gap_mm * 1e-3
     spike_mach = _aerospike_spike_mach(a, p)
     area_cw    = _aerospike_subsonic_area(a, false)
-    gas_cw(z)  = _aerospike_gas_state(a, p, spike_mach, area_cw, z, false)
+    gas_cw(z)  = _aerospike_gas_state(a, p, spike_mach, area_cw, max(z, 0.0), false)
 
-    ox_prof = a.cooling.ox.profile
+    ox_loop = rough_htc ? a.cooling.ox : a.cooling_smooth.ox
+    ox_prof = ox_loop.profile
     ox_zs   = [s.z_mm for s in ox_prof]
     ox_Tc   = [s.T_cool_K for s in ox_prof]
     ox_p    = [s.p_Pa for s in ox_prof]
-    # Base Gnielinski × Dean h_c along z (strip any previous jh_factor)
+    # Base Gnielinski × Dean (× Norris if rough_htc) along z (strip any previous jh_factor)
     ox_hc0  = [s.h_c / get(s, :jh_factor, 1.0) for s in ox_prof]
 
-    # Lip distribution torus base h_c: each of the N_dn downcomers splits into 2 opposite torus arcs
+    # Lip distribution torus base h_c from periodic tangential swirl balance
     p_lip0  = ox_p[1]
     T_lip0  = ox_Tc[1]
-    pr_lip  = cryo_props(:o2, p_lip0, T_lip0)
-    D_tor   = 2.0 * r_lip * 1e-3
-    m_arc   = a.m_dot_ox_kg_s / (2.0 * p.n_cowl_downcomers)
-    v_tor   = m_arc / (pr_lip.ρ * π * D_tor^2 / 4.0)
-    Re_tor  = reynolds(pr_lip.ρ, v_tor, D_tor, pr_lip.μ)
-    κ_tor   = curvature_ratio(D_tor, 2.0 * r_lip_c * 1e-3)
-    h_c_tor_base = torus_hc_mode === :torus ?
-                   gnielinski(Re_tor, pr_lip.Pr, pr_lip.k, D_tor) * coil_nusselt_factor(κ_tor) :
-                   ox_hc0[1]
+    ls      = a.cooling.lip_swirl
+    v_tor_used = torus_v_mode === :min ? ls.v_min_m_s :
+                 torus_v_mode === :avg ? ls.v_avg_m_s :
+                 torus_v_mode === :stagnant ? 0.5 : ls.v_min_m_s
+    h_c_tor_base = if torus_v_mode === :min
+        rough_htc ? ls.h_c_min_rough : ls.h_c_min_smooth
+    elseif torus_v_mode === :avg
+        rough_htc ? ls.h_c_avg_rough : ls.h_c_avg_smooth
+    else
+        pr_lip = cryo_props(:o2, p_lip0, T_lip0)
+        D_tor  = 2.0 * r_lip * 1e-3
+        Re_tor = reynolds(pr_lip.ρ, max(v_tor_used, 0.1), D_tor, pr_lip.μ)
+        κ_tor  = curvature_ratio(D_tor, 2.0 * r_lip_c * 1e-3)
+        h_s = gnielinski(Re_tor, pr_lip.Pr, pr_lip.k, D_tor) * coil_nusselt_factor(κ_tor)
+        if rough_htc
+            ε = p.roughness_um * 1e-6
+            h_s * norris_roughness_factor(colebrook_friction(Re_tor, ε / D_tor),
+                                          colebrook_friction(Re_tor, 0.0), pr_lip.Pr)
+        else
+            h_s
+        end
+    end
 
     # Grid in meters
     r_lo_m = (R_e - 0.5) * 1e-3
     r_hi_m = R_out * 1e-3
-    z_lo_m = 0.0
+    z_lo_m = z_bot * 1e-3
     z_hi_m = z_top * 1e-3
     nr = max(round(Int, (r_hi_m - r_lo_m) / (dr_mm * 1e-3)), 40)
     nz = max(round(Int, (z_hi_m - z_lo_m) / (dz_mm * 1e-3)), 40)
@@ -414,31 +445,37 @@ function solve_cowl_lip_2d(a::AerospikeSizing;
     rs = [r_lo_m + (i - 0.5) * dr for i in 1:nr]
     zs = [z_lo_m + (j - 0.5) * dz for j in 1:nz]
 
-    # Tabulate inner cowl profile & channel centerline along zs
-    r_in_z  = Vector{Float64}(undef, nz)
-    sl_in_z = Vector{Float64}(undef, nz)
-    r_ch_c_z = Vector{Float64}(undef, nz)
-    r_ch_r_z = Vector{Float64}(undef, nz)
-    f_wet_z  = Vector{Float64}(undef, nz)   # wetted perimeter per unit 2-sided slot area = (π D_ch / w_eff) / 2
+    # Tabulate inner cowl profile & channel centerline along zs (exact spec.t_hot_mm, no +0.35!)
+    # `f_wet_tot_z = π D_ch / w_eff` is the total helical wetted area per unit meridional hot-wall area.
+    # Because an axisymmetric void slot disconnects the outer backing shell from the hot wall,
+    # splitting 80 % onto the inner (hot-wall) face and 20 % onto the outer face is an explicit
+    # calibration against `solve_channel_wall_2d` (50/50 leaves the hot wall above the lip around
+    # ~1 050 K because the outer slot face carries no rib conduction in 2D axisymmetric; 80/20
+    # matches `solve_channel_wall_2d` at z = 14 mm to ~1 %, audited by unit test).
+    r_in_z      = Vector{Float64}(undef, nz)
+    sl_in_z     = Vector{Float64}(undef, nz)
+    r_ch_c_z    = Vector{Float64}(undef, nz)
+    r_ch_r_z    = Vector{Float64}(undef, nz)
+    f_wet_tot_z = Vector{Float64}(undef, nz)
     for j in 1:nz
         zm = zs[j] * 1e3
         rc = _aerospike_cowl_in_r(a, zm)
         eps = 0.05
-        sl = (_aerospike_cowl_in_r(a, zm + eps) - _aerospike_cowl_in_r(a, max(zm - eps, 0.0))) /
+        sl = zm <= 0.0 ? 0.0 :
+             (_aerospike_cowl_in_r(a, zm + eps) - _aerospike_cowl_in_r(a, max(zm - eps, 0.0))) /
              max((zm + eps) - max(zm - eps, 0.0), 1e-4)
         sec_c = sqrt(1.0 + sl * sl)
-        rch = _aerospike_cowl_ch_r(p, zm)
-        β   = _aerospike_cowl_helix_deg(p, zm)
+        rch = _aerospike_cowl_ch_r(p, max(zm, 0.0))
+        β   = _aerospike_cowl_helix_deg(p, max(zm, 0.0))
         w_eff = (2π * rc / p.n_cowl_channels) * cosd(β)
-        r_in_z[j]   = rc * 1e-3
-        sl_in_z[j]  = sl
-        r_ch_c_z[j] = (rc + (p.t_hot_mm + rch + 0.35) * sec_c) * 1e-3
-        r_ch_r_z[j] = rch * 1e-3
-        f_wet_z[j]  = 0.5 * (π * 2.0 * rch / w_eff)
+        r_in_z[j]      = rc * 1e-3
+        sl_in_z[j]     = sl
+        r_ch_c_z[j]    = (rc + (p.t_hot_mm + rch) * sec_c) * 1e-3
+        r_ch_r_z[j]    = rch * 1e-3
+        f_wet_tot_z[j] = π * 2.0 * rch / w_eff
     end
 
-    # Classify cells: 0 = solid, 1 = hot gas, 2 = lip torus, 3 = helical channel slot
-    # Keep signed distance to the nearest cavity for exact wall distance!
+    # Classify cells: 0 = solid, 1 = hot gas (z >= 0) / plume (z < 0, r < R_e), 2 = lip torus, 3 = helical UP slot
     cell_type = zeros(Int8, nr, nz)
     d_gas     = Matrix{Float64}(undef, nr, nz)
     d_cool    = Matrix{Float64}(undef, nr, nz)
@@ -456,8 +493,8 @@ function solve_cowl_lip_2d(a::AerospikeSizing;
             continue
         end
         dtor = _sdf_teardrop_negz_f64(r_mm - r_lip_c, z_mm - z_lip, r_lip) * 1e-3
-        dch  = z_mm >= z_lip ? (abs(rs[i] - r_ch_c_z[j]) - r_ch_r_z[j]) / sec_c :
-                               hypot(rs[i] - r_ch_c_z[j], (z_mm - z_lip) * 1e-3) - r_ch_r_z[j]
+        dch  = z_mm >= 0.5 ? (abs(rs[i] - r_ch_c_z[j]) - r_ch_r_z[j]) / sec_c :
+                             hypot(rs[i] - r_ch_c_z[j], (z_mm - 0.5) * 1e-3) - r_ch_r_z[j]
         if dtor < 0.0
             cell_type[i, j] = 2
             d_cool[i, j] = dtor
@@ -473,11 +510,11 @@ function solve_cowl_lip_2d(a::AerospikeSizing;
         end
     end
 
-    # Collect hot-gas boundary faces & coolant boundary faces with Cauchy axisymmetric areas!
-    # Hot face: (i, j, area_m2, d_wall_m, z_mm, r_mm)
+    # Collect hot-gas & plume boundary faces + coolant boundary faces with Cauchy axisymmetric areas!
+    # Hot face: (i, j), (area_m2, d_wall_m, z_mm, r_mm, flux_scale)
     hot_idx   = NTuple{2, Int}[]
-    hot_data  = NTuple{4, Float64}[]
-    # Cool face: (i, j, area_eff_m2, d_wall_m, T_cool, p_Pa, h_c_base)
+    hot_data  = NTuple{5, Float64}[]
+    # Cool face: (i, j), (area_eff_m2, d_wall_m, T_cool, p_Pa, h_c_base)
     cool_idx  = NTuple{2, Int}[]
     cool_data = NTuple{5, Float64}[]
 
@@ -490,7 +527,6 @@ function solve_cowl_lip_2d(a::AerospikeSizing;
         nr_g = 1.0 / sec_c
         nz_g = -sl_in_z[j] / sec_c
 
-        # Check all 4 neighbors
         for (di, dj, is_rface) in ((-1, 0, true), (1, 0, true), (0, -1, false), (0, 1, false))
             ni, nj = i + di, j + dj
             (1 <= ni <= nr && 1 <= nj <= nz) || continue
@@ -500,13 +536,19 @@ function solve_cowl_lip_2d(a::AerospikeSizing;
             zf = is_rface ? zs[j] : (z_lo_m + (j - 0.5 + 0.5 * dj) * dz)
             df = is_rface ? dz : dr
             if ct == 1
-                # Hot gas wall face
-                proj = is_rface ? abs(nr_g) : abs(nz_g)
-                area = 2π * rf * df * max(proj, 0.05)
-                push!(hot_idx, (i, j))
-                push!(hot_data, (area, dg_c, zf * 1e3, rf * 1e3))
+                z_f_mm = zf * 1e3
+                if z_f_mm >= 0.0
+                    proj = is_rface ? abs(nr_g) : abs(nz_g)
+                    area = 2π * rf * df * max(proj, 0.05)
+                    push!(hot_idx, (i, j))
+                    push!(hot_data, (area, dg_c, z_f_mm, rf * 1e3, 1.0))
+                elseif plume_frac > 0.0
+                    # Vertical cylindrical nose face at r = R_e below z = 0: plume/recirculation heating
+                    area = 2π * rf * df
+                    push!(hot_idx, (i, j))
+                    push!(hot_data, (area, dg_c, 0.0, rf * 1e3, plume_frac))
+                end
             elseif ct == 2
-                # Lip torus face (numerical gradient of teardrop SDF for exact Cauchy normal)
                 rm = rf * 1e3; zm = zf * 1e3; h_fd = 1e-3
                 gr = (_sdf_teardrop_negz_f64(rm + h_fd - r_lip_c, zm - z_lip, r_lip) -
                       _sdf_teardrop_negz_f64(rm - h_fd - r_lip_c, zm - z_lip, r_lip)) / (2 * h_fd)
@@ -518,9 +560,9 @@ function solve_cowl_lip_2d(a::AerospikeSizing;
                 push!(cool_idx, (i, j))
                 push!(cool_data, (area, dc_c, T_lip0, p_lip0, h_c_tor_base))
             elseif ct == 3
-                # Helical UP channel slot face, scaled by `f_wet_z[j]` so total area = helical wetted area
                 proj = is_rface ? abs(nr_g) : abs(nz_g)
-                area = 2π * rf * df * max(proj, 0.05) * f_wet_z[j]
+                w_side = rs[i] < r_ch_c_z[j] ? 0.80 : 0.20
+                area = 2π * rf * df * max(proj, 0.05) * (w_side * f_wet_tot_z[j])
                 zm = clamp(zf * 1e3, first(ox_zs), last(ox_zs))
                 Tc = _lin(ox_zs, ox_Tc, zm)
                 pp = _lin(ox_zs, ox_p,  zm)
@@ -529,11 +571,12 @@ function solve_cowl_lip_2d(a::AerospikeSizing;
                 push!(cool_data, (area, dc_c, Tc, pp, hc))
             end
         end
-        # Optional two-sided lip-end heating on the blunt outer face z = 0 (j == 1, r ∈ [R_e, R_e + 2 mm])
-        if outer_lip_flux_frac > 0.0 && j == 1 && (rs[i] * 1e3) <= R_e + 2.0
-            area = 2π * rs[i] * dr * outer_lip_flux_frac
+        # Bottom face of blunt lip nose (z = z_bot, j == 1): plume/recirculation heating near R_e
+        bot_frac = max(plume_frac, outer_lip_flux_frac)
+        if bot_frac > 0.0 && j == 1 && (rs[i] * 1e3) <= R_e + 4.0
+            area = 2π * rs[i] * dr
             push!(hot_idx, (i, j))
-            push!(hot_data, (area, 0.5 * dz, 0.0, rs[i] * 1e3))
+            push!(hot_data, (area, 0.5 * dz, 0.0, rs[i] * 1e3, bot_frac))
         end
     end
 
@@ -563,10 +606,11 @@ function solve_cowl_lip_2d(a::AerospikeSizing;
         end
         for k in eachindex(hot_data)
             g_k = hot_gas[k]
+            f_sc = hot_data[k][5]
             hg, Taw, _ = bartz_htc_local(p.p_c_Pa, D_t, c_star, p.mu_g, p.cp_g,
                                          p.Pr_g, p.T_c_K, p.γ_gas;
                                          area_ratio = g_k.area_ratio, M = g_k.M, T_wall_K = T_wg_f[k])
-            h_g_f[k] = hg; T_aw_f[k] = Taw
+            h_g_f[k] = hg * f_sc; T_aw_f[k] = Taw
         end
         if film_model !== :none
             for k in eachindex(cool_data)
@@ -605,7 +649,7 @@ function solve_cowl_lip_2d(a::AerospikeSizing;
         end
         @inbounds for k in eachindex(hot_data)
             i, j = hot_idx[k]
-            area, dw, _, _ = hot_data[k]
+            area, dw, _, _, _ = hot_data[k]
             g_h = area / (dw / λ[i, j] + 1.0 / h_g_f[k])
             aC[i, j]  += g_h
             rhs[i, j] += g_h * T_aw_f[k]
@@ -623,7 +667,7 @@ function solve_cowl_lip_2d(a::AerospikeSizing;
         max_dT = 0.0
         @inbounds for k in eachindex(hot_data)
             i, j = hot_idx[k]
-            _, dw, _, _ = hot_data[k]
+            _, dw, _, _, _ = hot_data[k]
             q_k   = (T_aw_f[k] - T[i, j]) / (dw / λ[i, j] + 1.0 / h_g_f[k])
             T_new = T_aw_f[k] - q_k / h_g_f[k]
             max_dT = max(max_dT, abs(T_new - T_wg_f[k]))
@@ -645,7 +689,7 @@ function solve_cowl_lip_2d(a::AerospikeSizing;
     T_tip_max = -Inf
     @inbounds for k in eachindex(hot_data)
         i, j = hot_idx[k]
-        area, dw, z_mm, r_mm = hot_data[k]
+        area, dw, z_mm, r_mm, _ = hot_data[k]
         q_k = (T_aw_f[k] - T[i, j]) / (dw / λ[i, j] + 1.0 / h_g_f[k])
         Tw  = T_aw_f[k] - q_k / h_g_f[k]
         Q_in += q_k * area
@@ -676,45 +720,68 @@ function solve_cowl_lip_2d(a::AerospikeSizing;
        Q_balance_rel = abs(Q_in - Q_out) / max(abs(Q_in), 1e-12),
        z_torus_tip_mm = z_tor_tip,
        tip_to_torus_mm = tip_to_torus_mm,
+       t_min_mm = t_min_mm,
+       σ_hoop_MPa = σ_hoop_MPa,
+       v_torus_used = v_tor_used,
        h_c_torus_base = h_c_tor_base,
        T_field = T, solid, cell_type, rs, zs)
+end
+
+# Elastic hot-wall bending thermal stress σ_th = E α q'' t_hot / (2 (1 - ν) λ) [MPa]
+# compared against an order-of-magnitude CuCrZr hot 0.2% yield strength curve σ_y(T)
+# (indicative values only — to be sourced against a qualified hot CuCrZr material datasheet
+# before mechanical qualification: ~290 MPa at 300 K → ~125 MPa at 800 K → ~85 MPa at 873 K).
+function _hot_wall_thermal_stress(q_MW_m2::Real, t_hot_mm::Real, T_hot_K::Real;
+                                  E_GPa::Real = 110.0, α_per_K::Real = 18.5e-6,
+                                  ν::Real = 0.34, λ_W_mK::Real = 320.0)
+    σ_th_MPa = (Float64(E_GPa) * 1e3) * Float64(α_per_K) * (Float64(q_MW_m2) * 1e6) *
+               (Float64(t_hot_mm) * 1e-3) / (2.0 * (1.0 - Float64(ν)) * Float64(λ_W_mK))
+    Ts  = (300.0, 500.0, 600.0, 700.0, 773.0, 823.0, 873.0, 950.0)
+    sys = (290.0, 250.0, 220.0, 175.0, 140.0, 110.0,  85.0,  55.0)
+    Tc  = clamp(Float64(T_hot_K), first(Ts), last(Ts))
+    σ_y_hot_MPa = _lin(collect(Ts), collect(sys), Tc)
+    (; σ_th_MPa, σ_y_hot_MPa, ratio_to_yield = σ_th_MPa / σ_y_hot_MPa,
+       plastic_lcf_regime = σ_th_MPa > σ_y_hot_MPa)
 end
 
 """
     audit_aerospike_thermal_2d(a::AerospikeSizing; verbose=true) → NamedTuple
 
-Diagnostic thermal audit of an existing `AerospikeSizing` (without redesigning it),
-isolating:
-1. Supercritical film property variation (`:cook`, `:fixed_n` `n=0.4`, `:jackson2002`)
-   bracketed between smooth-tube Gnielinski (`rough_htc=false`) and Norris (1971)
-   rough-wall enhancement (`rough_htc=true`, `ε = 15 µm`, empirical upper bound)
-2. 2D inter-channel cross-section conduction (rib fin effect vs 1D `η_f = 1`) at both
-   nominal `t_hot = 1.00 mm` and the as-built 3D voxel offset `t_hot + 0.35 = 1.35 mm`
-3. 2D axisymmetric conduction at the sonic cowl lip (`z ∈ [0, 16 mm]`) including
-   the actual `-Z` teardrop lip distribution torus (`z_lip = 5.5 mm`, apex `3.03 mm`,
-   `10.84 mm` from the `71.3°` Angelino sonic lip tip).
+Full 1D + 2D thermal & hot-wall thermal-stress audit of an `AerospikeSizing` at exact
+`spec.t_hot_mm`:
+1. Supercritical film property variation (`:none`, `:cook`, `:fixed_n` `n=0.4`, `:jackson2002`)
+   bracketed explicitly between Norris (1971) LPBF roughness (`rough_htc=true`) and
+   smooth-tube Gnielinski (`rough_htc=false`).
+2. 2D inter-channel cross-section conduction swept across ~17 stations along every branch
+   (15 evenly spaced stations plus endpoints and 1D peak, locating the 2D maximum at exact
+   `spec.t_hot_mm`) for **both** Norris-rough and smooth-tube `JH (n = 0.4)`.
+3. 2D axisymmetric conduction at the blunt cooled sonic cowl lip (`_aerospike_lip_geom`)
+   at the worst swirled torus velocity `v_min` with `25 %` external plume/recirculation
+   heating (unmeasured hypothesis; high sensitivity to plume fraction and torus `h_c` —
+   margin is not demonstrated).
+4. Order-of-magnitude hot-wall elastic thermal stress `σ_th = E α q'' t_hot / (2 (1 - ν) λ)`
+   compared to an indicative hot CuCrZr yield curve `σ_y(T)` (to be sourced; flags
+   elasto-plastic LCF regime).
 """
 function audit_aerospike_thermal_2d(a::AerospikeSizing; verbose::Bool = true)
     p = a.spec
     c_star = p.p_c_Pa * a.A_throat_mm2 * 1e-6 / a.m_dot_tot_kg_s
     D_t    = 2.0 * a.throat_gap_mm * 1e-3
 
-    # 1. Full 1D station march: smooth vs Norris-rough bracket under all film variants
-    c_base        = a.cooling
+    # 1. Full 1D station march: Norris-rough .. smooth bracket under all film variants
+    c_base        = aerospike_cooling(a, p, c_star; film_model = :none,        rough_htc = false)
     c_cook        = aerospike_cooling(a, p, c_star; film_model = :cook,        rough_htc = false)
-    c_jh_fix      = aerospike_cooling(a, p, c_star; film_model = :fixed_n,     rough_htc = false)
+    c_jh_fix      = a.cooling_smooth
     c_jh2002      = aerospike_cooling(a, p, c_star; film_model = :jackson2002, rough_htc = false)
     c_base_rough  = aerospike_cooling(a, p, c_star; film_model = :none,        rough_htc = true)
     c_cook_rough  = aerospike_cooling(a, p, c_star; film_model = :cook,        rough_htc = true)
-    c_jh_rough    = aerospike_cooling(a, p, c_star; film_model = :fixed_n,     rough_htc = true)
+    c_jh_rough    = a.cooling
 
-    # 2. 2D inter-channel cross-section audit at peak station:
-    #    both nominal `t_hot` (1.00 mm) and as-built 3D geometry `t_hot + 0.35` (1.35 mm)!
-    t_hot_asbuilt = p.t_hot_mm + 0.35
-    function audit_branch_2d(loop_base, loop_jh, fluid::Symbol, r_ch_fn, β_fn, n_ch::Int, on_spike::Bool)
+    # 2. 2D inter-channel cross-section audit swept along each branch (exact spec.t_hot_mm, rough + smooth!)
+    function audit_branch_2d(loop_base, loop_jh_r, loop_jh_s, fluid::Symbol, r_ch_fn, β_fn, n_ch::Int, on_spike::Bool)
         spike_mach = _aerospike_spike_mach(a, p)
         area_fn    = _aerospike_subsonic_area(a, on_spike)
-        function at_station(st, fm::Symbol, t_hot_mm::Float64)
+        function at_station(st, fm::Symbol; nx::Int = 48, ny::Int = 80)
             z = st.z_mm
             r_w = on_spike ? _aerospike_spike_r(a, z) : _aerospike_cowl_in_r(a, z)
             r_ch = r_ch_fn(z)
@@ -729,53 +796,73 @@ function audit_aerospike_thermal_2d(a::AerospikeSizing; verbose::Bool = true)
             end
             hc0 = st.h_c / get(st, :jh_factor, 1.0)
             solve_channel_wall_2d(w_eff_m = w_eff, r_ch_m = r_ch * 1e-3,
-                                  t_hot_m = t_hot_mm * 1e-3, t_cold_m = p.t_cold_mm * 1e-3,
+                                  t_hot_m = p.t_hot_mm * 1e-3, t_cold_m = p.t_cold_mm * 1e-3,
                                   λ_wall = p.λ_wall_W_mK, h_g = st.h_g, T_aw_K = st.T_aw_K,
                                   h_c = hc0, T_cool_K = st.T_cool_K,
                                   fluid = fluid, p_Pa = st.p_Pa,
-                                  film_model = fm, bartz_fn = bfn)
+                                  film_model = fm, bartz_fn = bfn, nx = nx, ny = ny)
         end
-        st_b  = loop_base.profile[argmax([s.T_wall_hot_K for s in loop_base.profile])]
-        st_jh = loop_jh.profile[argmax([s.T_wall_hot_K for s in loop_jh.profile])]
-        r2d_b_nom = at_station(st_b,  :none,    p.t_hot_mm)
-        r2d_b_asb = at_station(st_b,  :none,    t_hot_asbuilt)
-        r2d_jh_nom = at_station(st_jh, :fixed_n, p.t_hot_mm)
-        r2d_jh_asb = at_station(st_jh, :fixed_n, t_hot_asbuilt)
+        # Sweep stations along the branch (coarse 24×40) to locate true 2D peak, then refine 48×80
+        function sweep_peak_2d(loop, fm::Symbol)
+            prof = loop.profile
+            n_p  = length(prof)
+            i_1d = argmax([s.T_wall_hot_K for s in prof])
+            idxs = unique(sort(vcat([1, i_1d, n_p], round.(Int, range(1, n_p; length = 15)))))
+            best_i = i_1d; best_T = -Inf
+            for idx in idxs
+                r = at_station(prof[idx], fm; nx = 24, ny = 40)
+                if r.T_wall_hot_max_K > best_T
+                    best_T = r.T_wall_hot_max_K; best_i = idx
+                end
+            end
+            st_pk = prof[best_i]
+            (st_pk, at_station(st_pk, fm; nx = 48, ny = 80))
+        end
+        st_b,  r2d_b  = sweep_peak_2d(loop_base, :none)
+        st_jr, r2d_jr = sweep_peak_2d(loop_jh_r, :fixed_n)
+        st_js, r2d_js = sweep_peak_2d(loop_jh_s, :fixed_n)
+        stress_r = _hot_wall_thermal_stress(r2d_jr.q_hot_max_MW_m2, p.t_hot_mm, r2d_jr.T_wall_hot_max_K;
+                                            λ_W_mK = p.λ_wall_W_mK)
+        # Also evaluate elastic thermal stress at the peak heat-flux station (e.g. sonic throat)
+        st_qmax = loop_jh_r.profile[argmax([s.q_MW_m2 for s in loop_jh_r.profile])]
+        stress_qmax = _hot_wall_thermal_stress(st_qmax.q_MW_m2, p.t_hot_mm, st_qmax.T_wall_hot_K;
+                                               λ_W_mK = p.λ_wall_W_mK)
         (; z_base_mm = st_b.z_mm, T_1d_smooth_base_K = st_b.T_wall_hot_K,
-           T_1d_local_base_K = r2d_b_nom.T_1d_hot_K,
-           T_2d_base_K = r2d_b_nom.T_wall_hot_max_K,
-           dT_2d_base_K = r2d_b_nom.dT_2d_vs_1d_K,
-           T_2d_asbuilt_base_K = r2d_b_asb.T_wall_hot_max_K,
-           dT_asbuilt_base_K = r2d_b_asb.T_wall_hot_max_K - r2d_b_nom.T_wall_hot_max_K,
-           z_jh_mm = st_jh.z_mm, T_1d_smooth_jh_K = st_jh.T_wall_hot_K,
-           T_1d_local_jh_K = r2d_jh_nom.T_1d_hot_K,
-           T_2d_jh_K = r2d_jh_nom.T_wall_hot_max_K,
-           dT_2d_jh_K = r2d_jh_nom.dT_2d_vs_1d_K,
-           T_2d_asbuilt_jh_K = r2d_jh_asb.T_wall_hot_max_K,
-           jh_factor_at_pk = st_jh.jh_factor,
-           res_base = r2d_b_nom, res_asbuilt = r2d_b_asb, res_jh = r2d_jh_nom)
+           T_1d_local_base_K = r2d_b.T_1d_hot_K,
+           T_2d_base_K = r2d_b.T_wall_hot_max_K,
+           dT_2d_base_K = r2d_b.dT_2d_vs_1d_K,
+           z_jh_rough_mm = st_jr.z_mm, T_1d_jh_rough_K = st_jr.T_wall_hot_K,
+           T_2d_jh_rough_K = r2d_jr.T_wall_hot_max_K,
+           dT_2d_jh_rough_K = r2d_jr.dT_2d_vs_1d_K,
+           z_jh_smooth_mm = st_js.z_mm, T_1d_jh_smooth_K = st_js.T_wall_hot_K,
+           T_2d_jh_smooth_K = r2d_js.T_wall_hot_max_K,
+           dT_2d_jh_smooth_K = r2d_js.dT_2d_vs_1d_K,
+           jh_factor_rough = st_jr.jh_factor, jh_factor_smooth = st_js.jh_factor,
+           thermal_stress = stress_r, thermal_stress_qmax = stress_qmax,
+           z_qmax_mm = st_qmax.z_mm, q_max_MW_m2 = st_qmax.q_MW_m2,
+           res_base = r2d_b, res_jh_rough = r2d_jr, res_jh_smooth = r2d_js)
     end
 
-    rib_up   = audit_branch_2d(c_base.fuel_up,   c_jh_fix.fuel_up,   :ch4,
+    rib_up   = audit_branch_2d(c_base.fuel_up,   c_jh_rough.fuel_up,   c_jh_fix.fuel_up,   :ch4,
                                z -> _aerospike_spike_ch_r(a, p, z),
                                z -> _aerospike_spike_helix_deg(a, p, z), p.n_channels, true)
-    rib_dn   = audit_branch_2d(c_base.fuel_down, c_jh_fix.fuel_down, :ch4,
+    rib_dn   = audit_branch_2d(c_base.fuel_down, c_jh_rough.fuel_down, c_jh_fix.fuel_down, :ch4,
                                z -> _aerospike_lower_ch_r(a, p, z),
                                z -> _aerospike_lower_helix_deg(a, p, z), p.n_lower_channels, true)
-    rib_cowl = audit_branch_2d(c_base.ox,        c_jh_fix.ox,        :o2,
+    rib_cowl = audit_branch_2d(c_base.ox,        c_jh_rough.ox,        c_jh_fix.ox,        :o2,
                                z -> _aerospike_cowl_ch_r(p, z),
                                z -> _aerospike_cowl_helix_deg(p, z), p.n_cowl_channels, false)
 
-    # 3. 2D axisymmetric cowl lip audit: baseline, +JH(fixed_n), +JH+λ(T), +outer face, +near-tip torus
-    lip_base   = solve_cowl_lip_2d(a; film_model = :none)
-    lip_jh     = solve_cowl_lip_2d(a; film_model = :fixed_n)
-    lip_jh_lam = solve_cowl_lip_2d(a; film_model = :fixed_n, λ_fn = _cucrzr_lambda_conservative)
-    lip_2side  = solve_cowl_lip_2d(a; film_model = :fixed_n, outer_lip_flux_frac = 0.25)
-    lip_near   = solve_cowl_lip_2d(a; z_lip_ring_mm = 2.0, r_lip_ring_mm = 1.2,
-                                   r_lip_center_mm = a.R_e_mm + 4.5, film_model = :fixed_n)
+    # 3. 2D axisymmetric blunt cooled cowl lip audit at worst swirled velocity v_min
+    lip_rough       = solve_cowl_lip_2d(a; film_model = :fixed_n, rough_htc = true,  torus_v_mode = :min, plume_frac = 0.25)
+    lip_rough_lam   = solve_cowl_lip_2d(a; film_model = :fixed_n, rough_htc = true,  torus_v_mode = :min, plume_frac = 0.25, λ_fn = _cucrzr_lambda_conservative)
+    lip_smooth      = solve_cowl_lip_2d(a; film_model = :fixed_n, rough_htc = false, torus_v_mode = :min, plume_frac = 0.25)
+    lip_stagnant    = solve_cowl_lip_2d(a; film_model = :fixed_n, rough_htc = true,  torus_v_mode = :stagnant, plume_frac = 0.25)
+    lip_stress      = _hot_wall_thermal_stress(lip_rough.q_max_MW_m2, p.t_hot_mm, lip_rough.T_wall_hot_max_K;
+                                               λ_W_mK = p.λ_wall_W_mK)
 
     if verbose
-        println("\n=== Aerospike Thermal 2D & Supercritical Film Audit (diagnostic, no redesign) ===")
+        println("\n=== Aerospike Thermal 2D & Supercritical Film Audit (t_hot=$(p.t_hot_mm) mm, Pc=$(round(p.p_c_Pa/1e5, digits=1)) bar, sans film) ===")
         println("  1. 1D march — rough(Norris) .. smooth bracket (Gnielinski×Dean vs supercritical film):")
         for (lbl, br, b, ckr, ck, jfr, jf, j2) in (
                 ("CH4 spike UP", c_base_rough.fuel_up,   c_base.fuel_up,   c_cook_rough.fuel_up,   c_cook.fuel_up,   c_jh_rough.fuel_up,   c_jh_fix.fuel_up,   c_jh2002.fuel_up),
@@ -787,29 +874,33 @@ function audit_aerospike_thermal_2d(a::AerospikeSizing; verbose::Bool = true)
                     jfr.T_wall_hot_max_K, jf.T_wall_hot_max_K, jfr.film_clamped_stations, jf.film_clamped_stations,
                     j2.T_wall_hot_max_K, j2.film_clamped_stations)
         end
-        println("  2. 2D inter-channel cross-section (nominal t_hot=1.00 mm vs as-built 1.35 mm):")
+        println("  2. 2D inter-channel cross-section (~17-station sweep @ exact t_hot=$(p.t_hot_mm) mm, Norris-rough .. smooth):")
         for (lbl, rb) in (("CH4 spike UP", rib_up), ("CH4 spike DN", rib_dn), ("O2  cowl    ", rib_cowl))
-            @printf("     %-12s : base 1D_loc=%5.1f -> 2D(1.00)=%5.1f (%+4.1f) -> 2D(1.35)=%5.1f K | +JH(0.4) 2D(1.00)=%6.1f -> 2D(1.35)=%6.1f K\n",
-                    lbl, rb.T_1d_local_base_K, rb.T_2d_base_K, rb.dT_2d_base_K, rb.T_2d_asbuilt_base_K,
-                    rb.T_2d_jh_K, rb.T_2d_asbuilt_jh_K)
+            ts = rb.thermal_stress_qmax
+            @printf("     %-12s : JH(0.4) 2D rough=%5.1f K @ z=%5.1f mm (%+4.1f vs 1D) .. smooth=%6.1f K @ z=%5.1f mm | σ_th@qmax=%.0f MPa (z=%.1f) vs σ_y≈%.0f MPa (%s)\n",
+                    lbl, rb.T_2d_jh_rough_K, rb.z_jh_rough_mm, rb.dT_2d_jh_rough_K,
+                    rb.T_2d_jh_smooth_K, rb.z_jh_smooth_mm,
+                    ts.σ_th_MPa, rb.z_qmax_mm, ts.σ_y_hot_MPa, ts.plastic_lcf_regime ? "LCF plastic" : "elastic")
         end
-        println("  3. 2D axisymmetric sonic cowl lip (current torus: z=5.5 mm, tip distance=$(round(lip_base.tip_to_torus_mm, digits=2)) mm):")
-        @printf("     Base (Gnielinski, λ=320)       : T_tip=%6.1f K  (T_wc_max=%6.1f K, bal=%.1e)\n",
-                lip_base.T_lip_tip_K, lip_base.T_wall_cold_max_K, lip_base.Q_balance_rel)
-        @printf("     + JH(n=0.4), λ=320             : T_tip=%6.1f K  (T_wc_max=%6.1f K, bal=%.1e)\n",
-                lip_jh.T_lip_tip_K, lip_jh.T_wall_cold_max_K, lip_jh.Q_balance_rel)
-        @printf("     + JH(n=0.4) + λ(T) CuCrZr      : T_tip=%6.1f K  (T_wc_max=%6.1f K, bal=%.1e)\n",
-                lip_jh_lam.T_lip_tip_K, lip_jh_lam.T_wall_cold_max_K, lip_jh_lam.Q_balance_rel)
-        @printf("     + JH(n=0.4) + 25%% outer lip    : T_tip=%6.1f K  (T_wc_max=%6.1f K, bal=%.1e)\n",
-                lip_2side.T_lip_tip_K, lip_2side.T_wall_cold_max_K, lip_2side.Q_balance_rel)
-        @printf("     Sensitivity near-tip torus     : T_tip=%6.1f K  (dist=%.2f mm, T_wc_max=%6.1f K)\n",
-                lip_near.T_lip_tip_K, lip_near.tip_to_torus_mm, lip_near.T_wall_cold_max_K)
+        ls = a.cooling.lip_swirl
+        @printf("  3. 2D blunt cooled sonic cowl lip (t_min=%.2f mm, σ_hoop=%.1f MPa, v_torus=%.1f..%.1f m/s, 25%% plume):\n",
+                lip_rough.t_min_mm, lip_rough.σ_hoop_MPa, ls.v_min_m_s, ls.v_max_m_s)
+        @printf("     JH(0.4) rough  @ v_min (λ=320) : T_max=%6.1f K  (T_tip=%6.1f K @ z=%.1f mm, T_wc=%5.1f K, bal=%.1e)\n",
+                lip_rough.T_wall_hot_max_K, lip_rough.T_lip_tip_K, lip_rough.z_peak_mm, lip_rough.T_wall_cold_max_K, lip_rough.Q_balance_rel)
+        @printf("     JH(0.4) rough  @ v_min + λ(T)  : T_max=%6.1f K  (T_tip=%6.1f K @ z=%.1f mm, T_wc=%5.1f K, bal=%.1e)\n",
+                lip_rough_lam.T_wall_hot_max_K, lip_rough_lam.T_lip_tip_K, lip_rough_lam.z_peak_mm, lip_rough_lam.T_wall_cold_max_K, lip_rough_lam.Q_balance_rel)
+        @printf("     JH(0.4) smooth @ v_min (λ=320) : T_max=%6.1f K  (T_tip=%6.1f K @ z=%.1f mm, T_wc=%5.1f K, bal=%.1e)\n",
+                lip_smooth.T_wall_hot_max_K, lip_smooth.T_lip_tip_K, lip_smooth.z_peak_mm, lip_smooth.T_wall_cold_max_K, lip_smooth.Q_balance_rel)
+        @printf("     Control: stagnant torus (0.5 m/s): T_tip=%6.1f K  (proves tangential swirl is essential)\n",
+                lip_stagnant.T_lip_tip_K)
+        @printf("     Hot-wall lip σ_th=%.0f MPa vs CuCrZr σ_y(T)≈%.0f MPa (%s; GRCop-42 if high-cycle LCF required)\n",
+                lip_stress.σ_th_MPa, lip_stress.σ_y_hot_MPa, lip_stress.plastic_lcf_regime ? "LCF plastic" : "elastic")
     end
 
     (; cooling_base = c_base, cooling_cook = c_cook, cooling_jh_fixed = c_jh_fix, cooling_jh2002 = c_jh2002,
        cooling_base_rough = c_base_rough, cooling_cook_rough = c_cook_rough, cooling_jh_rough = c_jh_rough,
        rib_up, rib_dn, rib_cowl,
-       lip_base, lip_jh, lip_jh_lam, lip_2side, lip_near)
+       lip_rough, lip_rough_lam, lip_smooth, lip_stagnant, lip_stress)
 end
 
 """

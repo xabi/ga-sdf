@@ -5,19 +5,33 @@ using GaSdf
     spec   = AerospikeSpec()
     sizing = size_aerospike_engine(spec; verbose = true)
 
-    # 1. Angelino Prandtl-Meyer propulsion & supercritical variable-pitch helical cooling sizing
+    # 1. Angelino Prandtl-Meyer propulsion & supercritical variable-pitch helical cooling sizing (20 bar, sans film)
+    @test spec.p_c_Pa == 2.0e6
+    @test spec.t_hot_mm == 1.35
+    @test spec.dp_regen_max_Pa == 3.5e6
     @test sizing.feasible
     @test sizing.cooling.fuel.status === :ok
     @test sizing.cooling.ox.status   === :ok
     @test sizing.M_exit > 3.0
-    @test sizing.Isp_s  > 320.0
+    @test sizing.Isp_s  > 325.0
+    @test 260.0 < sizing.Isp_sl_s < 275.0
+    # Lower chamber pressure (20 bar vs 30 bar) trades sea-level adapted Isp for lower heat flux
+    s30 = size_aerospike_engine(AerospikeSpec(p_c_Pa = 3.0e6); verbose = false)
+    @test sizing.Isp_sl_s < s30.Isp_sl_s - 10.0
     @test sizing.r_base_mm < sizing.r_throat_in_mm < sizing.R_e_mm
     @test sizing.z_tip_mm < 0.0 < sizing.z_throat_in_mm < sizing.z_face_mm < sizing.z_top_mm
     @test sizing.T_wall_hot_K    <= spec.T_wall_max_K
     @test sizing.T_wall_cowl_K   <= spec.T_wall_max_K
+    # Smooth-tube JH(0.4) upper bound exceeds 900 K and must remain explicitly visible
+    @test sizing.cooling_smooth.fuel.T_wall_hot_max_K > spec.T_wall_max_K
+    @test sizing.cooling_smooth.ox.T_wall_hot_max_K   > spec.T_wall_max_K
     @test sizing.dp_regen_Pa     <= spec.dp_regen_max_Pa
     @test sizing.dp_lox_regen_Pa <= spec.dp_regen_max_Pa
     @test isapprox(sizing.m_dot_ox_kg_s / sizing.m_dot_fuel_kg_s, spec.OF_ratio; rtol = 1e-6)
+    # Tangential swirled lip torus: strictly non-stagnant around the entire 360° ring
+    ls = sizing.cooling.lip_swirl
+    @test ls.v_min_m_s > 10.0 && ls.v_max_m_s > ls.v_min_m_s
+    @test ls.m_min_kg_s > 0.05 && all(>(0.0), ls.m_profile_kg_s)
 
     # Cooling march: the narrow flux peak at the sonic throat must be resolved, and the
     # subsonic area seen by the spike must join the sonic line continuously.
@@ -29,11 +43,11 @@ using GaSdf
     @test isapprox(fine.fuel.dp_Pa, sizing.dp_regen_Pa; rtol = 0.01)
     @test isapprox(GaSdf._aerospike_subsonic_area(sizing, true)(sizing.z_throat_in_mm), 1.0; atol = 0.02)
     p_crit_O2 = 5.043e6
-    @test sizing.cooling.ox.p_out_Pa > 1.1 * p_crit_O2       # stays clear of the critical point
+    @test sizing.cooling.ox.p_out_Pa > 1.15 * p_crit_O2      # stays clear of the critical point
 
     # Injector sized on the hot gases leaving both jackets, not on cold liquids
     ox, ch4 = sizing.ox_injection, sizing.fuel_injection
-    @test 60.0 < ox.ρ < 150.0 && 10.0 < ch4.ρ < 25.0
+    @test 40.0 < ox.ρ < 100.0 && 6.0 < ch4.ρ < 20.0
     @test ox.T_K < sizing.cooling.ox.T_out_K - 10.0           # throttling cools the oxygen
     @test cryo_props(:o2, spec.p_c_Pa + sizing.dp_ox_Pa, ox.T_K).h ≈
           cryo_props(:o2, sizing.cooling.ox.p_out_Pa, sizing.cooling.ox.T_out_K).h rtol = 1e-4
@@ -50,8 +64,8 @@ using GaSdf
     @test ot.active  && ot.single_phase  && ot.choked
     @test fut.active && fut.single_phase && fut.choked
     @test fdt.active && fdt.single_phase && fdt.choked
-    @test 0.80 < sizing.r_ox_trim_mm      < spec.r_ch_cowl_mm
-    @test 0.60 < sizing.r_fuel_up_trim_mm < spec.r_ch_base_mm
+    @test 0.75 < sizing.r_ox_trim_mm      < spec.r_ch_cowl_mm
+    @test 0.55 < sizing.r_fuel_up_trim_mm < spec.r_ch_base_mm
     @test 0.90 < sizing.r_fuel_dn_trim_mm < 1.9
     @test spec.n_cowl_channels * spec.Cd_trim * π * (sizing.r_ox_trim_mm * 1e-3)^2      * ot.G  ≈
           sizing.m_dot_ox_kg_s rtol = 1e-6
@@ -60,8 +74,8 @@ using GaSdf
     @test 6                    * spec.Cd_trim * π * (sizing.r_fuel_dn_trim_mm * 1e-3)^2 * fdt.G ≈
           sizing.m_dot_fuel_kg_s * sizing.cooling.fuel_split_dn rtol = 1e-6
     # A wider printed gap must lower the fuel pressure drop
-    wide = size_aerospike_engine(AerospikeSpec(gap_min_mm = 1.2); verbose = false)
-    @test wide.gap_fuel_mm == 1.2 && wide.dp_fuel_inj_Pa < 0.5 * sizing.dp_fuel_inj_Pa
+    wide = size_aerospike_engine(AerospikeSpec(gap_min_mm = 1.6); verbose = false)
+    @test wide.gap_fuel_mm == 1.6 && wide.dp_fuel_inj_Pa < 0.5 * sizing.dp_fuel_inj_Pa
     # Oxygen leaving the jacket too cold would condense in the throttle: no crash, infeasible
     cold = (status = :ok, p_out_Pa = 7.5e6, T_out_K = 150.0)
     @test !GaSdf._injector_supply(:o2, cold, spec.fluid_ox, spec.p_c_Pa, sizing.dp_ox_Pa).single_phase
@@ -74,6 +88,7 @@ using GaSdf
     @test length(model.lower_ch_centers)     == spec.n_lower_channels
     @test length(model.return_riser_centers) == 6
     @test length(model.cowl_ch_centers)      == spec.n_cowl_channels
+    @test length(model.lip_jet_centers)      == spec.n_cowl_downcomers
     @test length(model.ox_trim_centers)      == spec.n_cowl_channels
     @test length(model.fuel_up_trim_centers) == spec.n_channels
     @test length(model.fuel_dn_trim_centers) == 6
@@ -91,6 +106,7 @@ using GaSdf
     @test verif.return_risers_open   == 6
     @test verif.ox_cowl_loop_to_plenum
     @test verif.cowl_channels_open == spec.n_cowl_channels
+    @test verif.lip_jets_open      == spec.n_cowl_downcomers
     @test verif.ox_trim_open       == spec.n_cowl_channels
     @test verif.fuel_up_trim_open  == spec.n_channels
     @test verif.fuel_dn_trim_open  == 6
@@ -111,9 +127,14 @@ using GaSdf
     @test verif.no_bbox_clipping
 
     # 4. Native LPBF DFM verification (manifold-down, spike-tip-up: build_dir = -Z)
+    # 20 bar Ø_flange ≈ 267 mm (X ≈ 275.4 mm) exceeds EOS M290 (250 mm); SLM 280 is borderline
+    # (2.3 mm/side, no practical margin) → recommended machines: Velo3D Sapphire / EOS M400
     dfm = analyze_overhang(model.solid; build_dir = Vec3(0f0, 0f0, -1f0), max_pct = 2.0, verbose = true)
     @test dfm.overhang_pct < 2.0
     @test dfm.severe_pct   < 1.0
     @test dfm.passes
-    @test check_build_volume(dfm; machine = :eos_m290).fits
+    @test !check_build_volume(dfm; machine = :eos_m290).fits
+    @test check_build_volume(dfm; machine = :slm_280).fits
+    @test check_build_volume(dfm; machine = :velo3d_sapphire).fits
+    @test check_build_volume(dfm; machine = :eos_m400).fits
 end

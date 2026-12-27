@@ -67,6 +67,113 @@ end
     spec.cowl_helix_chamber_deg + (spec.cowl_helix_lip_deg - spec.cowl_helix_chamber_deg) * w
 end
 
+# Shared blunt cooled cowl-lip geometry used 1-to-1 by `aerospike_cooling`,
+# `build_aerospike_engine`, and `solve_cowl_lip_2d`.
+function _aerospike_lip_geom(g, spec)
+    R_e       = g.R_e_mm
+    r_lip_c   = R_e + 2.8
+    z_lip     = -2.0
+    r_tor     = 1.25
+    z_bot     = -5.5
+    r_jet     = spec.r_cowl_lip_jet_mm
+    α_tan_deg = 25.0   # horizontal entry angle from torus tangent (cos 25° = 0.906)
+    z_apex    = z_lip - r_tor / cos(deg2rad(48.0))
+    (; r_lip_c, z_lip, r_tor, z_bot, r_jet, α_tan_deg, z_apex)
+end
+
+"""
+    _aerospike_lip_torus_swirl(g, spec, p_in, T_in) → NamedTuple
+
+Periodic azimuthal momentum & mass balance around the 360° cowl-lip distribution torus
+fed by `spec.n_cowl_downcomers` identical horizontal tangential `-Z` teardrop ejector
+nozzles (`r_jet = spec.r_cowl_lip_jet_mm`, entering at `25°` from tangent) and feeding
+`spec.n_cowl_channels` helical UP channels uniformly around the ring.
+
+Solves for the minimum circulating velocity `v_min` (worst point just upstream of each
+tangential jet) so there is zero stagnation zone, and computes the ejector drop `dp_jet_Pa`
+and rough/smooth convection coefficients at both `v_min` and `v_avg`.
+"""
+function _aerospike_lip_torus_swirl(g, spec, p_in::Real, T_in::Real)
+    lg    = _aerospike_lip_geom(g, spec)
+    pr    = cryo_props(:o2, p_in, T_in)
+    R_tor = lg.r_lip_c * 1e-3
+    r_tor = lg.r_tor * 1e-3
+    D_tor = 2.0 * r_tor
+    A_tor = π * r_tor^2
+    n_dn  = spec.n_cowl_downcomers
+    L_sec = 2π * R_tor / n_dn
+    m_in  = g.m_dot_ox_kg_s / n_dn
+    ε     = spec.roughness_um * 1e-6
+
+    # Teardrop cross-section area ≈ 1.10 × π r_jet² (circle + 48° V-roof cap)
+    A_jet   = 1.10 * π * (lg.r_jet * 1e-3)^2
+    v_jet   = m_in / (pr.ρ * A_jet)
+    dp_jet  = 0.5 * pr.ρ * v_jet^2 * 1.25   # jet dynamic head + 0.25 contraction/entry loss
+    mom_in  = m_in * v_jet * cosd(lg.α_tan_deg)
+
+    function residual(m_min::Float64)
+        out_m = 0.0; drag = 0.0; ds = L_sec / 20
+        for i in 1:20
+            u  = (i - 0.5) / 20
+            ms = m_min + (1.0 - u) * m_in
+            vs = ms / (pr.ρ * A_tor)
+            Re = reynolds(pr.ρ, vs, D_tor, pr.μ)
+            f  = colebrook_friction(Re, ε / D_tor)
+            out_m += (m_in / L_sec) * vs * ds
+            drag  += (f / 8.0) * pr.ρ * vs^2 * (π * D_tor) * ds
+        end
+        mom_in - (out_m + drag)
+    end
+    m_min = 0.0
+    if residual(0.0) > 0.0
+        lo, hi = 0.0, 10.0 * m_in
+        for _ in 1:50
+            mid = 0.5 * (lo + hi)
+            residual(mid) > 0.0 ? (lo = mid) : (hi = mid)
+        end
+        m_min = 0.5 * (lo + hi)
+    end
+    v_min = m_min / (pr.ρ * A_tor)
+    v_max = (m_min + m_in) / (pr.ρ * A_tor)
+    v_avg = 0.5 * (v_min + v_max)
+    κ_tor = curvature_ratio(D_tor, 2.0 * R_tor)
+    function hc_at(v::Float64)
+        Re = reynolds(pr.ρ, max(v, 0.1), D_tor, pr.μ)
+        h_s = gnielinski(Re, pr.Pr, pr.k, D_tor) * coil_nusselt_factor(κ_tor)
+        r_enh = norris_roughness_factor(colebrook_friction(Re, ε / D_tor),
+                                        colebrook_friction(Re, 0.0), pr.Pr)
+        (rough = h_s * r_enh, smooth = h_s)
+    end
+    h_min = hc_at(v_min)
+    h_avg = hc_at(v_avg)
+    # Azimuthal profiles across one periodic sector [0°, 360°/n_dn] (repeated n_dn times around 360°)
+    n_prof = 21
+    sector_deg = 360.0 / n_dn
+    θ_deg             = Vector{Float64}(undef, n_prof)
+    m_profile_kg_s    = Vector{Float64}(undef, n_prof)
+    v_profile_m_s     = Vector{Float64}(undef, n_prof)
+    hc_rough_profile  = Vector{Float64}(undef, n_prof)
+    hc_smooth_profile = Vector{Float64}(undef, n_prof)
+    for k in 1:n_prof
+        u = (k - 1) / (n_prof - 1)
+        θ_deg[k]          = u * sector_deg
+        ms                = m_min + (1.0 - u) * m_in
+        vs                = ms / (pr.ρ * A_tor)
+        hk                = hc_at(vs)
+        m_profile_kg_s[k]    = ms
+        v_profile_m_s[k]     = vs
+        hc_rough_profile[k]  = hk.rough
+        hc_smooth_profile[k] = hk.smooth
+    end
+    (; v_jet_m_s = v_jet, dp_jet_Pa = dp_jet,
+       v_min_m_s = v_min, v_avg_m_s = v_avg, v_max_m_s = v_max,
+       m_min_kg_s = m_min, m_max_kg_s = m_min + m_in,
+       h_c_min_rough = h_min.rough, h_c_min_smooth = h_min.smooth,
+       h_c_avg_rough = h_avg.rough, h_c_avg_smooth = h_avg.smooth,
+       sector_deg, θ_deg, m_profile_kg_s, v_profile_m_s,
+       hc_rough_profile, hc_smooth_profile)
+end
+
 # Mach number along the Angelino spike surface (supersonic, z ≤ z_throat_in).
 function _aerospike_spike_mach(g, spec)
     ν_e = deg2rad(g.ν_exit_deg)
@@ -306,7 +413,7 @@ Returns `fuel` (merged spike envelope), `fuel_up`, `fuel_down`, `fuel_split_dn`,
 and total heat loads `Q_fuel_W`, `Q_fuel_up_W`, `Q_fuel_down_W`, `Q_ox_W`.
 """
 function aerospike_cooling(g, spec, c_star; n_stations::Int = 960,
-                           film_model::Symbol = :none, rough_htc::Bool = false)
+                           film_model::Symbol = :fixed_n, rough_htc::Bool = true)
     D_t = 2.0 * g.throat_gap_mm * 1e-3
     spike_mach = _aerospike_spike_mach(g, spec)
     area_sp, area_cw = _aerospike_subsonic_area(g, true), _aerospike_subsonic_area(g, false)
@@ -370,9 +477,9 @@ function aerospike_cooling(g, spec, c_star; n_stations::Int = 960,
         (fu, fl, dp_ret)
     end
 
-    # Kirchhoff hydraulic balance: bisect f_dn ∈ [0.15, 0.42] so ΔP_dn + ΔP_ret == ΔP_up
-    lo, hi = 0.15, 0.42
-    for _ in 1:18
+    # Kirchhoff hydraulic balance: bisect f_dn ∈ [0.05, 0.65] so ΔP_dn + ΔP_ret == ΔP_up
+    lo, hi = 0.05, 0.65
+    for _ in 1:22
         mid = 0.5 * (lo + hi)
         fu, fl, dp_ret = eval_split(mid)
         if fl.status === :out_of_table
@@ -393,6 +500,8 @@ function aerospike_cooling(g, spec, c_star; n_stations::Int = 960,
     fuel_down = merge(fl_raw, (; p_in_Pa = spec.p_fuel_cool_in_Pa,
                                  p_out_Pa = p_dn_out,
                                  dp_Pa = spec.p_fuel_cool_in_Pa - p_dn_out))
+    fuel_split_dp_rel = abs(fuel_up.dp_Pa - fuel_down.dp_Pa) /
+                        max(abs(fuel_up.dp_Pa), abs(fuel_down.dp_Pa), 1.0)
 
     # Merged full-spike CH₄ summary (worst status, hottest wall, mixed outlet enthalpy/T)
     fuel_status = if fuel_up.status === :ok && fuel_down.status === :ok
@@ -448,13 +557,16 @@ function aerospike_cooling(g, spec, c_star; n_stations::Int = 960,
     dp_ox_dn = _feeder_dp(spec, :o2, g.m_dot_ox_kg_s / spec.n_cowl_downcomers,
                           spec.p_ox_cool_in_Pa, spec.T_ox_in_K,
                           2e-3 * spec.r_cowl_downcomer_mm, L_dn_m, 1.5)
+    p_before_jet = max(spec.p_ox_cool_in_Pa - dp_ox_dn, 1.5e6)
+    lip_swirl = _aerospike_lip_torus_swirl(g, spec, p_before_jet, spec.T_ox_in_K)
     m_ox_ch = g.m_dot_ox_kg_s / spec.n_cowl_channels
     ox = _march_coolant(spec, :o2, m_ox_ch, spec.p_ox_cool_in_Pa, spec.T_ox_in_K,
                         cowl_st, z -> _aerospike_gas_state(g, spec, spike_mach, area_cw, z, false),
-                        c_star, D_t; dp_inlet_Pa = dp_ox_dn, unheated_out_m = 0.055, K_in = 1.5,
+                        c_star, D_t; dp_inlet_Pa = dp_ox_dn + lip_swirl.dp_jet_Pa,
+                        unheated_out_m = 0.055, K_in = 1.5,
                         film_model, rough_htc)
 
-    (; fuel, fuel_up, fuel_down, fuel_split_dn, ox,
+    (; fuel, fuel_up, fuel_down, fuel_split_dn, fuel_split_dp_rel, ox, lip_swirl,
        Q_fuel_W, Q_fuel_up_W, Q_fuel_down_W,
        Q_ox_W = ox.Q_channel_W * spec.n_cowl_channels)
 end
