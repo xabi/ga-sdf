@@ -8,6 +8,8 @@ using GaSdf
     # 1. Angelino Prandtl-Meyer propulsion & supercritical variable-pitch helical cooling sizing (20 bar, sans film)
     @test spec.p_c_Pa == 2.0e6
     @test spec.t_hot_mm == 1.35
+    @test spec.t_hot_throat_mm == 1.00
+    @test spec.r_spike_throat_fillet_mm == 4.0
     @test spec.dp_regen_max_Pa == 3.5e6
     @test sizing.feasible
     @test sizing.cooling.fuel.status === :ok
@@ -19,7 +21,7 @@ using GaSdf
     s30 = size_aerospike_engine(AerospikeSpec(p_c_Pa = 3.0e6); verbose = false)
     @test sizing.Isp_sl_s < s30.Isp_sl_s - 10.0
     @test sizing.r_base_mm < sizing.r_throat_in_mm < sizing.R_e_mm
-    @test sizing.z_tip_mm < 0.0 < sizing.z_throat_in_mm < sizing.z_face_mm < sizing.z_top_mm
+    @test sizing.z_tip_mm < 0.0 < sizing.z_throat_tan_mm < sizing.z_throat_in_mm < sizing.z_throat_crest_mm < sizing.z_face_mm < sizing.z_top_mm
     @test sizing.T_wall_hot_K    <= spec.T_wall_max_K
     @test sizing.T_wall_cowl_K   <= spec.T_wall_max_K
     # Smooth-tube JH(0.4) upper bound exceeds 900 K and must remain explicitly visible

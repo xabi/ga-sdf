@@ -101,18 +101,19 @@ using GaSdf
     r_ch  = GaSdf._aerospike_spike_ch_r(a, a.spec, st_up.z_mm)
     β     = GaSdf._aerospike_spike_helix_deg(a, a.spec, st_up.z_mm)
     w_eff = (2π * r_w / a.spec.n_channels) * cosd(β) * 1e-3
-    r24 = solve_channel_wall_2d(w_eff_m = w_eff, r_ch_m = r_ch * 1e-3,
-                                t_hot_m = a.spec.t_hot_mm * 1e-3, t_cold_m = a.spec.t_cold_mm * 1e-3,
+    th_up = GaSdf._aerospike_spike_t_hot(a, a.spec, st_up.z_mm)
+    r32 = solve_channel_wall_2d(w_eff_m = w_eff, r_ch_m = r_ch * 1e-3,
+                                t_hot_m = th_up * 1e-3, t_cold_m = a.spec.t_cold_mm * 1e-3,
                                 λ_wall = a.spec.λ_wall_W_mK, h_g = st_up.h_g, T_aw_K = st_up.T_aw_K,
-                                h_c = st_up.h_c, T_cool_K = st_up.T_cool_K, nx = 24, ny = 40)
-    r48 = solve_channel_wall_2d(w_eff_m = w_eff, r_ch_m = r_ch * 1e-3,
-                                t_hot_m = a.spec.t_hot_mm * 1e-3, t_cold_m = a.spec.t_cold_mm * 1e-3,
+                                h_c = st_up.h_c, T_cool_K = st_up.T_cool_K, nx = 32, ny = 54)
+    r64 = solve_channel_wall_2d(w_eff_m = w_eff, r_ch_m = r_ch * 1e-3,
+                                t_hot_m = th_up * 1e-3, t_cold_m = a.spec.t_cold_mm * 1e-3,
                                 λ_wall = a.spec.λ_wall_W_mK, h_g = st_up.h_g, T_aw_K = st_up.T_aw_K,
-                                h_c = st_up.h_c, T_cool_K = st_up.T_cool_K, nx = 48, ny = 80)
-    @test r48.Q_balance_rel < 1e-9
-    @test r48.T_wall_hot_max_K > r48.T_wall_hot_min_K       # rib center hotter than channel center
-    @test r48.dT_2d_vs_1d_K > 15.0                          # real fin resistance > 1D η_f = 1
-    @test abs(r48.T_wall_hot_max_K - r24.T_wall_hot_max_K) / r48.T_wall_hot_max_K < 0.01
+                                h_c = st_up.h_c, T_cool_K = st_up.T_cool_K, nx = 64, ny = 108)
+    @test r64.Q_balance_rel < 1e-9
+    @test r64.T_wall_hot_max_K > r64.T_wall_hot_min_K       # rib center hotter than channel center
+    @test r64.dT_2d_vs_1d_K > 15.0                          # real fin resistance > 1D η_f = 1
+    @test abs(r64.T_wall_hot_max_K - r32.T_wall_hot_max_K) / r64.T_wall_hot_max_K < 0.01
 
     # 6. 2D axisymmetric blunt cooled sonic cowl lip solver (20 bar, swirled v_min, 25% plume):
     #    energy balance, grid convergence, zero-stagnation effect & rough vs smooth bracket
@@ -163,8 +164,42 @@ using GaSdf
     @test aud.lip_smooth.T_lip_tip_K    > 900.0
     @test aud.lip_stagnant.T_lip_tip_K  > 1100.0
     # Hot-wall thermal stress explicitly flags LCF plastic regime at peak heat flux
-    @test aud.rib_up.thermal_stress_qmax.σ_th_MPa > 150.0
+    @test aud.rib_up.thermal_stress_qmax.σ_th_MPa > 120.0
     @test aud.lip_stress.σ_th_MPa > 150.0 && aud.lip_stress.plastic_lcf_regime
+
+    # 8. 2D axisymmetric spike throat ridge audit & legacy sharp-corner regression guard
+    rg = aud.ridge_rough
+    @test rg.Q_balance_rel < 1e-9
+    @test rg.d_wall_min_mm >= 0.95 && rg.d_ridge_to_ch_mm <= 1.15
+    @test rg.σ_hoop_MPa < 15.0 && rg.σ_bend_MPa < 15.0
+    @test rg.T_ridge_max_K < 850.0 && rg.T_wall_hot_max_K < 850.0
+    @test aud.ridge_rough_lam.T_ridge_max_K < 860.0
+    @test aud.ridge_rough_lam.T_ridge_max_K > rg.T_ridge_max_K
+    @test aud.ridge_smooth.T_ridge_max_K > 900.0
+    # Mesh convergence (0.12 mm vs 0.08 mm)
+    rg_f = solve_spike_ridge_2d(a; dr_mm = 0.08, dz_mm = 0.08, film_model = :fixed_n, rough_htc = true)
+    @test rg_f.Q_balance_rel < 1e-9
+    @test abs(rg_f.Q_in_W - rg.Q_in_W) / rg_f.Q_in_W < 0.015
+    @test abs(rg_f.T_ridge_max_K - rg.T_ridge_max_K) / rg_f.T_ridge_max_K < 0.025
+    # Verify 85/15 slot calibration against `solve_channel_wall_2d` at z = -5.5 mm
+    j_m5 = argmin([abs(z * 1e3 + 5.5) for z in rg.zs])
+    i_m5 = findlast(i -> rg.solid[i, j_m5], 1:length(rg.rs))
+    T_rg_m5 = rg.T_field[i_m5, j_m5]
+    st_m5 = a.cooling.fuel_up.profile[argmin([abs(s.z_mm + 5.5) for s in a.cooling.fuel_up.profile])]
+    w_m5  = (2π * GaSdf._aerospike_spike_r(a, st_m5.z_mm) / a.spec.n_channels) *
+            cosd(GaSdf._aerospike_spike_helix_deg(a, a.spec, st_m5.z_mm)) * 1e-3
+    th_m5 = GaSdf._aerospike_spike_t_hot(a, a.spec, st_m5.z_mm)
+    rib_m5 = solve_channel_wall_2d(w_eff_m = w_m5, r_ch_m = GaSdf._aerospike_spike_ch_r(a, a.spec, st_m5.z_mm) * 1e-3,
+                                   t_hot_m = th_m5 * 1e-3, t_cold_m = a.spec.t_cold_mm * 1e-3,
+                                   λ_wall = a.spec.λ_wall_W_mK, h_g = st_m5.h_g, T_aw_K = st_m5.T_aw_K,
+                                   h_c = st_m5.h_c / st_m5.jh_factor, T_cool_K = st_m5.T_cool_K,
+                                   fluid = :ch4, p_Pa = st_m5.p_Pa, film_model = :fixed_n)
+    @test isapprox(T_rg_m5, rib_m5.T_wall_hot_mean_K; rtol = 0.06)
+    # Regression guard: the old sharp-ridge + 4-pass r_sm design MUST fail > 950 K!
+    a_sharp = size_aerospike_engine(AerospikeSpec(r_spike_throat_fillet_mm = 0.0, t_hot_throat_mm = 1.35); verbose = false)
+    rg_old  = solve_spike_ridge_2d(a_sharp; dr_mm = 0.12, dz_mm = 0.12, use_legacy_smoothing = true)
+    @test rg_old.d_ridge_to_ch_mm > 2.0
+    @test rg_old.T_ridge_max_K > 950.0
 
     e = size_rocket_engine(RocketEngineSpec(); verbose = false)
     raud = audit_rocket_thermal_2d(e; verbose = false)

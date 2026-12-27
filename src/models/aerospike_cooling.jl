@@ -35,13 +35,25 @@
     clamp(spec.spike_split_z_mm, g.z_tip_mm + 20.0, g.z_throat_in_mm - 5.0)
 end
 
+@inline function _aerospike_spike_throat_mid_z(g, spec)
+    g.z_throat_in_mm + 0.35 * spec.r_spike_throat_fillet_mm
+end
+
+@inline function _aerospike_spike_t_hot(g, spec, z::Real)
+    z_mid = _aerospike_spike_throat_mid_z(g, spec)
+    w = exp(-((Float64(z) - z_mid) / 14.0)^2)
+    spec.t_hot_mm - (spec.t_hot_mm - spec.t_hot_throat_mm) * w
+end
+
 @inline function _aerospike_spike_ch_r(g, spec, z::Real)
-    w = 1.0 - exp(-((z - g.z_throat_in_mm) / 20.0)^2)
+    z_mid = _aerospike_spike_throat_mid_z(g, spec)
+    w = 1.0 - exp(-((z - z_mid) / 20.0)^2)
     spec.r_ch_throat_mm + (spec.r_ch_base_mm - spec.r_ch_throat_mm) * w
 end
 
 @inline function _aerospike_spike_helix_deg(g, spec, z::Real)
-    w = exp(-((z - g.z_throat_in_mm) / 14.0)^2)
+    z_mid = _aerospike_spike_throat_mid_z(g, spec)
+    w = exp(-((z - z_mid) / 14.0)^2)
     spec.spike_helix_chamber_deg + (spec.spike_helix_throat_deg - spec.spike_helix_chamber_deg) * w
 end
 
@@ -175,6 +187,8 @@ function _aerospike_lip_torus_swirl(g, spec, p_in::Real, T_in::Real)
 end
 
 # Mach number along the Angelino spike surface (supersonic, z ≤ z_throat_in).
+# Aligns the Angelino Mach curve with the axial shift of `g.spike_zs` (when a C¹
+# throat fillet is inscribed and axially recalibrated) so M(z_throat_in) = 1.0001.
 function _aerospike_spike_mach(g, spec)
     ν_e = deg2rad(g.ν_exit_deg)
     zs, Ms = Float64[], Float64[]
@@ -189,7 +203,12 @@ function _aerospike_spike_mach(g, spec)
     end
     order = sortperm(zs)
     zs, Ms = zs[order], Ms[order]
-    z -> _lin(zs, Ms, clamp(z, first(zs), last(zs)))
+    # Shift Angelino Z-coordinates by the exact axial shift applied to `g.spike_zs`
+    # and anchor M = 1.0 at `g.z_throat_in_mm` (the audited sonic point on the throat arc).
+    dz_sh = g.spike_zs[end] - zs[end]
+    zs = zs .+ dz_sh
+    z_th = g.z_throat_in_mm
+    z -> z >= z_th ? 1.0001 : _lin(zs, Ms, clamp(z, first(zs), last(zs)))
 end
 
 # Subsonic (A/A_t) seen by each wall upstream of the sonic line: conical area of the
@@ -225,6 +244,7 @@ end
 # is true, T_wc (for the Jackson-Hall supercritical film factor `(ρ_w/ρ_b)^0.3 (c̄_p/c_pb)^n`).
 # `w_eff` is the hot-wall area per unit channel length: `w_hot * (ds / dl) = w_hot * cos(β)`.
 function _aerospike_wall(spec, gas, c_star, D_t, T_cool, h_c_base, w_eff, D_ch;
+                         t_hot_mm::Real = spec.t_hot_mm,
                          fluid::Union{Nothing,Symbol} = nothing,
                          p_Pa::Real = NaN,
                          film_model::Symbol = :none)
@@ -244,7 +264,7 @@ function _aerospike_wall(spec, gas, c_star, D_t, T_cool, h_c_base, w_eff, D_ch;
             clamped = jh.clamped
             h_c = h_c_base * jh_fac
         end
-        R = 1.0 / h_g + spec.t_hot_mm * 1e-3 / spec.λ_wall_W_mK + w_eff / (h_c * π * D_ch)
+        R = 1.0 / h_g + Float64(t_hot_mm) * 1e-3 / spec.λ_wall_W_mK + w_eff / (h_c * π * D_ch)
         q = (T_aw - T_cool) / R
         T_wg_new = T_aw - q / h_g
         T_wc_new = T_cool + q * w_eff / (h_c * π * D_ch)
@@ -265,18 +285,19 @@ end
 function _smooth_hot_wall(spec, prof, stations)
     n = length(prof)
     n < 3 && return prof
-    λ, t = spec.λ_wall_W_mK, spec.t_hot_mm * 1e-3
+    λ = spec.λ_wall_W_mK
+    ts = [get(stations[i], :t_hot_mm, spec.t_hot_mm) * 1e-3 for i in 1:n]
     ds = [stations[i].ds for i in 1:n]
-    link = [λ * t / (0.5 * (ds[i] + ds[i + 1])) for i in 1:n-1]
-    U_g = [1.0 / (1.0 / q.h_g + 0.5t / λ) for q in prof]
-    U_c = [1.0 / (0.5t / λ + (q.T_wall_cold_K - q.T_cool_K) / (q.q_MW_m2 * 1e6)) for q in prof]
+    link = [λ * 0.5 * (ts[i] + ts[i + 1]) / (0.5 * (ds[i] + ds[i + 1])) for i in 1:n-1]
+    U_g = [1.0 / (1.0 / prof[i].h_g + 0.5 * ts[i] / λ) for i in 1:n]
+    U_c = [1.0 / (0.5 * ts[i] / λ + (prof[i].T_wall_cold_K - prof[i].T_cool_K) / (prof[i].q_MW_m2 * 1e6)) for i in 1:n]
     diag = [(U_g[i] + U_c[i]) * ds[i] + (i > 1 ? link[i - 1] : 0.0) + (i < n ? link[i] : 0.0) for i in 1:n]
     rhs  = [(U_g[i] * prof[i].T_aw_K + U_c[i] * prof[i].T_cool_K) * ds[i] for i in 1:n]
     T = SymTridiagonal(diag, -link) \ rhs
     map(1:n) do i
         q = U_g[i] * (prof[i].T_aw_K - T[i])
         merge(prof[i], (; T_wall_hot_K = prof[i].T_aw_K - q / prof[i].h_g,
-                          T_wall_cold_K = T[i] - 0.5t / λ * U_c[i] * (T[i] - prof[i].T_cool_K),
+                          T_wall_cold_K = T[i] - 0.5 * ts[i] / λ * U_c[i] * (T[i] - prof[i].T_cool_K),
                           q_MW_m2 = q * 1e-6))
     end
 end
@@ -342,8 +363,9 @@ function _march_coolant(spec, fluid::Symbol, m_ch, p_in, T_in, stations, gas_at,
         r_enh = rough_htc ? norris_roughness_factor(f_r, colebrook_friction(Re, 0.0), props.Pr) : 1.0
         h_c_base = gnielinski(Re, props.Pr, props.k, D) * coil_nusselt_factor(st.κ) * r_enh
         gas = gas_at(st.z)
+        t_hot_st = get(st, :t_hot_mm, spec.t_hot_mm)
         w = _aerospike_wall(spec, gas, c_star, D_t, T, h_c_base, st.w_hot * (st.ds / st.dl), D;
-                            fluid, p_Pa = p, film_model)
+                            t_hot_mm = t_hot_st, fluid, p_Pa = p, film_model)
         dQ = w.q * st.w_hot * st.ds
         Q += dQ
         push!(prof, (; z_mm = st.z, T_cool_K = T, p_Pa = p, T_wall_hot_K = w.T_wg,
@@ -423,7 +445,7 @@ function aerospike_cooling(g, spec, c_star; n_stations::Int = 960,
     z_sp = _aerospike_spike_split_z(g, spec)
     z1   = g.z_face_mm
 
-    # Upper branch stations: z_split → z_face (N_channels)
+    # Upper branch stations: z_split → z_face (N_channels), using exact local t_hot(z)
     zs_up = collect(range(z_sp, z1; length = n_stations + 1))
     up_st = map(1:n_stations) do i
         za, zb = zs_up[i], zs_up[i + 1]; z = 0.5 * (za + zb)
@@ -432,10 +454,11 @@ function aerospike_cooling(g, spec, c_star; n_stations::Int = 960,
         ds = hypot(zb - za, rb - ra) * 1e-3
         r_ch = _aerospike_spike_ch_r(g, spec, z)
         β = _aerospike_spike_helix_deg(g, spec, z)
-        r_c = max(r_w - spec.t_hot_mm - r_ch, 1.0)
+        t_h = _aerospike_spike_t_hot(g, spec, z)
+        r_c = max(r_w - t_h - r_ch, 1.0)
         dl = ds * hypot(1.0, tand(β))
         κ = β == 0.0 ? 0.0 : curvature_ratio(2e-3 * r_ch, 2e-3 * (r_c / sind(β)^2))
-        (; z, r_wall = r_w, r_ch, w_hot = 2π * r_w * 1e-3 / spec.n_channels, dl, ds, κ)
+        (; z, r_wall = r_w, r_ch, t_hot_mm = t_h, w_hot = 2π * r_w * 1e-3 / spec.n_channels, dl, ds, κ)
     end
 
     # Lower branch stations: z_split → z_tip (N_lower_channels, cools 100% of lower spike!)

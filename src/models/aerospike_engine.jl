@@ -71,6 +71,8 @@ struct AerospikeSpec
     σ_y_Pa             :: Float64
     safety_factor      :: Float64
     t_hot_mm           :: Float64
+    t_hot_throat_mm    :: Float64     # local hot-wall thickness on spike throat arc [mm]
+    r_spike_throat_fillet_mm :: Float64 # C¹ circular arc radius joining Angelino sonic line to convergent [mm]
     t_cold_mm          :: Float64
     n_channels                :: Int         # upper spike/chamber CH₄ helical channels
     r_ch_throat_mm            :: Float64
@@ -136,7 +138,9 @@ function AerospikeSpec(;
         λ_wall_W_mK             = 320.0,           # CuCrZr
         σ_y_Pa                  = 300e6,
         safety_factor           = 1.8,
-        t_hot_mm                = 1.35,            # exact 1-to-1 as-built hot wall (zero hidden +0.35 offset)
+        t_hot_mm                = 1.35,            # nominal hot wall away from spike throat arc (exact 1-to-1)
+        t_hot_throat_mm         = 1.00,            # local hot wall on spike throat arc (C¹ normal offset)
+        r_spike_throat_fillet_mm = 4.0,            # C¹ tangent circular arc at spike throat (eliminates sharp 72.5° corner)
         t_cold_mm               = 2.2,
         n_channels                = 64,
         r_ch_throat_mm            = 0.65,
@@ -197,7 +201,7 @@ function AerospikeSpec(;
         Float64(expansion_ratio), Float64(trunc_frac), Float64(L_star_m),
         Float64(T_fuel_in_K), Float64(dp_regen_max_Pa), Float64(T_wall_max_K),
         Float64(λ_wall_W_mK), Float64(σ_y_Pa), Float64(safety_factor),
-        Float64(t_hot_mm), Float64(t_cold_mm),
+        Float64(t_hot_mm), Float64(t_hot_throat_mm), Float64(r_spike_throat_fillet_mm), Float64(t_cold_mm),
         Int(n_channels), Float64(r_ch_throat_mm), Float64(r_ch_base_mm),
         Float64(spike_helix_throat_deg), Float64(spike_helix_chamber_deg), Float64(spike_split_z_mm),
         Int(n_lower_channels), Float64(r_ch_lower_top_mm), Float64(r_ch_lower_tip_mm),
@@ -235,8 +239,12 @@ struct AerospikeSizing
     A_throat_mm2      :: Float64
     # Angelino Prandtl-Meyer spike contour [mm]
     R_e_mm            :: Float64       # outer cowl lip radius
-    r_throat_in_mm    :: Float64       # inner sonic throat radius on spike
-    z_throat_in_mm    :: Float64       # axial station of inner sonic throat (> 0)
+    r_throat_in_mm    :: Float64       # inner sonic throat radius on spike (at A_min)
+    z_throat_in_mm    :: Float64       # axial station of sonic point on spike (A_min / A_t == 1)
+    z_throat_tan_mm   :: Float64       # axial start of C¹ circular throat arc on Angelino curve
+    z_throat_crest_mm :: Float64       # axial crest of C¹ circular throat arc (dr/dz = 0)
+    r_throat_crest_mm :: Float64       # radial crest of C¹ circular throat arc (== r_t0, zero outward bulge)
+    r_throat_arc_c_mm :: Float64       # radial center of C¹ circular throat arc
     throat_gap_mm     :: Float64       # perpendicular annular throat gap
     L_spike_full_mm   :: Float64       # untruncated ideal Prandtl-Meyer length
     z_tip_mm          :: Float64       # truncated spike tip Z (< 0)
@@ -306,8 +314,8 @@ function Base.show(io::IO, a::AerospikeSizing)
             p.p_c_Pa/1e5, p.OF_ratio, p.expansion_ratio, a.M_exit, a.ν_exit_deg, a.Isp_s, a.Isp_sl_s, a.m_dot_tot_kg_s)
     @printf(io, "  Spike      : R_e=%.1f mm  r_t=%.1f mm (gap=%.2f mm)  trunc=%.0f%% → z_tip=%.1f mm (r_base=%.1f mm)\n",
             a.R_e_mm, a.r_throat_in_mm, a.throat_gap_mm, 100*p.trunc_frac, a.z_tip_mm, a.r_base_mm)
-    @printf(io, "  Envelope   : Ø_flange=%.1f mm  H_total=%.1f mm (z∈[%.1f, %.1f])  t_hot=%.2f mm\n",
-            2*a.R_mount_flange_mm, a.total_height_mm, a.z_tip_mm, a.z_top_mm, p.t_hot_mm)
+    @printf(io, "  Envelope   : Ø_flange=%.1f mm  H_total=%.1f mm (z∈[%.1f, %.1f])  t_hot=%.2f/%.2f mm  R_fillet=%.1f mm\n",
+            2*a.R_mount_flange_mm, a.total_height_mm, a.z_tip_mm, a.z_top_mm, p.t_hot_throat_mm, p.t_hot_mm, p.r_spike_throat_fillet_mm)
     fu, fd, ox = a.cooling.fuel_up, a.cooling.fuel_down, a.cooling.ox
     fus, fds, oxs = a.cooling_smooth.fuel_up, a.cooling_smooth.fuel_down, a.cooling_smooth.ox
     @printf(io, "  Spike UP  : %d ch (r=%.2f→%.2f mm, β=%.0f→%.0f°, %.0f%% ṁ)  status=%s  T_wall=%.0f K (smooth %.0f K) @ z=%.1f mm  q''max=%.1f MW/m²\n",
@@ -453,11 +461,11 @@ function size_aerospike_engine(spec::AerospikeSpec; verbose::Bool = true)
     sp = _compute_angelino_spike(R_e_mm, spec.expansion_ratio, spec.γ_gas,
                                  noz.M_e, spec.trunc_frac)
 
-    r_t_in     = sp.rs[end]
-    z_t_in     = sp.zs[end]
-    z_tip      = sp.zs[1]
+    r_t0       = sp.rs[end]
+    z_t0       = sp.zs[end]
+    z_tip0     = sp.zs[1]
     r_base     = sp.rs[1]
-    throat_gap = hypot(R_e_mm - r_t_in, z_t_in)
+    throat_gap = hypot(R_e_mm - r_t0, z_t0)
 
     R_gas      = R_univ / spec.M_mol
     c_star     = sqrt(R_gas * spec.T_c_K) / noz.Γ
@@ -480,16 +488,102 @@ function size_aerospike_engine(spec::AerospikeSpec; verbose::Bool = true)
 
     # 2. Annular toroidal combustion chamber geometry (LPBF-safe ≤ 41° inner convergent,
     #    and Angelino-tilted outer cowl lip so minimum annular throat area = 100% A_t!)
-    R_ch_in  = clamp(0.74 * R_e_mm, r_base + 24.0, r_t_in - 14.0)
+    R_ch_in  = clamp(0.74 * R_e_mm, r_base + 24.0, r_t0 - 14.0)
     dR_cowl  = max(1.85 * throat_gap, 8.5)
     R_ch_out = R_e_mm + dR_cowl
     A_ch_mm2 = π * (R_ch_out^2 - R_ch_in^2)
 
-    # Smooth cosine convergent from R_ch_in → r_t_in with max slope ≤ 41° (1.82× Δr)
-    L_conv_mm = max(1.82 * (r_t_in - R_ch_in), 22.0)
-    V_ch_target = spec.L_star_m * 1e3 * (noz.A_t * 1e6)   # mm³
+    # Smooth cosine convergent from r_t0 → R_ch_in with max slope ≤ 41° (1.82× Δr)
+    L_conv_mm = max(1.82 * (r_t0 - R_ch_in), 22.0)
+
+    # Exact inscribed C¹ circular throat arc of radius R_f = spec.r_spike_throat_fillet_mm:
+    # tangent to the Angelino supersonic curve at z_tan0 and reaching horizontal crest at
+    # r_crest == r_t0 (zero outward bulge into the subsonic passage!), then axially shifted
+    # by dz_shift (< 0, ~ -0.59 mm for R_f = 4 mm) so A_min / A_t == 100.0 % right on the
+    # sonic throat! Keeps 0 % -Z LPBF overhang and avoids any subsonic heating penalty.
+    R_f_sp = spec.r_spike_throat_fillet_mm
+    A_t_mm2 = noz.A_t * 1e6
+    if R_f_sp > 0.0
+        eval_ang(z) = begin
+            zc = clamp(z, z_tip0, z_t0)
+            u  = (zc - z_tip0) / max(z_t0 - z_tip0, 1e-6) * (length(sp.zs) - 1) + 1.0
+            i  = clamp(floor(Int, u), 1, length(sp.zs) - 1); t = u - i
+            sp.rs[i] * (1.0 - t) + sp.rs[i + 1] * t
+        end
+        slope_ang(z) = begin
+            eps = 0.05; z1 = min(z + eps, z_t0); z0 = max(z - eps, z_tip0)
+            (eval_ang(z1) - eval_ang(z0)) / max(z1 - z0, 1e-5)
+        end
+        # Find exact z_tan0 where the C¹ tangent circle has crest r_crest == r_t0
+        lo_t, hi_t = max(z_tip0 + 5.0, z_t0 - 2.0 * R_f_sp), z_t0
+        for _ in 1:30
+            mid = 0.5 * (lo_t + hi_t)
+            θm  = atan(slope_ang(mid))
+            rcr = eval_ang(mid) + R_f_sp * (1.0 - cos(θm))
+            rcr > r_t0 ? (hi_t = mid) : (lo_t = mid)
+        end
+        z_tan0 = 0.5 * (lo_t + hi_t)
+        rt_tan = eval_ang(z_tan0)
+        θ_tan  = atan(slope_ang(z_tan0))
+        z_cr0  = z_tan0 + R_f_sp * sin(θ_tan)
+        r_arc_c = rt_tan - R_f_sp * cos(θ_tan)
+        r_t_crest = r_arc_c + R_f_sp
+        cowl_stub = (; R_e_mm, R_ch_out_mm = R_ch_out, ν_exit_deg = rad2deg(sp.ν_e), throat_gap_mm = throat_gap)
+        function eval_throat_shift(dz_sh::Float64)
+            zt_s = z_tan0 + dz_sh; zc_s = z_cr0 + dz_sh; ztip_s = z_tip0 + dz_sh
+            r_fn(z) = if z <= zt_s
+                eval_ang(z - dz_sh)
+            elseif z <= zc_s
+                r_arc_c + sqrt(max(R_f_sp^2 - (z - zc_s)^2, 0.0))
+            elseif z <= zc_s + L_conv_mm
+                u = (z - zc_s) / L_conv_mm
+                r_t_crest + 0.5 * (R_ch_in - r_t_crest) * (1.0 - cos(π * u))
+            else
+                R_ch_in
+            end
+            zs_s = range(ztip_s, zc_s + L_conv_mm + 20.0; length = 1200)
+            rs_s = [r_fn(z) for z in zs_s]
+            best_A = Inf; best_zs = zt_s; best_rs = r_t_crest
+            for zc in range(0.0, zc_s + 15.0; length = 250)
+                rcw = _aerospike_cowl_in_r(cowl_stub, zc)
+                dmin = Inf; imin = 1
+                @inbounds for i in eachindex(zs_s)
+                    d = hypot(zs_s[i] - zc, rs_s[i] - rcw)
+                    if d < dmin; dmin = d; imin = i; end
+                end
+                A = π * (rcw + rs_s[imin]) * dmin
+                if A < best_A
+                    best_A = A; best_zs = zs_s[imin]; best_rs = rs_s[imin]
+                end
+            end
+            (best_A / A_t_mm2, best_zs, best_rs)
+        end
+        lo_d, hi_d = -2.5, 0.5
+        for _ in 1:24
+            mid = 0.5 * (lo_d + hi_d)
+            rat, _, _ = eval_throat_shift(mid)
+            rat > 1.0 ? (hi_d = mid) : (lo_d = mid)
+        end
+        dz_shift  = 0.5 * (lo_d + hi_d)
+        _, z_t_in, r_t_in = eval_throat_shift(dz_shift)
+        z_t_tan   = z_tan0 + dz_shift
+        z_t_crest = z_cr0  + dz_shift
+        z_tip     = z_tip0 + dz_shift
+        spike_zs  = sp.zs .+ dz_shift
+    else
+        z_t_in    = z_t0
+        r_t_in    = r_t0
+        z_t_tan   = z_t0
+        z_t_crest = z_t0
+        r_t_crest = r_t0
+        r_arc_c   = r_t0
+        z_tip     = z_tip0
+        spike_zs  = sp.zs
+    end
+
+    V_ch_target = spec.L_star_m * 1e3 * A_t_mm2          # mm³
     L_ch_cyl = clamp((V_ch_target - 0.55 * A_ch_mm2 * L_conv_mm) / A_ch_mm2, 32.0, 95.0)
-    z_face   = z_t_in + L_conv_mm + L_ch_cyl
+    z_face   = z_t_crest + L_conv_mm + L_ch_cyl
 
     # Outer cowl pressure-shell thickness: hosts inner 1-pass helical UP channels,
     # a 2.2 mm solid CuCrZr separator wall, and outer cold vertical LOX downcomers!
@@ -504,10 +598,12 @@ function size_aerospike_engine(spec::AerospikeSpec; verbose::Bool = true)
     #    full Bartz with σ and local A/A_t, Jackson-Hall n=0.4 film factor; compute BOTH
     #    Norris LPBF-roughness baseline AND smooth-tube upper bound explicitly)
     fl = spec.fluid_fuel
-    contour = (; z_tip_mm = z_tip, z_throat_in_mm = z_t_in, r_throat_in_mm = r_t_in,
+    contour = (; spec, z_tip_mm = z_tip, z_throat_in_mm = z_t_in, r_throat_in_mm = r_t_in,
+                 z_throat_tan_mm = z_t_tan, z_throat_crest_mm = z_t_crest,
+                 r_throat_crest_mm = r_t_crest, r_throat_arc_c_mm = r_arc_c,
                  L_conv_mm, R_ch_in_mm = R_ch_in, R_ch_out_mm = R_ch_out, R_e_mm,
-                 spike_zs = sp.zs, spike_rs = sp.rs, ν_exit_deg = rad2deg(sp.ν_e),
-                 M_exit = noz.M_e, throat_gap_mm = throat_gap, A_throat_mm2 = noz.A_t * 1e6,
+                 spike_zs, spike_rs = sp.rs, ν_exit_deg = rad2deg(sp.ν_e),
+                 M_exit = noz.M_e, throat_gap_mm = throat_gap, A_throat_mm2 = A_t_mm2,
                  z_face_mm = z_face, m_dot_fuel_kg_s = m_dot_fuel, m_dot_ox_kg_s = m_dot_ox)
     cooling        = aerospike_cooling(contour, spec, c_star; film_model = :fixed_n, rough_htc = true)
     cooling_smooth = aerospike_cooling(contour, spec, c_star; film_model = :fixed_n, rough_htc = false)
@@ -616,7 +712,7 @@ function size_aerospike_engine(spec::AerospikeSpec; verbose::Bool = true)
         spec, feasible,
         noz.Isp, Isp_sl_s, noz.C_F, noz.M_e, rad2deg(sp.ν_e),
         m_dot_tot, m_dot_ox, m_dot_fuel, noz.A_t * 1e6,
-        R_e_mm, r_t_in, z_t_in, throat_gap, sp.L_full, z_tip, r_base, sp.zs, sp.rs,
+        R_e_mm, r_t_in, z_t_in, z_t_tan, z_t_crest, r_t_crest, r_arc_c, throat_gap, sp.L_full, z_tip, r_base, spike_zs, sp.rs,
         R_ch_in, R_ch_out, R_cowl_out, L_conv_mm, z_face,
         r_core_supply, h_g, h_cool, T_wall, q_flux * 1e-6, v_th, dp_reg,
         T_wall_cowl, dp_lox_reg, R_lox_sup_mm, r_lox_sup_mm,
@@ -637,22 +733,110 @@ end
 
 function _aerospike_spike_r(a, z::Float64)
     z_tip   = a.z_tip_mm
-    z_t_in  = a.z_throat_in_mm
-    r_t_in  = a.r_throat_in_mm
+    z_tan   = a.z_throat_tan_mm
+    z_crest = a.z_throat_crest_mm
+    r_crest = a.r_throat_crest_mm
+    r_arc_c = a.r_throat_arc_c_mm
+    R_f     = a.spec.r_spike_throat_fillet_mm
     L_conv  = a.L_conv_mm
     R_ch_in = a.R_ch_in_mm
-    if z <= z_t_in
-        zc = clamp(z, z_tip, z_t_in)
-        u  = (zc - z_tip) / max(z_t_in - z_tip, 1e-6) * (length(a.spike_zs) - 1) + 1.0
+    z_ang_hi = a.spike_zs[end]
+    if z <= z_tan
+        zc = clamp(z, z_tip, z_ang_hi)
+        u  = (zc - z_tip) / max(z_ang_hi - z_tip, 1e-6) * (length(a.spike_zs) - 1) + 1.0
         i  = clamp(floor(Int, u), 1, length(a.spike_zs) - 1)
         t  = u - i
         return a.spike_rs[i] * (1.0 - t) + a.spike_rs[i + 1] * t
-    elseif z <= z_t_in + L_conv
-        u = (z - z_t_in) / L_conv
-        return r_t_in + 0.5 * (R_ch_in - r_t_in) * (1.0 - cos(π * u))
+    elseif R_f > 0.0 && z <= z_crest
+        return r_arc_c + sqrt(max(R_f * R_f - (z - z_crest)^2, 0.0))
+    elseif z <= z_crest + L_conv
+        u = (z - z_crest) / L_conv
+        return r_crest + 0.5 * (R_ch_in - r_crest) * (1.0 - cos(π * u))
     else
         return R_ch_in
     end
+end
+
+# Shared exact 2D inward normal-offset centerline `(r_cs, z_cs, r_rs)` for the upper spike
+# CH₄ channels — used 1-to-1 by BOTH `build_aerospike_engine` and `solve_spike_ridge_2d`!
+# When `use_legacy_smoothing = true`, reproduces the old 4-pass `r_sm` smoothing (for
+# regression testing of the sharp-ridge hotspot bug).
+function _aerospike_spike_channel_rz(a, p, z_samps::AbstractVector{Float64};
+                                     use_legacy_smoothing::Bool = false)
+    n_pts   = length(z_samps)
+    z_tip   = a.z_tip_mm
+    z_face  = a.z_face_mm
+    R_ch_in = a.R_ch_in_mm
+    r_cs    = Vector{Float64}(undef, n_pts)
+    z_cs    = Vector{Float64}(undef, n_pts)
+    r_rs    = Vector{Float64}(undef, n_pts)
+
+    if use_legacy_smoothing
+        r_raw = [z <= z_face ? _aerospike_spike_r(a, z) : R_ch_in for z in z_samps]
+        r_sm  = copy(r_raw)
+        for _ in 1:4
+            r_tmp = copy(r_sm)
+            for i in 2:(n_pts - 1)
+                r_sm[i] = 0.25 * r_tmp[i - 1] + 0.50 * r_tmp[i] + 0.25 * r_tmp[i + 1]
+            end
+        end
+        for idx in 1:n_pts
+            z = z_samps[idx]
+            rc_rad = _aerospike_spike_ch_r(a, p, z)
+            th = _aerospike_spike_t_hot(a, p, z)
+            if z <= z_face
+                i0 = max(idx - 1, 1); i1 = min(idx + 1, n_pts)
+                dr_dz = (r_sm[i1] - r_sm[i0]) / max(z_samps[i1] - z_samps[i0], 1e-4)
+                inv_s = 1.0 / sqrt(1.0 + dr_dz * dr_dz)
+                off   = th + rc_rad
+                r_c   = r_sm[idx] - off * inv_s
+                z_c   = z         + off * dr_dz * inv_s
+                r_wall_at_zc = _aerospike_spike_r(a, clamp(z_c, z_tip, z_face))
+                r_c = min(r_c, r_wall_at_zc - off)
+            else
+                r_c = R_ch_in - (p.t_hot_mm + rc_rad)
+                z_c = z
+            end
+            r_cs[idx] = r_c; z_cs[idx] = z_c; r_rs[idx] = rc_rad
+        end
+        return (; r_cs, z_cs, r_rs)
+    end
+
+    # Exact 2D inward normal offset on the C¹ spike profile (no `r_sm` smoothing!)
+    # with an exact 2D distance guard against dense wall samples so wall thickness >= t_hot(z).
+    zs_d = collect(range(max(z_tip, first(z_samps) - 6.0), z_face + 4.0; length = 1201))
+    rs_d = [z <= z_face ? _aerospike_spike_r(a, z) : R_ch_in for z in zs_d]
+    eps  = 0.02
+    for idx in 1:n_pts
+        z = z_samps[idx]
+        rc_rad = _aerospike_spike_ch_r(a, p, z)
+        th     = _aerospike_spike_t_hot(a, p, z)
+        off    = th + rc_rad
+        if z <= z_face
+            rw    = _aerospike_spike_r(a, z)
+            za    = max(z - eps, z_tip); zb = min(z + eps, z_face)
+            dr_dz = (_aerospike_spike_r(a, zb) - _aerospike_spike_r(a, za)) / max(zb - za, 1e-5)
+            inv_s = 1.0 / sqrt(1.0 + dr_dz * dr_dz)
+            r_c   = rw - off * inv_s
+            z_c   = z  + off * dr_dz * inv_s
+            # Exact 2D distance check to spike wall (prevents encroachment on any sharp/concave bend)
+            d_min = minimum(hypot(r_c - rs_d[m], z_c - zs_d[m]) for m in eachindex(zs_d))
+            if d_min < off - 0.01
+                lo, hi = max(r_c - 4.0, 10.0), r_c
+                for _ in 1:20
+                    mid = 0.5 * (lo + hi)
+                    dm = minimum(hypot(mid - rs_d[m], z_c - zs_d[m]) for m in eachindex(zs_d))
+                    dm >= off ? (lo = mid) : (hi = mid)
+                end
+                r_c = lo
+            end
+        else
+            r_c = R_ch_in - (p.t_hot_mm + rc_rad)
+            z_c = z
+        end
+        r_cs[idx] = r_c; z_cs[idx] = z_c; r_rs[idx] = rc_rad
+    end
+    (; r_cs, z_cs, r_rs)
 end
 
 # Quadratic Bezier outer cowl inner profile tangent to Angelino's tilted sonic throat
@@ -1138,40 +1322,12 @@ function build_aerospike_engine(a::AerospikeSizing;
     z_up_probe    = 0.5 * (z_up_trim0 + z_up_trim_end)
     z_samps       = collect(range(z_ch_lo, z_up_taper0; length = n_pts))
 
-    # Build raw wall points (r_wall, z_wall) along z_samps, then smooth for C¹ inward normal
-    r_raw = [z <= z_face ? eval_spike_r(z) : R_ch_in for z in z_samps]
-    r_sm = copy(r_raw)
-    for _ in 1:4
-        r_tmp = copy(r_sm)
-        for i in 2:(n_pts - 1)
-            r_sm[i] = 0.25 * r_tmp[i - 1] + 0.50 * r_tmp[i] + 0.25 * r_tmp[i + 1]
-        end
-    end
-
-    # Precompute meridional (r_c, z_c, r_ch) and integrate variable-pitch helix angle θ(z)!
-    r_cs   = Vector{Float64}(undef, n_pts)
-    z_cs   = Vector{Float64}(undef, n_pts)
-    r_rads = Vector{Float32}(undef, n_pts)
-    for idx in 1:n_pts
-        z = z_samps[idx]
-        rc_rad = Float32(_aerospike_spike_ch_r(a, p, z))
-        if z <= z_face
-            i0 = max(idx - 1, 1); i1 = min(idx + 1, n_pts)
-            dr_dz = (r_sm[i1] - r_sm[i0]) / max(z_samps[i1] - z_samps[i0], 1e-4)
-            inv_s = 1.0 / sqrt(1.0 + dr_dz * dr_dz)
-            off   = Float64(t_hot_f + rc_rad)          # exact 1-to-1 with spec.t_hot_mm (1.35 mm)
-            r_c   = r_sm[idx] - off * inv_s
-            z_c   = z         + off * dr_dz * inv_s
-            r_wall_at_zc = eval_spike_r(clamp(z_c, z_tip, z_face))
-            r_c = min(r_c, r_wall_at_zc - Float64(t_hot_f + rc_rad))
-        else
-            r_c = R_ch_in - Float64(t_hot_f + rc_rad)
-            z_c = z
-        end
-        r_cs[idx]   = r_c
-        z_cs[idx]   = z_c
-        r_rads[idx] = rc_rad
-    end
+    # Exact 2D inward normal-offset centerline (shared 1-to-1 with `solve_spike_ridge_2d`;
+    # no 4-pass `r_sm` smoothing!) and variable-pitch helix angle θ(z)!
+    ch_rz  = _aerospike_spike_channel_rz(a, p, z_samps; use_legacy_smoothing = false)
+    r_cs   = ch_rz.r_cs
+    z_cs   = ch_rz.z_cs
+    r_rads = Float32.(ch_rz.r_rs)
 
     θ_sp = zeros(Float64, n_pts)
     for idx in 2:n_pts
