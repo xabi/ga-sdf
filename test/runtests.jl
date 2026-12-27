@@ -4,9 +4,11 @@ using GaSdf
 @testset "GaSdf Test Suite" begin
     include("test_pga_screw.jl")
     include("test_sparse_kernel.jl")
+    include("test_sparse_fields.jl")
     include("test_3mf.jl")
     include("test_dfm.jl")
     include("test_tpms_cell.jl")
+    include("test_tpms_fields.jl")
     include("test_lbm.jl")
     include("test_lbm_transport.jl")
     include("test_gyroid_friction.jl")

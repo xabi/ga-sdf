@@ -19,6 +19,9 @@
 
 const SPARSE_BLOCK_SIZE = 16
 
+# Shared indexing and block layout. Only SparseGrid carries SDF semantics.
+abstract type AbstractBlockGrid{T} end
+
 """
     SparseGrid(dims, xs, ys, zs; bg_value=1f0, block_size=16)
 
@@ -27,7 +30,7 @@ only chunks `block_size³` containing active narrow-band voxels are allocated.
 Indexing is 1-based and dense-compatible: `g[i,j,k]` returns the block's
 background value when unallocated; writes auto-allocate.
 """
-mutable struct SparseGrid
+mutable struct SparseGrid <: AbstractBlockGrid{Float32}
     block_size::Int
     dims::NTuple{3,Int}
     blocks::Dict{NTuple{3,Int}, Array{Float32,3}}
@@ -56,7 +59,7 @@ end
 
 Uniform grid spacing Δx [mm].
 """
-voxel_size(g::SparseGrid) = length(g.xs) > 1 ? Float32(g.xs[2] - g.xs[1]) : 1f0
+voxel_size(g::AbstractBlockGrid) = length(g.xs) > 1 ? Float32(g.xs[2] - g.xs[1]) : 1f0
 
 """
     empty_like(g::SparseGrid; bg_value=1f0) → SparseGrid
@@ -83,24 +86,24 @@ end
 
 # ── Array-like API ────────────────────────────────────────────────────────────
 
-Base.size(g::SparseGrid) = g.dims
-Base.size(g::SparseGrid, d::Int) = g.dims[d]
-Base.length(g::SparseGrid) = prod(g.dims)
-Base.axes(g::SparseGrid) = (Base.OneTo(g.dims[1]), Base.OneTo(g.dims[2]), Base.OneTo(g.dims[3]))
+Base.size(g::AbstractBlockGrid) = g.dims
+Base.size(g::AbstractBlockGrid, d::Int) = g.dims[d]
+Base.length(g::AbstractBlockGrid) = prod(g.dims)
+Base.axes(g::AbstractBlockGrid) = (Base.OneTo(g.dims[1]), Base.OneTo(g.dims[2]), Base.OneTo(g.dims[3]))
 Base.eltype(::SparseGrid) = Float32
 Base.eltype(::Type{SparseGrid}) = Float32
 
-@inline function _block_key(g::SparseGrid, i::Int, j::Int, k::Int)
+@inline function _block_key(g::AbstractBlockGrid, i::Int, j::Int, k::Int)
     B = g.block_size
     ((i - 1) ÷ B, (j - 1) ÷ B, (k - 1) ÷ B)
 end
 
-@inline function _local_idx(g::SparseGrid, i::Int, j::Int, k::Int)
+@inline function _local_idx(g::AbstractBlockGrid, i::Int, j::Int, k::Int)
     B = g.block_size
     ((i - 1) % B + 1, (j - 1) % B + 1, (k - 1) % B + 1)
 end
 
-@inline function Base.getindex(g::SparseGrid, i::Int, j::Int, k::Int)
+@inline function Base.getindex(g::AbstractBlockGrid, i::Int, j::Int, k::Int)
     @boundscheck (1 <= i <= g.dims[1] && 1 <= j <= g.dims[2] && 1 <= k <= g.dims[3]) ||
         throw(BoundsError(g, (i, j, k)))
     key = _block_key(g, i, j, k)
@@ -126,10 +129,10 @@ end
 
 # ── Stats / introspection ────────────────────────────────────────────────────
 
-active_blocks(g::SparseGrid) = pairs(g.blocks)
-n_active(g::SparseGrid) = length(g.blocks)
+active_blocks(g::AbstractBlockGrid) = pairs(g.blocks)
+n_active(g::AbstractBlockGrid) = length(g.blocks)
 
-function occupancy(g::SparseGrid)
+function occupancy(g::AbstractBlockGrid)
     B = g.block_size
     n_total = cld(g.dims[1], B) * cld(g.dims[2], B) * cld(g.dims[3], B)
     n_total == 0 ? 0.0 : Float64(n_active(g)) / Float64(n_total)
@@ -849,7 +852,7 @@ end
 
 # Read the 8 voxel corners of cell (i0..i0+1, j0..j0+1, k0..k0+1).
 # Uses a single block lookup when all 8 corners live inside the same B³ block.
-@inline function _cell_corners(g::SparseGrid, i0::Int, j0::Int, k0::Int)
+@inline function _cell_corners(g::AbstractBlockGrid, i0::Int, j0::Int, k0::Int)
     B = g.block_size
     bi = (i0 - 1) ÷ B
     bj = (j0 - 1) ÷ B
@@ -896,7 +899,11 @@ function sparse_sample(g::SparseGrid, p::Vec3)
     j0 = clamp(floor(Int, fy), 1, ny - 1); ty = fy - j0
     k0 = clamp(floor(Int, fz), 1, nz - 1); tz = fz - k0
 
-    c000, c100, c010, c110, c001, c101, c011, c111 = _cell_corners(g, i0, j0, k0)
+    _trilinear(_cell_corners(g, i0, j0, k0), tx, ty, tz)
+end
+
+@inline function _trilinear(corners, tx, ty, tz)
+    c000, c100, c010, c110, c001, c101, c011, c111 = corners
 
     c00 = c000 * (1f0 - tx) + c100 * tx
     c10 = c010 * (1f0 - tx) + c110 * tx
@@ -923,7 +930,11 @@ function _sparse_sample_and_grad(g::SparseGrid, p::Vec3)
     j0 = clamp(floor(Int, fy), 1, ny - 1); ty = fy - j0
     k0 = clamp(floor(Int, fz), 1, nz - 1); tz = fz - k0
 
-    c000, c100, c010, c110, c001, c101, c011, c111 = _cell_corners(g, i0, j0, k0)
+    _trilinear_grad(_cell_corners(g, i0, j0, k0), tx, ty, tz, 1f0 / dx)
+end
+
+@inline function _trilinear_grad(corners, tx, ty, tz, inv_dx)
+    c000, c100, c010, c110, c001, c101, c011, c111 = corners
 
     ox = 1f0 - tx; oy = 1f0 - ty; oz = 1f0 - tz
 
@@ -935,12 +946,11 @@ function _sparse_sample_and_grad(g::SparseGrid, p::Vec3)
     c1  = c01 * oy + c11 * ty
     val = c0 * oz + c1 * tz
 
-    inv_dx = 1f0 / dx
     gx = ((c100 - c000) * oy + (c110 - c010) * ty) * oz +
          ((c101 - c001) * oy + (c111 - c011) * ty) * tz
     gy = ((c10 - c00) * oz + (c11 - c01) * tz)
     gz = (c1 - c0)
-    (val, Vec3(gx * inv_dx, gy * inv_dx, gz * inv_dx))
+    (val, SVector(gx, gy, gz) .* inv_dx)
 end
 
 """

@@ -14,7 +14,7 @@
 ## Pistes à reprendre après la validation de l’échangeur
 
 - [ ] 🥈 **Généraliser la boucle de conception couplée.** Comparer [la boucle de l’échangeur](src/models/compact_hx_feedback.jl) à un deuxième modèle pour identifier les étapes communes entre proposition, construction, mesure, simulation et révision de la géométrie. Mutualiser progressivement l’historique des itérations, le suivi des contraintes et les indicateurs de convergence et de validation.
-- [ ] 🥉 **Associer des champs physiques à la grille voxel.** Représenter des champs scalaires (température, pression, épaisseur) et vectoriels (vitesse) dans le même repère que `SparseGrid`. Tester sur l’échangeur comment un champ de température peut guider une modification locale de la géométrie, puis en mesurer l’effet par une nouvelle simulation.
+- [x] 🥉 **Associer des champs physiques à la grille voxel.** [Champs scalaires et vectoriels](src/sparse_fields.jl) alignés sur `SparseGrid`. La [démo sur gyroïde 32³](examples/demo_tpms_fields.jl) utilise la température du fluide pour épaissir localement la paroi. À débit fixé, le nouveau calcul donne +1,25 % de conductance côté froid et +3,00 % de perte de charge sur une cellule. Les deux passages restent ouverts et séparés.
 
 ## Noyau géométrique (`SparseGrid` + `Lattice`)
 

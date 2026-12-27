@@ -104,7 +104,7 @@ function _write_stl(verts, tris, filename::String)
 end
 
 # VTK UnstructuredGrid (.vtu): indexed vertices + zlib compression, ParaView-native.
-function _write_vtk(verts, tris, filename::String)
+function _write_vtk(verts, tris, filename::String; fields=(;))
     mkpath(dirname(abspath(filename)))
     npts = length(verts)
     pts  = Matrix{Float32}(undef, 3, npts)
@@ -114,6 +114,11 @@ function _write_vtk(verts, tris, filename::String)
     cells = [MeshCell(VTKCellTypes.VTK_TRIANGLE, (Int(t[1]), Int(t[2]), Int(t[3]))) for t in tris]
     base  = endswith(filename, ".vtu") ? filename[1:end-4] : filename
     vtk_grid(base, pts, cells) do vtk
+        for (name, field) in pairs(fields)
+            values = [sparse_sample(field, Vec3(v)) for v in verts]
+            vtk[string(name), VTKPointData()] = field isa VectorField ?
+                reshape(reinterpret(Float64, values), 3, npts) : values
+        end
     end
     println("VTK : $base.vtu  ($npts vertices, $(length(cells)) faces)")
 end
@@ -481,7 +486,10 @@ export_stl(grid::SparseGrid, filename::String) =
 
 """
     export_vtk(grid, xs, ys, zs, filename)
-    export_vtk(grid::SparseGrid, filename)
+    export_vtk(grid::SparseGrid, filename; fields=(;), iso=0f0)
+
+Sample aligned scalar and vector fields at the isosurface vertices as VTK
+point data. Interpolation includes the field background at unassigned nodes.
 """
 function export_vtk(grid, xs, ys, zs, filename::String)
     verts, tris = _grid_to_mesh(grid, xs, ys, zs)
@@ -489,8 +497,14 @@ function export_vtk(grid, xs, ys, zs, filename::String)
     (n_verts = length(verts), n_tris = length(tris))
 end
 
-export_vtk(grid::SparseGrid, filename::String) =
-    export_vtk(grid, grid.xs, grid.ys, grid.zs, filename)
+function export_vtk(grid::SparseGrid, filename::String; fields::NamedTuple=(;), iso::Real=0f0)
+    for field in values(fields)
+        _check_field_grid(field, grid)
+    end
+    verts, tris = extract_mesh(grid; iso)
+    _write_vtk(verts, tris, filename; fields)
+    (n_verts=length(verts), n_tris=length(tris))
+end
 
 """
     decimate_stl(input_path::String; output=nothing, target_faces=nothing,

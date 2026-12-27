@@ -7,7 +7,7 @@
 ## Architecture globale (`src/GaSdf.jl`)
 
 Noyau léger 100 % CPU multithread (~2–3 s au chargement, sans dépendances lourdes) séparé en deux couches façon LEAP 71 (PicoGK / Noyron) :
-1. **Noyau géométrique + physique** : `pga.jl`, `ga_sdf.jl`, `sparse_grid.jl`, `lattice.jl`, `voxelizer.jl`, `mesh_export.jl`, `physics/`.
+1. **Noyau géométrique + physique** : `pga.jl`, `ga_sdf.jl`, `sparse_grid.jl`, `sparse_fields.jl`, `lattice.jl`, `voxelizer.jl`, `mesh_export.jl`, `physics/`.
 2. **Modèles d’ingénierie couplés** (`src/models/`) : `Spec → size_* → build_* → verify_* → export_*`.
 
 ---
@@ -47,6 +47,13 @@ Noyau léger 100 % CPU multithread (~2–3 s au chargement, sans dépendances lo
 - **Booléens sparse** : `sparse_union!`/`sparse_union` (`sparse_min!`), `sparse_intersect!`/`sparse_intersect`, `sparse_subtract!`/`sparse_subtract`, `sparse_smooth_union!`/`sparse_smooth_union`, `sparse_negate!`/`sparse_negate`, `sparse_erase_where_negative!`
 - **Morphologie & re-distanciation** : `sparse_redistance!` (Fast Sweeping Godunov Eikonal 3D narrow-band), `sparse_offset`, `sparse_double_offset`, `sparse_fillet`, `sparse_round`, `sparse_smooth`, `sparse_shell` (`:inward` / `:outward` / `:symmetric`)
 - **Requêtes** : `sparse_sample` (trilinéaire, raccourci mono-bloc), `sparse_normal` (gradient centré), `sparse_closest_point(g, p; iso, tol, max_iters)` (branch-and-bound sur blocs candidats + projection tangentielle monotone via gradient trilinéaire exact → `(found, point, distance, signed_distance, normal)` ; reconstruit la liste des blocs candidats à chaque appel), `sparse_raycast(g, origin, dir; iso, t_min, t_max, step, tol)` (saut exact de blocs uniformes + marche sous-voxel + bissection → `(hit, t, point, normal)` ; détecte toute corde `≥ step`, réduire `step` pour les effleurements plus courts), `sparse_volume_mm3`, `sparse_surface_area_mm2(g; iso)` (Marching Cubes sparse par blocs en `O(threads × B³)` RAM), `sparse_bbox`
+
+## src/sparse_fields.jl — Champs physiques sur la grille voxel
+
+- `ScalarField(g; bg_value=0.0)` et `VectorField(g; bg_value=(0,0,0))` partagent les axes en mm de `g::SparseGrid`, ses dimensions et sa taille de bloc. Garder les axes fixes. Les blocs de valeurs (`Float64` ou `SVector{3,Float64}`) sont indépendants du signe et de la bande active du SDF. Écriture par `f[i,j,k]` ou `f[I]` avec `I::CartesianIndex{3}`. Une lecture ne crée aucun bloc.
+- `sparse_sample(f, p::Vec3)` interpole les huit valeurs, fond compris. `field_gradient(T, p)` donne le gradient analytique de cette interpolation en unités du champ par mm. Hors des axes, la valeur est le fond et le gradient est nul.
+- `field_stats(f; mask)` ou `field_stats(f, g; region=:solid, mask=nothing)` donne `count, sum, mean, minimum, maximum`, composante par composante. Le fond compte dans les statistiques. La sélection vide donne une somme nulle et `missing` pour la moyenne et les extrêmes. Le masque booléen se combine avec `:all`, `:solid` (SDF < 0) ou `:fluid` (SDF ≥ 0, extérieur inclus). Utiliser un masque pour isoler un circuit.
+- `export_vtk(g, "surface.vtu"; fields=(temperature=T, vitesse=u), iso=0f0)` projette les champs sur les sommets de l’isosurface. Prévoir des valeurs de part et d’autre de l’interface pour éviter de mélanger un fond arbitraire avec les mesures.
 
 ---
 
@@ -105,6 +112,18 @@ Noyau léger 100 % CPU multithread (~2–3 s au chargement, sans dépendances lo
 - Les fractions `porosity_hot`, `porosity_cold`, `porosity_total` et `solid_fraction` sont rapportées au volume total de la cellule. Le comptage utilise les centres de N³ voxels.
 - Marching Cubes mesure la surface médiane `a_mid_m2_m3` et les deux surfaces mouillées `a_hot_m2_m3` et `a_cold_m2_m3` en m²/m³, sans fermer les faces périodiques. Comparer la médiane à `sizing.a_surf_m2_m3` et chaque porosité à `sizing.porosity_fluid`.
 - `julia --project=. examples/measure_tpms_cell.jl` compare le dimensionnement et la géométrie de Schwarz D (`:schwartz_d`) et du gyroïde (`:gyroid`) à 256³ points. Le calcul ne modifie pas le dimensionnement.
+
+### [Température et vitesse sur une cellule de l’échangeur](../examples/demo_tpms_fields.jl)
+
+`julia -t 4 --project=. examples/demo_tpms_fields.jl` simule le passage froid d’un gyroïde périodique 32³ (pas 8 mm, paroi nominale 1,2 mm, eau à 20 °C, 6 × 10⁻⁸ m³/s). La démo associe aux sites LBM leur vitesse et la température issue de `periodic_heat` (paroi à 293,15 K à z = 0, gradient 1 K/m). Elle choisit le voxel voisin de la paroi où l’écart paroi–fluide est maximal et ajoute de la matière côté froid sur un rayon de 1,5 mm. Le décalage du champ implicite atteint 0,35 mm au centre. Les deux masques sont contrôlés aux raccords périodiques et le calcul LBM puis thermique est répété au même débit.
+
+| Mesure par cellule | Avant | Après |
+|---|---:|---:|
+| Voxels froids | 10 128 | 10 074 |
+| Conductance convective froide hA (W/K) | 0,180264 | 0,182520 |
+| Perte de charge froide (Pa) | 0,203819 | 0,209932 |
+
+Le produit hA vaut le flux thermique divisé par l’écart de température de mélange à la paroi. À débit et gradient de paroi imposés, la chaleur échangée par période est fixée. Le gain de conductance (+1,25 %) s’accompagne d’une hausse de perte de charge (+3,00 %). Ce résultat sur une seule grille à faible débit ne prédit pas la puissance de l’échangeur de 5 kW.
 
 ### `compact_hx_feedback.jl` — Dimensionnement avec rétroaction géométrique
 - `solve_compact_hx(spec; feedback=true, max_iterations=20, tolerance=0.01, samples_per_axis=128, resolution=0.6f0, verbose=true)` réutilise la recherche de `size_compact_hx`. Avec `feedback=false`, il construit et vérifie la référence analytique.

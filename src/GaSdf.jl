@@ -26,6 +26,7 @@ import .PGA: (∧), (∨)
 include("ga_sdf.jl")
 include("gpu_backend.jl")
 include("sparse_grid.jl")
+include("sparse_fields.jl")
 include("lattice.jl")
 include("voxelizer.jl")
 include("mesh_export.jl")
@@ -67,6 +68,7 @@ export HAS_CUDA, HAS_METAL, GPU_BACKEND, gpu_info
 # Sparse voxel storage (PicoGK-style Voxels kernel)
 export SparseGrid, densify, sparsify, active_blocks, n_active, occupancy, memory_bytes
 export voxel_size, empty_like, sparse_compact!
+export ScalarField, VectorField, field_gradient, field_stats
 export sparse_min!, sparse_union!, sparse_union
 export sparse_intersect!, sparse_intersect
 export sparse_subtract!, sparse_subtract
