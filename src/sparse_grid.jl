@@ -12,7 +12,9 @@
 #                    sparse_smooth_union!, sparse_negate! (+ non-mutating)
 #    - Morphology  : sparse_redistance!, sparse_offset, sparse_double_offset,
 #                    sparse_fillet, sparse_round, sparse_smooth, sparse_shell
-#    - Queries     : sparse_sample, sparse_normal, sparse_volume_mm3, sparse_bbox
+#    - Queries     : sparse_sample, sparse_normal, sparse_closest_point,
+#                    sparse_raycast, sparse_volume_mm3, sparse_surface_area_mm2,
+#                    sparse_bbox
 #    - Maintenance : empty_like, copy, sparse_compact!, voxel_size
 
 const SPARSE_BLOCK_SIZE = 16
@@ -780,6 +782,101 @@ end
 
 # ── Queries on SparseGrid (PicoGK-style) ─────────────────────────────────────
 
+# Collect all block keys (bi, bj, bk) whose (B+1)³ tile may straddle `iso`,
+# including halo neighbors of allocated blocks and sign changes across `bg_blocks`.
+function _surface_candidate_blocks(g::SparseGrid, iso::Float32)
+    B = g.block_size
+    nx, ny, nz = g.dims
+    nbx = cld(nx, B); nby = cld(ny, B); nbz = cld(nz, B)
+
+    candidate_set = Set{NTuple{3,Int}}(keys(g.blocks))
+    for (bi, bj, bk) in keys(g.blocks)
+        for dk in -1:0, dj in -1:0, di in -1:0
+            (di == 0 && dj == 0 && dk == 0) && continue
+            ni, nj, nk = bi + di, bj + dj, bk + dk
+            if 0 <= ni < nbx && 0 <= nj < nby && 0 <= nk < nbz
+                push!(candidate_set, (ni, nj, nk))
+            end
+        end
+    end
+    for (key, bg) in g.bg_blocks
+        haskey(g.blocks, key) && continue
+        bi, bj, bk = key
+        if bg == iso
+            for dk in -1:0, dj in -1:0, di in -1:0
+                ni, nj, nk = bi + di, bj + dj, bk + dk
+                if 0 <= ni < nbx && 0 <= nj < nby && 0 <= nk < nbz
+                    push!(candidate_set, (ni, nj, nk))
+                end
+            end
+            continue
+        end
+        s0 = bg < iso
+        # High-side (+x/+y/+z) neighbors read by `key`'s (B+1)³ tile
+        for dk in 0:1, dj in 0:1, di in 0:1
+            (di == 0 && dj == 0 && dk == 0) && continue
+            nb = (bi + di, bj + dj, bk + dk)
+            (nb[1] >= nbx || nb[2] >= nby || nb[3] >= nbz) && continue
+            if haskey(g.blocks, nb) || (_bg_for_key(g, nb) < iso) != s0
+                push!(candidate_set, key)
+                break
+            end
+        end
+        # Low-side (-x/-y/-z) unallocated neighbors whose tile reads `key`
+        for dk in -1:0, dj in -1:0, di in -1:0
+            (di == 0 && dj == 0 && dk == 0) && continue
+            nb = (bi + di, bj + dj, bk + dk)
+            (nb[1] < 0 || nb[2] < 0 || nb[3] < 0) && continue
+            haskey(g.blocks, nb) && continue
+            if (_bg_for_key(g, nb) < iso) != s0
+                push!(candidate_set, nb)
+            end
+        end
+    end
+    collect(candidate_set)
+end
+
+@inline function _grid_bounds(g::SparseGrid)
+    (Vec3(g.xs[1], g.ys[1], g.zs[1]),
+     Vec3(g.xs[end], g.ys[end], g.zs[end]))
+end
+
+@inline function _clamp_to_grid(g::SparseGrid, p::Vec3)
+    Vec3(clamp(p[1], g.xs[1], g.xs[end]),
+         clamp(p[2], g.ys[1], g.ys[end]),
+         clamp(p[3], g.zs[1], g.zs[end]))
+end
+
+# Read the 8 voxel corners of cell (i0..i0+1, j0..j0+1, k0..k0+1).
+# Uses a single block lookup when all 8 corners live inside the same B³ block.
+@inline function _cell_corners(g::SparseGrid, i0::Int, j0::Int, k0::Int)
+    B = g.block_size
+    bi = (i0 - 1) ÷ B
+    bj = (j0 - 1) ÷ B
+    bk = (k0 - 1) ÷ B
+    if i0 ÷ B == bi && j0 ÷ B == bj && k0 ÷ B == bk
+        key = (bi, bj, bk)
+        blk = get(g.blocks, key, nothing)
+        if blk === nothing
+            v = _bg_for_key(g, key)
+            return (v, v, v, v, v, v, v, v)
+        end
+        li = (i0 - 1) % B + 1
+        lj = (j0 - 1) % B + 1
+        lk = (k0 - 1) % B + 1
+        @inbounds return (
+            blk[li,   lj,   lk  ], blk[li+1, lj,   lk  ],
+            blk[li,   lj+1, lk  ], blk[li+1, lj+1, lk  ],
+            blk[li,   lj,   lk+1], blk[li+1, lj,   lk+1],
+            blk[li,   lj+1, lk+1], blk[li+1, lj+1, lk+1],
+        )
+    end
+    (g[i0,   j0,   k0  ], g[i0+1, j0,   k0  ],
+     g[i0,   j0+1, k0  ], g[i0+1, j0+1, k0  ],
+     g[i0,   j0,   k0+1], g[i0+1, j0,   k0+1],
+     g[i0,   j0+1, k0+1], g[i0+1, j0+1, k0+1])
+end
+
 """
     sparse_sample(g::SparseGrid, p::Vec3) → Float32
 
@@ -788,6 +885,7 @@ Returns `g.bg_value` outside grid bounds.
 """
 function sparse_sample(g::SparseGrid, p::Vec3)
     nx, ny, nz = g.dims
+    (nx < 2 || ny < 2 || nz < 2) && return g.bg_value
     dx = voxel_size(g)
     fx = (p[1] - g.xs[1]) / dx + 1f0
     fy = (p[2] - g.ys[1]) / dx + 1f0
@@ -798,10 +896,7 @@ function sparse_sample(g::SparseGrid, p::Vec3)
     j0 = clamp(floor(Int, fy), 1, ny - 1); ty = fy - j0
     k0 = clamp(floor(Int, fz), 1, nz - 1); tz = fz - k0
 
-    c000 = g[i0,   j0,   k0  ]; c100 = g[i0+1, j0,   k0  ]
-    c010 = g[i0,   j0+1, k0  ]; c110 = g[i0+1, j0+1, k0  ]
-    c001 = g[i0,   j0,   k0+1]; c101 = g[i0+1, j0,   k0+1]
-    c011 = g[i0,   j0+1, k0+1]; c111 = g[i0+1, j0+1, k0+1]
+    c000, c100, c010, c110, c001, c101, c011, c111 = _cell_corners(g, i0, j0, k0)
 
     c00 = c000 * (1f0 - tx) + c100 * tx
     c10 = c010 * (1f0 - tx) + c110 * tx
@@ -811,6 +906,41 @@ function sparse_sample(g::SparseGrid, p::Vec3)
     c0 = c00 * (1f0 - ty) + c10 * ty
     c1 = c01 * (1f0 - ty) + c11 * ty
     c0 * (1f0 - tz) + c1 * tz
+end
+
+# Exact trilinear value and analytical gradient ∇f(p) [1] inside grid bounds.
+function _sparse_sample_and_grad(g::SparseGrid, p::Vec3)
+    nx, ny, nz = g.dims
+    (nx < 2 || ny < 2 || nz < 2) && return (g.bg_value, Vec3(0f0, 0f0, 0f0))
+    dx = voxel_size(g)
+    fx = (p[1] - g.xs[1]) / dx + 1f0
+    fy = (p[2] - g.ys[1]) / dx + 1f0
+    fz = (p[3] - g.zs[1]) / dx + 1f0
+    (fx < 1f0 || fx > nx || fy < 1f0 || fy > ny || fz < 1f0 || fz > nz) &&
+        return (g.bg_value, Vec3(0f0, 0f0, 0f0))
+
+    i0 = clamp(floor(Int, fx), 1, nx - 1); tx = fx - i0
+    j0 = clamp(floor(Int, fy), 1, ny - 1); ty = fy - j0
+    k0 = clamp(floor(Int, fz), 1, nz - 1); tz = fz - k0
+
+    c000, c100, c010, c110, c001, c101, c011, c111 = _cell_corners(g, i0, j0, k0)
+
+    ox = 1f0 - tx; oy = 1f0 - ty; oz = 1f0 - tz
+
+    c00 = c000 * ox + c100 * tx
+    c10 = c010 * ox + c110 * tx
+    c01 = c001 * ox + c101 * tx
+    c11 = c011 * ox + c111 * tx
+    c0  = c00 * oy + c10 * ty
+    c1  = c01 * oy + c11 * ty
+    val = c0 * oz + c1 * tz
+
+    inv_dx = 1f0 / dx
+    gx = ((c100 - c000) * oy + (c110 - c010) * ty) * oz +
+         ((c101 - c001) * oy + (c111 - c011) * ty) * tz
+    gy = ((c10 - c00) * oz + (c11 - c01) * tz)
+    gz = (c1 - c0)
+    (val, Vec3(gx * inv_dx, gy * inv_dx, gz * inv_dx))
 end
 
 """
@@ -914,4 +1044,563 @@ function sparse_bbox(g::SparseGrid)
     i_max == 0 && return (Vec3(0f0, 0f0, 0f0), Vec3(0f0, 0f0, 0f0))
     (Vec3(g.xs[i_min], g.ys[j_min], g.zs[k_min]),
      Vec3(g.xs[i_max], g.ys[j_max], g.zs[k_max]))
+end
+
+"""
+    sparse_surface_area_mm2(g::SparseGrid; iso=0f0) → Float64
+
+Estimate the surface area of the `iso` isosurface of `g` in mm² directly over
+active sparse blocks via block-wise Marching Cubes, without materializing the
+full global triangle mesh in RAM. Peak memory is `O(threads × B³)`.
+"""
+function sparse_surface_area_mm2(g::SparseGrid; iso::Real = 0f0)
+    iso_f = Float32(iso)
+    keys_vec = _surface_candidate_blocks(g, iso_f)
+    isempty(keys_vec) && return 0.0
+
+    B = g.block_size
+    nx, ny, nz = g.dims
+    nthreads = Threads.maxthreadid()
+    tl_area = zeros(Float64, nthreads)
+
+    Threads.@threads :static for idx in eachindex(keys_vec)
+        tid = Threads.threadid()
+        bi, bj, bk = keys_vec[idx]
+        i0 = bi * B + 1; i1 = min(i0 + B, nx)
+        j0 = bj * B + 1; j1 = min(j0 + B, ny)
+        k0 = bk * B + 1; k1 = min(k0 + B, nz)
+        (i1 < i0 + 1 || j1 < j0 + 1 || k1 < k0 + 1) && continue
+
+        ni = i1 - i0 + 1
+        nj = j1 - j0 + 1
+        nk = k1 - k0 + 1
+        tile = Array{Float32,3}(undef, ni, nj, nk)
+        all_pos = true; all_neg = true
+        @inbounds for kk in 1:nk, jj in 1:nj, ii in 1:ni
+            v = g[i0 + ii - 1, j0 + jj - 1, k0 + kk - 1]
+            tile[ii, jj, kk] = v
+            v > iso_f || (all_pos = false)
+            v < iso_f || (all_neg = false)
+        end
+        (all_pos || all_neg) && continue
+
+        xs_slice = @view g.xs[i0:i1]
+        ys_slice = @view g.ys[j0:j1]
+        zs_slice = @view g.zs[k0:k1]
+        verts, tris = isosurface(tile, MarchingCubes(iso=iso_f), xs_slice, ys_slice, zs_slice)
+        acc = 0.0
+        @inbounds for t in tris
+            v1 = verts[Int(t[1])]
+            v2 = verts[Int(t[2])]
+            v3 = verts[Int(t[3])]
+            e1x = Float64(v2[1]) - Float64(v1[1])
+            e1y = Float64(v2[2]) - Float64(v1[2])
+            e1z = Float64(v2[3]) - Float64(v1[3])
+            e2x = Float64(v3[1]) - Float64(v1[1])
+            e2y = Float64(v3[2]) - Float64(v1[2])
+            e2z = Float64(v3[3]) - Float64(v1[3])
+            cx = e1y * e2z - e1z * e2y
+            cy = e1z * e2x - e1x * e2z
+            cz = e1x * e2y - e1y * e2x
+            acc += 0.5 * sqrt(cx * cx + cy * cy + cz * cz)
+        end
+        tl_area[tid] += acc
+    end
+
+    sum(tl_area)
+end
+
+# ── Raycasting on SparseGrid ─────────────────────────────────────────────────
+
+@inline function _ray_aabb(origin::Vec3, dir::Vec3, bmin::Vec3, bmax::Vec3,
+                           t_min::Float32, t_max::Float32)
+    t_enter = t_min
+    t_exit  = t_max
+    @inbounds for a in 1:3
+        da = dir[a]
+        oa = origin[a]
+        if abs(da) < 1f-12
+            (oa < bmin[a] || oa > bmax[a]) && return (false, Inf32, -Inf32)
+        else
+            inv_d = 1f0 / da
+            t1 = (bmin[a] - oa) * inv_d
+            t2 = (bmax[a] - oa) * inv_d
+            if t1 > t2
+                t1, t2 = t2, t1
+            end
+            t1 > t_enter && (t_enter = t1)
+            t2 < t_exit  && (t_exit  = t2)
+            t_enter > t_exit && return (false, Inf32, -Inf32)
+        end
+    end
+    (true, t_enter, t_exit)
+end
+
+# True iff block (bi,bj,bk) and its (+0:1)³ halo are unallocated and strictly on
+# side `s0` of `iso_f` by more than `tol_f` — guaranteeing zero crossings inside.
+@inline function _ray_block_can_skip(g::SparseGrid, bi::Int, bj::Int, bk::Int,
+                                     nbx::Int, nby::Int, nbz::Int,
+                                     iso_f::Float32, s0::Bool, tol_f::Float32)
+    for dk in 0:1
+        nk = bk + dk
+        nk >= nbz && continue
+        for dj in 0:1
+            nj = bj + dj
+            nj >= nby && continue
+            for di in 0:1
+                ni = bi + di
+                ni >= nbx && continue
+                nb = (ni, nj, nk)
+                haskey(g.blocks, nb) && return false
+                fv = _bg_for_key(g, nb) - iso_f
+                (abs(fv) <= tol_f || (fv < 0f0) != s0) && return false
+            end
+        end
+    end
+    true
+end
+
+@inline function _ray_block_exit_t(origin::Vec3, d_hat::Vec3, bmin::Vec3,
+                                   blk_w::Float32, bi::Int, bj::Int, bk::Int)
+    t_exit = Inf32
+    if d_hat[1] > 1f-12
+        tx = (bmin[1] + Float32(bi + 1) * blk_w - origin[1]) / d_hat[1]
+        tx < t_exit && (t_exit = tx)
+    elseif d_hat[1] < -1f-12
+        tx = (bmin[1] + Float32(bi) * blk_w - origin[1]) / d_hat[1]
+        tx < t_exit && (t_exit = tx)
+    end
+    if d_hat[2] > 1f-12
+        ty = (bmin[2] + Float32(bj + 1) * blk_w - origin[2]) / d_hat[2]
+        ty < t_exit && (t_exit = ty)
+    elseif d_hat[2] < -1f-12
+        ty = (bmin[2] + Float32(bj) * blk_w - origin[2]) / d_hat[2]
+        ty < t_exit && (t_exit = ty)
+    end
+    if d_hat[3] > 1f-12
+        tz = (bmin[3] + Float32(bk + 1) * blk_w - origin[3]) / d_hat[3]
+        tz < t_exit && (t_exit = tz)
+    elseif d_hat[3] < -1f-12
+        tz = (bmin[3] + Float32(bk) * blk_w - origin[3]) / d_hat[3]
+        tz < t_exit && (t_exit = tz)
+    end
+    t_exit
+end
+
+@inline _ray_sample(g::SparseGrid, origin::Vec3, d_hat::Vec3, t::Float32, iso_f::Float32) =
+    sparse_sample(g, _clamp_to_grid(g, origin + t * d_hat)) - iso_f
+
+function _raycast_bisect(g::SparseGrid, origin::Vec3, d_hat::Vec3, iso_f::Float32,
+                         t_lo::Float32, f_lo::Float32, t_hi::Float32, f_hi::Float32,
+                         tol_f::Float32)
+    s_lo = f_lo < 0f0
+    for _ in 1:24
+        t_mid = 0.5f0 * (t_lo + t_hi)
+        f_mid = _ray_sample(g, origin, d_hat, t_mid, iso_f)
+        if abs(f_mid) <= tol_f || (t_hi - t_lo) <= tol_f
+            return t_mid
+        end
+        if (f_mid < 0f0) == s_lo
+            t_lo = t_mid
+        else
+            t_hi = t_mid
+        end
+    end
+    0.5f0 * (t_lo + t_hi)
+end
+
+@inline function _raycast_hit(g::SparseGrid, origin::Vec3, d_hat::Vec3, t::Float32)
+    pt = _clamp_to_grid(g, origin + t * d_hat)
+    (hit = true, t = t, point = pt, normal = sparse_normal(g, pt))
+end
+
+"""
+    sparse_raycast(g::SparseGrid, origin::Vec3, dir::Vec3;
+                   iso=0f0, t_min=0f0, t_max=Inf32,
+                   step=0.5f0 * voxel_size(g), tol=1f-4 * voxel_size(g))
+        → (hit::Bool, t::Float32, point::Vec3, normal::Vec3)
+
+Cast a ray `origin + t * normalize(dir)` (`t ∈ [t_min, t_max]` in mm) against
+the `iso` isosurface of `g`.
+
+Uses exact block-level skipping over uniform unallocated chunks (`bg_blocks`),
+fixed sub-voxel marching (`step`, tunnel-proof even on non-Lipschitz or un-redistanced
+SDFs) inside active blocks, and bisection refinement to `tol`. Works from both
+outside (`f > iso`) and inside (`f < iso`, e.g. wall-thickness or cavity queries).
+"""
+function sparse_raycast(g::SparseGrid, origin::Vec3, dir::Vec3;
+                        iso::Real = 0f0,
+                        t_min::Real = 0f0,
+                        t_max::Real = Inf32,
+                        step::Real = 0.5f0 * voxel_size(g),
+                        tol::Real = 1f-4 * voxel_size(g))
+    miss = (hit = false, t = Inf32, point = Vec3(0f0, 0f0, 0f0), normal = Vec3(0f0, 0f0, 0f0))
+
+    dn = norm(dir)
+    dn > 1f-12 || throw(ArgumentError("sparse_raycast: dir must be non-zero"))
+    d_hat = dir / dn
+
+    nx, ny, nz = g.dims
+    (nx < 2 || ny < 2 || nz < 2) && return miss
+
+    tmin = Float32(t_min)
+    tmax = Float32(t_max)
+    tmax < tmin && return miss
+
+    dx = voxel_size(g)
+    iso_f = Float32(iso)
+    tol_f = max(Float32(tol), 1f-6 * dx)
+    step_dt = max(Float32(step), 1f-4 * dx)
+
+    bmin, bmax = _grid_bounds(g)
+    ok, t_enter, t_exit = _ray_aabb(origin, d_hat, bmin, bmax, tmin, tmax)
+    ok || return miss
+
+    t_cur = t_enter
+    f_cur = _ray_sample(g, origin, d_hat, t_cur, iso_f)
+    if abs(f_cur) <= tol_f
+        return _raycast_hit(g, origin, d_hat, t_cur)
+    end
+    # Ray entered the grid from outside directly into opposite-sign material on the boundary face
+    if t_enter > tmin
+        f_bg = g.bg_value - iso_f
+        if abs(f_bg) > tol_f && ((f_bg < 0f0) != (f_cur < 0f0))
+            return _raycast_hit(g, origin, d_hat, t_cur)
+        end
+    end
+
+    s0 = f_cur < 0f0
+    B = g.block_size
+    blk_w = Float32(B) * dx
+    nbx = cld(nx, B); nby = cld(ny, B); nbz = cld(nz, B)
+    nudge = max(1f-4 * dx, 1f-6 * max(1f0, abs(t_exit)))
+
+    while t_cur < t_exit
+        t_start = t_cur
+        t_probe = min(t_cur + nudge, t_exit)
+        p_probe = _clamp_to_grid(g, origin + t_probe * d_hat)
+        bi = clamp(floor(Int, (p_probe[1] - bmin[1]) / blk_w), 0, nbx - 1)
+        bj = clamp(floor(Int, (p_probe[2] - bmin[2]) / blk_w), 0, nby - 1)
+        bk = clamp(floor(Int, (p_probe[3] - bmin[3]) / blk_w), 0, nbz - 1)
+
+        t_blk_exit = _ray_block_exit_t(origin, d_hat, bmin, blk_w, bi, bj, bk)
+        t_seg_end = min(t_blk_exit, t_exit)
+        if t_seg_end <= t_cur
+            t_seg_end = min(t_cur + step_dt, t_exit)
+        end
+
+        if _ray_block_can_skip(g, bi, bj, bk, nbx, nby, nbz, iso_f, s0, tol_f)
+            t_prev = t_cur
+            f_prev = f_cur
+            t_cur = t_seg_end
+            f_cur = _ray_sample(g, origin, d_hat, t_cur, iso_f)
+            if abs(f_cur) <= tol_f
+                return _raycast_hit(g, origin, d_hat, t_cur)
+            elseif (f_cur < 0f0) != s0
+                t_lo = max(t_prev, t_cur - 2f0 * dx)
+                f_lo = _ray_sample(g, origin, d_hat, t_lo, iso_f)
+                if (f_lo < 0f0) != s0
+                    t_lo = t_prev; f_lo = f_prev
+                end
+                t_hit = _raycast_bisect(g, origin, d_hat, iso_f, t_lo, f_lo, t_cur, f_cur, tol_f)
+                return _raycast_hit(g, origin, d_hat, t_hit)
+            end
+        else
+            while t_cur < t_seg_end
+                t_next = min(t_cur + step_dt, t_seg_end)
+                f_next = _ray_sample(g, origin, d_hat, t_next, iso_f)
+                if abs(f_next) <= tol_f
+                    return _raycast_hit(g, origin, d_hat, t_next)
+                elseif (f_next < 0f0) != s0
+                    t_hit = _raycast_bisect(g, origin, d_hat, iso_f, t_cur, f_cur, t_next, f_next, tol_f)
+                    return _raycast_hit(g, origin, d_hat, t_hit)
+                end
+                t_cur = t_next
+                f_cur = f_next
+            end
+        end
+
+        if t_cur <= t_start
+            t_cur = min(t_start + nudge, t_exit)
+            f_cur = _ray_sample(g, origin, d_hat, t_cur, iso_f)
+            if abs(f_cur) <= tol_f
+                return _raycast_hit(g, origin, d_hat, t_cur)
+            elseif (f_cur < 0f0) != s0
+                t_hit = _raycast_bisect(g, origin, d_hat, iso_f, t_start, s0 ? -1f0 : 1f0, t_cur, f_cur, tol_f)
+                return _raycast_hit(g, origin, d_hat, t_hit)
+            end
+        end
+    end
+
+    miss
+end
+
+# ── Closest Point on Surface for SparseGrid ──────────────────────────────────
+
+@inline function _block_tile_d2(g::SparseGrid, key::NTuple{3,Int}, p::Vec3)
+    B = g.block_size
+    nx, ny, nz = g.dims
+    bi, bj, bk = key
+    i0 = bi * B + 1; i1 = min(i0 + B, nx)
+    j0 = bj * B + 1; j1 = min(j0 + B, ny)
+    k0 = bk * B + 1; k1 = min(k0 + B, nz)
+    x_lo = g.xs[i0]; x_hi = g.xs[i1]
+    y_lo = g.ys[j0]; y_hi = g.ys[j1]
+    z_lo = g.zs[k0]; z_hi = g.zs[k1]
+    dx_b = p[1] < x_lo ? (x_lo - p[1]) : (p[1] > x_hi ? (p[1] - x_hi) : 0f0)
+    dy_b = p[2] < y_lo ? (y_lo - p[2]) : (p[2] > y_hi ? (p[2] - y_hi) : 0f0)
+    dz_b = p[3] < z_lo ? (z_lo - p[3]) : (p[3] > z_hi ? (p[3] - z_hi) : 0f0)
+    dx_b * dx_b + dy_b * dy_b + dz_b * dz_b
+end
+
+@inline function _insert_cp_seed!(seeds::Vector{Tuple{Float32,Vec3}},
+                                  best_d2::Base.RefValue{Float32},
+                                  q::Vec3, p::Vec3, dx::Float32)
+    dq = q - p
+    d2 = dot(dq, dq)
+    if d2 < best_d2[]
+        best_d2[] = d2
+    end
+    cutoff_d = sqrt(best_d2[]) + dx
+    d2 > cutoff_d * cutoff_d && return
+
+    sep2 = (1.5f0 * dx)^2
+    @inbounds for idx in eachindex(seeds)
+        sd2, sq = seeds[idx]
+        diff = q - sq
+        if dot(diff, diff) <= sep2
+            if d2 < sd2
+                seeds[idx] = (d2, q)
+            end
+            return
+        end
+    end
+    if length(seeds) < 4
+        push!(seeds, (d2, q))
+    else
+        worst_idx = 1
+        worst_d2 = seeds[1][1]
+        @inbounds for idx in 2:length(seeds)
+            if seeds[idx][1] > worst_d2
+                worst_d2 = seeds[idx][1]
+                worst_idx = idx
+            end
+        end
+        if d2 < worst_d2
+            seeds[worst_idx] = (d2, q)
+        end
+    end
+end
+
+function _scan_block_crossings!(tile::Array{Float32,3}, g::SparseGrid,
+                                key::NTuple{3,Int}, p::Vec3, iso_f::Float32,
+                                dx::Float32,
+                                seeds::Vector{Tuple{Float32,Vec3}},
+                                best_d2::Base.RefValue{Float32})
+    B = g.block_size
+    nx, ny, nz = g.dims
+    bi, bj, bk = key
+    i0 = bi * B + 1; i1 = min(i0 + B, nx)
+    j0 = bj * B + 1; j1 = min(j0 + B, ny)
+    k0 = bk * B + 1; k1 = min(k0 + B, nz)
+    ni = i1 - i0 + 1
+    nj = j1 - j0 + 1
+    nk = k1 - k0 + 1
+
+    all_pos = true; all_neg = true
+    @inbounds for kk in 1:nk, jj in 1:nj, ii in 1:ni
+        v = g[i0 + ii - 1, j0 + jj - 1, k0 + kk - 1] - iso_f
+        tile[ii, jj, kk] = v
+        v > 0f0 || (all_pos = false)
+        v < 0f0 || (all_neg = false)
+    end
+    (all_pos || all_neg) && return
+
+    @inbounds for kk in 1:nk
+        zk = g.zs[k0 + kk - 1]
+        for jj in 1:nj
+            yj = g.ys[j0 + jj - 1]
+            for ii in 1:ni
+                xi = g.xs[i0 + ii - 1]
+                v0 = tile[ii, jj, kk]
+                if v0 == 0f0
+                    _insert_cp_seed!(seeds, best_d2, Vec3(xi, yj, zk), p, dx)
+                    continue
+                end
+                s0 = v0 < 0f0
+                if ii < ni
+                    v1 = tile[ii + 1, jj, kk]
+                    if v1 != 0f0 && (v1 < 0f0) != s0
+                        t = abs(v0) / (abs(v0) + abs(v1))
+                        _insert_cp_seed!(seeds, best_d2, Vec3(xi + t * dx, yj, zk), p, dx)
+                    end
+                end
+                if jj < nj
+                    v1 = tile[ii, jj + 1, kk]
+                    if v1 != 0f0 && (v1 < 0f0) != s0
+                        t = abs(v0) / (abs(v0) + abs(v1))
+                        _insert_cp_seed!(seeds, best_d2, Vec3(xi, yj + t * dx, zk), p, dx)
+                    end
+                end
+                if kk < nk
+                    v1 = tile[ii, jj, kk + 1]
+                    if v1 != 0f0 && (v1 < 0f0) != s0
+                        t = abs(v0) / (abs(v0) + abs(v1))
+                        _insert_cp_seed!(seeds, best_d2, Vec3(xi, yj, zk + t * dx), p, dx)
+                    end
+                end
+            end
+        end
+    end
+end
+
+# Project point `q` onto the trilinear isosurface `sparse_sample(g, q) == iso_f`
+# via damped Newton iterations using the exact trilinear gradient.
+function _project_to_iso(g::SparseGrid, q::Vec3, iso_f::Float32,
+                         dx::Float32, tol_f::Float32; n_steps::Int = 8)
+    max_step = 0.5f0 * dx
+    q_cur = _clamp_to_grid(g, q)
+    for _ in 1:n_steps
+        val, grad = _sparse_sample_and_grad(g, q_cur)
+        f = val - iso_f
+        abs(f) <= tol_f && return q_cur
+        g2 = dot(grad, grad)
+        g2 < 1f-12 && return q_cur
+        step_v = -(f / g2) * grad
+        sn = norm(step_v)
+        if sn > max_step
+            step_v = step_v * (max_step / sn)
+        end
+        q_cur = _clamp_to_grid(g, q_cur + step_v)
+    end
+    q_cur
+end
+
+function _refine_closest_point(g::SparseGrid, q0::Vec3, p::Vec3, iso_f::Float32,
+                               dx::Float32, tol_f::Float32, max_iters::Int)
+    iso_tol = max(10f0 * tol_f, 1f-3 * dx)
+    q = _project_to_iso(g, q0, iso_f, dx, tol_f)
+    if abs(sparse_sample(g, q) - iso_f) > iso_tol
+        q = q0
+    end
+    d2 = dot(q - p, q - p)
+
+    for _ in 1:max_iters
+        _, grad = _sparse_sample_and_grad(g, q)
+        gn = norm(grad)
+        gn < 1f-10 && break
+        n = grad / gn
+        r = p - q
+        r_t = r - dot(r, n) * n
+        rt_n = norm(r_t)
+        rt_n <= tol_f && break
+
+        base_step = rt_n > 0.5f0 * dx ? r_t * (0.5f0 * dx / rt_n) : r_t
+        improved = false
+        α = 1f0
+        for _ in 1:5
+            q_try = _project_to_iso(g, q + α * base_step, iso_f, dx, tol_f)
+            if abs(sparse_sample(g, q_try) - iso_f) <= iso_tol
+                d2_try = dot(q_try - p, q_try - p)
+                if d2_try < d2 - 1f-12
+                    q = q_try
+                    d2 = d2_try
+                    improved = true
+                    break
+                end
+            end
+            α *= 0.5f0
+        end
+        improved || break
+    end
+    (q, d2)
+end
+
+"""
+    sparse_closest_point(g::SparseGrid, p::Vec3;
+                         iso=0f0, tol=1f-4 * voxel_size(g), max_iters=32)
+        → (found::Bool, point::Vec3, distance::Float32, signed_distance::Float32, normal::Vec3)
+
+Find the globally closest point on the `iso` isosurface of `g` to world point
+`p` [mm], without assuming `|∇g| = 1` or relying on gradient descent from `p`.
+
+Stage 1 performs branch-and-bound search over surface-bearing sparse blocks to
+locate the closest edge-crossing seeds (immune to flat `bg_blocks`, queries
+outside grid bounds, disconnected components, and un-redistanced booleans).
+Stage 2 refines the best seeds onto the trilinear isosurface via monotonic
+tangential projection with exact trilinear gradients.
+"""
+function sparse_closest_point(g::SparseGrid, p::Vec3;
+                              iso::Real = 0f0,
+                              tol::Real = 1f-4 * voxel_size(g),
+                              max_iters::Int = 32)
+    iso_f = Float32(iso)
+    dx = voxel_size(g)
+    tol_f = max(Float32(tol), 1f-6 * dx)
+    f_p = sparse_sample(g, p) - iso_f
+    not_found = (found = false, point = Vec3(0f0, 0f0, 0f0),
+                 distance = Inf32, signed_distance = f_p,
+                 normal = Vec3(0f0, 0f0, 0f0))
+
+    nx, ny, nz = g.dims
+    (nx < 2 || ny < 2 || nz < 2) && return not_found
+
+    cand_blocks = _surface_candidate_blocks(g, iso_f)
+    isempty(cand_blocks) && return not_found
+
+    B = g.block_size
+    tile = Array{Float32,3}(undef, B + 1, B + 1, B + 1)
+    seeds = Tuple{Float32,Vec3}[]
+    sizehint!(seeds, 4)
+    best_d2 = Ref(Inf32)
+
+    # Fast local probe: check the block containing `p` first to establish a tight
+    # upper bound and avoid sorting far-away blocks on near-surface queries.
+    nbx = cld(nx, B); nby = cld(ny, B); nbz = cld(nz, B)
+    blk_w = Float32(B) * dx
+    bi_p = clamp(floor(Int, (p[1] - g.xs[1]) / blk_w), 0, nbx - 1)
+    bj_p = clamp(floor(Int, (p[2] - g.ys[1]) / blk_w), 0, nby - 1)
+    bk_p = clamp(floor(Int, (p[3] - g.zs[1]) / blk_w), 0, nbz - 1)
+    home_key = (bi_p, bj_p, bk_p)
+    scanned_home = false
+    if haskey(g.blocks, home_key)
+        _scan_block_crossings!(tile, g, home_key, p, iso_f, dx, seeds, best_d2)
+        scanned_home = true
+    end
+
+    # Collect remaining candidate blocks within the current branch-and-bound cutoff
+    ranked = Tuple{Float32,NTuple{3,Int}}[]
+    cutoff2 = isfinite(best_d2[]) ? (sqrt(best_d2[]) + dx)^2 : Inf32
+    sizehint!(ranked, isfinite(cutoff2) ? 16 : length(cand_blocks))
+    for key in cand_blocks
+        (scanned_home && key == home_key) && continue
+        d2_b = _block_tile_d2(g, key, p)
+        d2_b <= cutoff2 && push!(ranked, (d2_b, key))
+    end
+    sort!(ranked; by = first)
+
+    for (d2_b, key) in ranked
+        if isfinite(best_d2[])
+            c = sqrt(best_d2[]) + dx
+            d2_b > c * c && break
+        end
+        _scan_block_crossings!(tile, g, key, p, iso_f, dx, seeds, best_d2)
+    end
+
+    isempty(seeds) && return not_found
+
+    q_best = seeds[1][2]
+    d2_best = Inf32
+    for (_, q0) in seeds
+        q_ref, d2_ref = _refine_closest_point(g, q0, p, iso_f, dx, tol_f, max_iters)
+        if d2_ref < d2_best
+            d2_best = d2_ref
+            q_best = q_ref
+        end
+    end
+
+    dist = sqrt(max(d2_best, 0f0))
+    sdist = dist <= tol_f ? 0f0 : (f_p < 0f0 ? -dist : dist)
+    nrm = sparse_normal(g, q_best)
+    (found = true, point = q_best, distance = dist, signed_distance = sdist, normal = nrm)
 end

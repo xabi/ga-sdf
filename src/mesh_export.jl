@@ -534,36 +534,9 @@ end
 function _isosurface_sparse(g::SparseGrid; iso::Float32 = 0f0)
     B = g.block_size
     nx, ny, nz = g.dims
-    nbx = cld(nx, B); nby = cld(ny, B); nbz = cld(nz, B)
+    keys_vec = _surface_candidate_blocks(g, iso)
+    isempty(keys_vec) && return (Point3f[], TriangleFace{Int}[])
 
-    # Collect all allocated blocks, plus any unallocated block directly below
-    # (-x, -y, -z) an allocated or sign-flipping block so boundary halo cells
-    # are never missed after boolean/morphological operations.
-    candidate_set = Set{NTuple{3,Int}}(keys(g.blocks))
-    for (bi, bj, bk) in keys(g.blocks)
-        for dk in -1:0, dj in -1:0, di in -1:0
-            (di == 0 && dj == 0 && dk == 0) && continue
-            ni, nj, nk = bi + di, bj + dj, bk + dk
-            if 0 <= ni < nbx && 0 <= nj < nby && 0 <= nk < nbz
-                push!(candidate_set, (ni, nj, nk))
-            end
-        end
-    end
-    for (key, bg) in g.bg_blocks
-        haskey(g.blocks, key) && continue
-        bi, bj, bk = key
-        s0 = bg < iso
-        for (di, dj, dk) in ((1,0,0), (0,1,0), (0,0,1))
-            nb = (bi + di, bj + dj, bk + dk)
-            (nb[1] >= nbx || nb[2] >= nby || nb[3] >= nbz) && continue
-            if haskey(g.blocks, nb) || (_bg_for_key(g, nb) < iso) != s0
-                push!(candidate_set, key)
-                break
-            end
-        end
-    end
-
-    keys_vec = collect(candidate_set)
     nthreads = Threads.maxthreadid()
     tl_verts = [Point3f[] for _ in 1:nthreads]
     tl_tris  = [TriangleFace{Int}[] for _ in 1:nthreads]

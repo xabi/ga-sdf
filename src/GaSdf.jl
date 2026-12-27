@@ -75,7 +75,8 @@ export sparse_negate!, sparse_negate
 export sparse_erase_where_negative!
 export sparse_redistance!, sparse_offset, sparse_double_offset
 export sparse_fillet, sparse_round, sparse_smooth, sparse_shell
-export sparse_sample, sparse_normal, sparse_volume_mm3, sparse_bbox
+export sparse_sample, sparse_normal, sparse_closest_point, sparse_raycast
+export sparse_volume_mm3, sparse_surface_area_mm2, sparse_bbox
 
 # First-class Lattice primitive (PicoGK-style)
 export Lattice, LatticeSphere, LatticeBeam
