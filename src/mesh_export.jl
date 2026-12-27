@@ -114,6 +114,8 @@ function _write_vtk(verts, tris, filename::String; fields=(;))
     cells = [MeshCell(VTKCellTypes.VTK_TRIANGLE, (Int(t[1]), Int(t[2]), Int(t[3]))) for t in tris]
     base  = endswith(filename, ".vtu") ? filename[1:end-4] : filename
     vtk_grid(base, pts, cells) do vtk
+        # WriteVTK infers component counts by dividing by the point count.
+        npts == 0 && return
         for (name, field) in pairs(fields)
             values = [sparse_sample(field, Vec3(v)) for v in verts]
             vtk[string(name), VTKPointData()] = field isa VectorField ?

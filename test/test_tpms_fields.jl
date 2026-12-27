@@ -23,13 +23,14 @@ include(joinpath(@__DIR__, "..", "examples", "demo_tpms_fields.jl"))
     @test after.heat.bulk_deficit_K < before.heat.bulk_deficit_K
     @test after.conductance_W_K > before.conductance_W_K
 
-    # An artificial breach into the unchanged hot side must stop the demo.
-    damaged = copy(after.grid)
-    I = first(findall(hot))
-    for d in TPMSFields.FACES
-        J = TPMSFields.wrap(I+d, 32)
-        hot[J] || (damaged[Tuple(J)...] = 1)
-    end
-    damaged[Tuple(I)...] = -1
-    @test_throws ErrorException TPMSFields.passages(damaged, hot)
+    blocked = copy(after.grid)
+    blocked[Tuple(findfirst(hot))...] = -1
+    @test_throws "hot passage changed" TPMSFields.passages(blocked, hot)
+
+    # Open a solid neighbour across the x seam without changing any hot voxel.
+    breached = copy(after.grid)
+    n = size(hot, 1)
+    I = first(I for I in findall(hot) if I[1] == 1 && breached[n,I[2],I[3]] < 0)
+    breached[n,I[2],I[3]] = 1
+    @test_throws "cross-leak between passages" TPMSFields.passages(breached, hot)
 end

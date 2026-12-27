@@ -57,6 +57,18 @@ using Test, GaSdf, StaticArrays
         end
     end
 
+    @testset "Empty isosurface with point fields" begin
+        g = SparseGrid((4,4,4), 1:4, 1:4, 1:4)
+        mktempdir() do dir
+            path = joinpath(dir, "empty.vtu")
+            info = export_vtk(g, path; fields=(T=ScalarField(g), velocity=VectorField(g)))
+            @test info == (n_verts=0, n_tris=0)
+            header = first(split(read(path, String), "<AppendedData"; limit=2))
+            @test occursin("NumberOfPoints=\"0\"", header)
+            @test !occursin("<PointData", header)
+        end
+    end
+
     @testset "Implicit blocks, masks and solid sign" begin
         g = SparseGrid((5,4,3), 1:5, 1:4, 1:3; block_size=2)
         g.bg_blocks[(0,0,0)] = -1
