@@ -276,7 +276,7 @@ using GaSdf
     @test abs(cp_iso.distance - 6f0) < 0.08f0
     @test norm(cp_iso.point - Vec3(8f0, 0f0, 0f0)) < 0.1f0
 
-    # Non-Lipschitz thin-wall gyroid: raycast never tunnels, closest_point beats/matches mesh vertices
+    # Non-Lipschitz thin-wall gyroid: raycast detects walls thicker than step, closest_point beats/matches mesh vertices
     dom_gyr = make_grid(Vec3(-6f0, -6f0, -6f0), Vec3(6f0, 6f0, 6f0), 0.3f0)
     g_gyr = voxelize_on(
         p -> max(abs(sdf_gyroid(p, 8f0)) - 0.6f0, sdf_box(p, Vec3(5f0, 5f0, 5f0))),

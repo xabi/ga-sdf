@@ -23,7 +23,7 @@
 - [x] Re-distanciation Eikonal 3D narrow-band (`sparse_redistance!`) + morphologie (`sparse_offset`, `sparse_shell`, `sparse_fillet`, `sparse_round`, `sparse_smooth`)
 - [x] Primitif `Lattice` de premier rang (sphères + poutres coniques exactes rasterisées en `SparseGrid`)
 - [x] Export STL binaire rapide + **`.3mf` natif multi-corps/couleurs/mm** (`export_3mf`, `weld_mesh`, ZIP/DEFLATE via `Zlib_jll`, ~5,6× plus léger que STL) + `.vtu` ParaView (`src/mesh_export.jl`)
-- [x] **Requêtes surface sur `SparseGrid`** : `sparse_closest_point` (branch-and-bound par blocs + projection tangentielle monotone avec gradient trilinéaire exact, robuste aux `bg_blocks` plats et booléens non re-distanciés), `sparse_raycast` (saut de blocs uniformes + marche sous-voxel anti-tunneling + bissection), `sparse_surface_area_mm2` (Marching Cubes sparse parallèle sans matérialiser le maillage global en RAM)
+- [x] **Requêtes surface sur `SparseGrid`** : `sparse_closest_point` (branch-and-bound par blocs + projection tangentielle monotone avec gradient trilinéaire exact, robuste aux `bg_blocks` plats et booléens non re-distanciés), `sparse_raycast` (saut exact de blocs uniformes + marche sous-voxel de pas `step` + bissection ; ne saute aucune corde `≥ step`, un effleurement `< step` peut être manqué — réduire `step` si besoin), `sparse_surface_area_mm2` (Marching Cubes sparse parallèle sans matérialiser le maillage global en RAM)
 
 ## Modèles d’ingénierie couplés (`src/models/`)
 

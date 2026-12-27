@@ -1224,8 +1224,10 @@ Cast a ray `origin + t * normalize(dir)` (`t ∈ [t_min, t_max]` in mm) against
 the `iso` isosurface of `g`.
 
 Uses exact block-level skipping over uniform unallocated chunks (`bg_blocks`),
-fixed sub-voxel marching (`step`, tunnel-proof even on non-Lipschitz or un-redistanced
-SDFs) inside active blocks, and bisection refinement to `tol`. Works from both
+fixed sub-voxel marching (`step`, guaranteed to detect any crossing chord of
+length `≥ step` even on non-Lipschitz or un-redistanced SDFs; a grazing ray
+crossing a chord shorter than `step` can be missed — reduce `step` if needed)
+inside active blocks, and bisection refinement to `tol`. Works from both
 outside (`f > iso`) and inside (`f < iso`, e.g. wall-thickness or cavity queries).
 """
 function sparse_raycast(g::SparseGrid, origin::Vec3, dir::Vec3;
@@ -1529,6 +1531,9 @@ locate the closest edge-crossing seeds (immune to flat `bg_blocks`, queries
 outside grid bounds, disconnected components, and un-redistanced booleans).
 Stage 2 refines the best seeds onto the trilinear isosurface via monotonic
 tangential projection with exact trilinear gradients.
+
+Note: each call rebuilds the list of candidate surface blocks (a few ms per query
+on very large grids with `~10⁴` active blocks such as the full aerospike).
 """
 function sparse_closest_point(g::SparseGrid, p::Vec3;
                               iso::Real = 0f0,
