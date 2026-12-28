@@ -103,6 +103,7 @@ struct AerospikeSpec
     Cd_ox              :: Float64
     Cd_fuel            :: Float64
     Cd_trim            :: Float64       # channel-exit trim orifice Cd (unmeasured assumption)
+    ox_trim_oversize   :: Float64       # O₂ trim radius / radius passing the 1D nominal flow
     sleeve_t_mm        :: Float64
     gap_min_mm         :: Float64
     recess_mm          :: Float64
@@ -171,6 +172,9 @@ function AerospikeSpec(;
         Cd_ox                     = 0.77,    # straight sharp-entry bore, L/D ≈ 7 (no swirl)
         Cd_fuel                   = 0.65,
         Cd_trim                   = 0.70,
+        # Passes the nominal LOX flow even with hot gas under the lip collector; the feed
+        # pressure must then be regulated down in normal operation.
+        ox_trim_oversize          = 1.05,
         sleeve_t_mm               = 1.2,
         gap_min_mm                = 0.6,
         recess_mm                 = 1.5,
@@ -192,6 +196,7 @@ function AerospikeSpec(;
     n_lower_channels >= 8 || error("AerospikeSpec: n_lower_channels must be ≥ 8")
     n_cowl_channels >= 8 || error("AerospikeSpec: n_cowl_channels must be ≥ 8")
     n_cowl_downcomers >= 4 || error("AerospikeSpec: n_cowl_downcomers must be ≥ 4")
+    1.0 <= ox_trim_oversize <= 1.3 || error("AerospikeSpec: ox_trim_oversize must be in [1, 1.3]")
     n_elements >= 6 || error("AerospikeSpec: n_elements must be ≥ 6")
     0.20 <= trunc_frac <= 0.85 || error("AerospikeSpec: trunc_frac must be in [0.20, 0.85]")
     0.0 <= spike_helix_throat_deg < 80.0 || error("AerospikeSpec: spike_helix_throat_deg must be in [0, 80)")
@@ -218,7 +223,7 @@ function AerospikeSpec(;
         Float64(cowl_helix_lip_deg), Float64(cowl_helix_chamber_deg),
         Int(n_elements),
         Float64(dp_frac_ox), Float64(dp_frac_fuel_inj),
-        Float64(Cd_ox), Float64(Cd_fuel), Float64(Cd_trim),
+        Float64(Cd_ox), Float64(Cd_fuel), Float64(Cd_trim), Float64(ox_trim_oversize),
         Float64(sleeve_t_mm), Float64(gap_min_mm), Float64(recess_mm),
         Int(n_bolts), Float64(r_bolt_mm),
         Float64(T_ox_in_K), Float64(p_fuel_cool_in_Pa), Float64(p_ox_cool_in_Pa),
@@ -680,6 +685,8 @@ function size_aerospike_engine(spec::AerospikeSpec; verbose::Bool = true)
               _trim_orifice(:o2, ox_c.p_out_Pa, ox_c.T_out_K, p_ox_plenum,
                             m_ox_ch, spec.Cd_trim, spec.r_ch_cowl_mm) :
               _trim_orifice(:o2, NaN, NaN, p_ox_plenum, m_ox_ch, spec.Cd_trim, spec.r_ch_cowl_mm)
+    r_trim = min(spec.ox_trim_oversize * ox_trim.r_mm, spec.r_ch_cowl_mm)
+    ox_trim = (; ox_trim..., r_mm = r_trim, active = ox_trim.active && r_trim < spec.r_ch_cowl_mm)
     fuel_up_trim = fu_c.status === :ok ?
                    _trim_orifice(:ch4, fu_c.p_out_Pa, fu_c.T_out_K, p_fuel_plenum,
                                  m_fu_ch, spec.Cd_trim, spec.r_ch_base_mm) :

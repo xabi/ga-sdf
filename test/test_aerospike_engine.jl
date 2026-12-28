@@ -70,7 +70,7 @@ using GaSdf
     @test 0.55 < sizing.r_fuel_up_trim_mm < spec.r_ch_base_mm
     @test 0.90 < sizing.r_fuel_dn_trim_mm < 1.9
     @test spec.n_cowl_channels * spec.Cd_trim * π * (sizing.r_ox_trim_mm * 1e-3)^2      * ot.G  ≈
-          sizing.m_dot_ox_kg_s rtol = 1e-6
+          sizing.m_dot_ox_kg_s * spec.ox_trim_oversize^2 rtol = 1e-6
     @test spec.n_channels      * spec.Cd_trim * π * (sizing.r_fuel_up_trim_mm * 1e-3)^2 * fut.G ≈
           sizing.m_dot_fuel_kg_s * (1.0 - sizing.cooling.fuel_split_dn) rtol = 1e-6
     @test 6                    * spec.Cd_trim * π * (sizing.r_fuel_dn_trim_mm * 1e-3)^2 * fdt.G ≈
@@ -139,7 +139,7 @@ using GaSdf
     @test 90 < hypot(ridge[1], ridge[2]) < 95 && 0 < ridge[3] < 8
     @test 770 < map.parts[:lip].T_K < 840
     @test map.heat_in_W ≈ (sizing.cooling.Q_fuel_W + sizing.cooling.Q_ox_W) / 8 rtol = 0.25
-    @test map.lox.trim_flow_ratio ≈ 1 rtol = 1e-3
+    @test map.lox.trim_flow_ratio ≈ spec.ox_trim_oversize^2 rtol = 1e-3
     @test map.lox.p_out_Pa == map.lox.sizing_p_out_Pa
     mktempdir() do dir
         info = export_aerospike_temperature(map, model, joinpath(dir, "T.vtu"))
@@ -157,14 +157,15 @@ using GaSdf
     @test warm.lox.Q_W.collector + warm.lox.Q_W.jets ≈ spec.Q_ox_feed_W rtol = 0.15
     @test warm.lox.Q_W.torus ≈ spec.Q_ox_torus_W rtol = 0.25
     @test warm.lox.p_out_Pa ≈ warm.lox.sizing_p_out_Pa rtol = 0.05
-    @test 1.0 < warm.lox.trim_flow_ratio < 1.15
+    @test 1.10 < warm.lox.trim_flow_ratio < 1.25
     @test warm.parts[:lip].T_K < 850
     # Hot gas on the flat rim of the collector is the open risk: hotter lip, less flow.
+    # The oversized trims still pass the nominal flow in that severe case.
     rim = aerospike_temperature_map(coarse; rim_plume = 0.25, verbose = false)
-    @test rim.converged && !rim.passes
+    @test rim.converged && rim.passes
     @test rim.parts[:lip].T_K > warm.parts[:lip].T_K + 40
-    @test rim.lox.trim_flow_ratio < 0.98
-    # An insulating tile (C/C, 5 W/m·K through 3 mm) on that rim restores the flow.
+    @test 0.98 < rim.lox.trim_flow_ratio < warm.lox.trim_flow_ratio - 0.1
+    # An insulating tile (C/C, 5 W/m·K through 3 mm) on that rim restores the margin.
     tiled = aerospike_temperature_map(coarse; rim_plume = 0.25, verbose = false,
                                       rim_tile = (; t_mm = 3, k_W_mK = 5, R_contact = 2e-4))
     @test tiled.passes && tiled.parts[:lip].T_K < rim.parts[:lip].T_K - 30
@@ -172,6 +173,9 @@ using GaSdf
     @test 20e3 < tiled.tile.heat_W < 45e3
     @test_throws ArgumentError aerospike_temperature_map(coarse; rim_tile = (; t_mm = 3, k_W_mK = 5, R_contact = 0.0))
     # The tile law: same flux through gas film and tile, no effect without resistance.
+    @test_throws ErrorException AerospikeSpec(ox_trim_oversize = 0.9)
+    wide = size_aerospike_engine(AerospikeSpec(ox_trim_oversize = 1.3); verbose = false)
+    @test wide.r_ox_trim_mm == wide.spec.r_ch_cowl_mm && !wide.ox_trim.active   # capped by the channel
     gas = WallLaw(2000.0, 3300.0)
     bare, shield = GaSdf._shielded_law(gas, 1e-9), GaSdf._shielded_law(gas, 1e-3)
     @test GaSdf._wall_value(bare.h, 600.0) ≈ 2000.0 rtol = 1e-3
