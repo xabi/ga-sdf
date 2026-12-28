@@ -56,7 +56,7 @@ function PropulsionAssemblySpec(;
         p_tank_Pa         = 350_000.0,    # 3.5 bar tank ullage
         dp_line_margin_Pa = 450_000.0,    # 4.5 bar feed line + check valve margin
         rpm_lox_pump      = 32_000.0,
-        rpm_fuel_pump     = 85_000.0,     # single stage: below ~85 krpm the wheel exit is too thin
+        rpm_fuel_pump     = 85_000.0,     # still not feasible (eye cavitation): needs a multi-stage pump, not drawn yet
         duct_wall_t_mm    = 3.0,
         burn_duration_s   = 150.0,
         strut_radius_mm   = 3.2)

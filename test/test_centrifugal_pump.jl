@@ -70,6 +70,20 @@ using GaSdf
     @test any(contains("cavitation"), lox(n_stages = 2, rpm = 80_000).issues)
     @test any(contains("too close"), lox(n_stages = 2, rpm = 50_000, n_splitters = 7, blade_t_mm = 1.8).issues)
     @test_throws ArgumentError build_centrifugal_pump(two; verbose = false)
+
+    # 5. Room between the blades at the eye, behind the inducer
+    @test sizing.w1_mm >= spec.passage_min_mm && 10 < sizing.β1_deg < 35
+    @test sizing.inducer_turns ≈ sizing.L_inducer_mm / (2π * sizing.R_eye_mm * tand(sizing.β1_deg))
+    # Thick or numerous blades force a smaller eye with faster flow, hence more NPSH
+    thin, thick = ch4(n_stages = 4, rpm = 60_000), ch4(n_stages = 4, rpm = 60_000, blade_t_mm = 1.8)
+    @test thick.R_eye_mm < thin.R_eye_mm && thick.c_eye_m_s > thin.c_eye_m_s && thick.NPSHr_m > thin.NPSHr_m
+    crowded = lox(n_stages = 2, rpm = 40_000, n_blades = 14, blade_t_mm = 1.8)
+    @test !crowded.feasible && any(contains("cavitation"), crowded.issues)
+    # Retained aerospike pumps: 5 long + 5 short blades leave > 2 mm everywhere
+    for s in (lox(n_stages = 2, rpm = 50_000, n_blades = 5, n_splitters = 5),
+              ch4(n_stages = 4, rpm = 60_000, n_blades = 5, n_splitters = 5))
+        @test s.feasible && min(s.w1_mm, s.w2_mm, s.b2_hyd_mm) > 2.0
+    end
     @test_throws ErrorException CentrifugalPumpSpec(n_stages = 0)
     @test_throws ErrorException CentrifugalPumpSpec(η_total = 1.2)
 end

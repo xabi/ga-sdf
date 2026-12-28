@@ -132,6 +132,8 @@ struct CentrifugalPumpSizing
     L_shaft_mm       :: Float64       # drive shaft extension rearward (-Z)
     b2_mm            :: Float64       # blade height at impeller tip R2
     b2_hyd_mm        :: Float64       # height required by the flow; b2_mm is larger if it is not printable
+    β1_deg           :: Float64       # inducer blade angle at the eye rim = angle at which it hands the flow over [deg]
+    w1_mm            :: Float64       # gap between two main blades at the eye, normal to the flow
     w2_mm            :: Float64       # gap between two blades at the tip, normal to the flow
     b1_mm            :: Float64       # blade axial width at eye R1
     t_shroud_mm      :: Float64       # rear impeller disk thickness
@@ -158,8 +160,8 @@ function Base.show(io::IO, s::CentrifugalPumpSizing)
             p.m_dot_kg_s, s.Q_m3s * 1e3, p.dp_Pa / 1e5, s.head_m, p.n_stages, s.NPSHa_m, s.NPSHr_m)
     @printf(io, "  Drive      : %.0f rpm  Ω_s=%.2f  n_q=%.1f  η=%.0f%%  P_hyd=%.1f kW → P_shaft=%.1f kW → P_elec=%.1f kW  τ=%.2f N·m\n",
             p.rpm, s.Ω_s, s.n_q, 100s.η_pump, s.P_hyd_kW, s.P_shaft_kW, s.P_elec_kW, s.torque_Nm)
-    @printf(io, "  Impeller   : Ø_tip=%.1f mm  Ø_eye=%.1f mm  b2=%.1f mm (flow needs %.2f)  gap=%.1f mm  U2=%.1f m/s  (%d+%d blades, %d inducer)\n",
-            2*s.R_tip_mm, 2*s.R_eye_mm, s.b2_mm, s.b2_hyd_mm, s.w2_mm, s.U2_tip_m_s,
+    @printf(io, "  Impeller   : Ø_tip=%.1f mm  Ø_eye=%.1f mm  b2=%.1f mm (flow needs %.2f)  gap eye/tip=%.1f/%.1f mm  U2=%.1f m/s  (%d+%d blades, %d inducer)\n",
+            2*s.R_tip_mm, 2*s.R_eye_mm, s.b2_mm, s.b2_hyd_mm, s.w1_mm, s.w2_mm, s.U2_tip_m_s,
             p.n_blades, p.n_splitters, p.n_inducer_blades)
     @printf(io, "  Volute     : r_vol=%.1f→%.1f mm  r_in=%.1f mm  r_out=%.1f mm  motor flange Ø=%.0f mm\n",
             s.r_vol_start_mm, s.r_vol_throat_mm, s.r_inlet_mm, s.r_discharge_mm, 2*s.R_motor_flange_mm)
@@ -193,11 +195,13 @@ electric motor drive parameters from Euler's turbomachinery equation, Wiesner
 slip factor, continuity, and shaft torsion stress. The head is split equally
 between `spec.n_stages` identical impellers. `feasible` is false, with the
 reasons in `issues`, when a stage is outside the radial range (`n_q < 10`), a
-passage is narrower than `passage_min_mm` at the wheel exit, or the eye lacks a
-20 % NPSH margin. The NPSH estimate assumes a real inducer with thin leading
-edges. Not checked: blade blockage at the eye (severe unless the leading edges are
-thinned below ~0.6 mm), the thicker blade roots drawn by the builder, bearings,
-seals, rotor dynamics and motor cooling.
+passage is narrower than `passage_min_mm` at the eye or the wheel exit, or the eye
+lacks a 20 % NPSH margin. The eye is only as large as the blades allow: the inducer
+turns the flow to `β1_deg`, and the main blades must start near that angle to leave
+`w1_mm` between them. The NPSH estimate assumes thin leading edges. Not checked:
+inducer solidity (blades × turns, 2 or more is usual), later stages without inducer,
+the thicker blade roots drawn by the builder, bearings, seals, rotor dynamics and
+motor cooling.
 """
 function size_centrifugal_pump(spec::CentrifugalPumpSpec; verbose::Bool = true)
     fl = spec.fluid
@@ -241,13 +245,25 @@ function size_centrifugal_pump(spec::CentrifugalPumpSpec; verbose::Bool = true)
     r_shaft_mm = max(r_shaft_m * 1e3, 4.5)
     R_hub_mm   = r_shaft_mm + 1.5
 
-    # Suction eye radius R1 sized for low axial inlet velocity (~6.5 m/s) to prevent cavitation
-    c_m1_target = 6.5
-    A_eye_m2    = Q / c_m1_target + π * (R_hub_mm * 1e-3)^2
-    R_eye_mm    = min(max(sqrt(A_eye_m2 / π) * 1e3, R_hub_mm + 5.0), 0.56 * R_tip_mm)
+    # Suction eye: slow flow avoids cavitation but arrives so flat that the blades
+    # block it. Take the slowest axial velocity (≥ 6.5 m/s) that leaves room.
+    R_eye_mm = c_eye = lead_mm = β1 = w1_mm = NaN
+    for c in 6.5:0.1:40.0
+        R_eye_mm = min(sqrt(Q / (π * c) * 1e6 + R_hub_mm^2), 0.56 * R_tip_mm)
+        A_eye    = π * max(R_eye_mm^2 - R_hub_mm^2, 0.0) * 1e-6   # zero: the hub fills the eye
+        c_eye    = Q / A_eye
+        # Inducer blades stand steeper than the flow: incidence of 45 % of their angle at the
+        # rim, at most 6° to avoid stall
+        φ1       = atan(c_eye / (ω * R_eye_mm * 1e-3))
+        β1       = min(φ1 / 0.55, φ1 + deg2rad(6.0))
+        lead_mm  = 2π * R_eye_mm * tan(β1)
+        # The flow leaves the inducer along its blades, onto the main blades: normal
+        # gap at the rms radius of the eye, where tan β = lead / 2πr
+        r_mid    = sqrt((R_eye_mm^2 + R_hub_mm^2) / 2)
+        w1_mm    = lead_mm / spec.n_blades * cos(atan(lead_mm / (2π * r_mid))) - spec.blade_t_mm
+        w1_mm >= spec.passage_min_mm && break
+    end
     # NPSH required: inlet dynamic head + blade suction peak (0.05 assumed for an inducer)
-    A_eye = π * max(R_eye_mm^2 - R_hub_mm^2, 0.0) * 1e-6   # zero: the hub fills the eye
-    c_eye = Q / A_eye
     NPSHr = (1.2 * c_eye^2 + 0.05 * (c_eye^2 + (ω * R_eye_mm * 1e-3)^2)) / (2g0)
 
     # Impeller exit height b2 from continuity in the area left by the blades + DFM floor
@@ -262,7 +278,7 @@ function size_centrifugal_pump(spec::CentrifugalPumpSpec; verbose::Bool = true)
 
     # Inducer geometry (upstream of impeller eye)
     L_inducer_mm  = max(1.15 * R_eye_mm, 13.0)
-    inducer_turns = 0.55
+    inducer_turns = L_inducer_mm / lead_mm
     blade_wrap_deg = 78.0
 
     # Spiral volute sizing (Pfleiderer constant angular momentum v_vol ≈ 0.42 * U2)
@@ -293,13 +309,14 @@ function size_centrifugal_pump(spec::CentrifugalPumpSpec; verbose::Bool = true)
     b2_hyd_mm < spec.passage_min_mm && push!(issues, "impeller exit too thin for the flow")
     b2_hyd_mm > 0.35 * R_tip_mm && push!(issues, "impeller exit too tall for the wheel")
     w2_mm < spec.passage_min_mm && push!(issues, "blades too close: fewer or thinner blades needed")
+    w1_mm < spec.passage_min_mm && push!(issues, "main blades block the eye: fewer or thinner blades needed")
     1.2NPSHr > NPSHa && push!(issues, "cavitation at the eye")
 
     sizing = CentrifugalPumpSizing(
         spec, Q, H, ω, Ω_s, n_q, η_pump, U2, σ_slip, NPSHa, NPSHr, c_eye, dT,
         P_hyd / 1e3, P_shaft / 1e3, P_elec / 1e3, torque,
         R_tip_mm, R_eye_mm, R_hub_mm, r_shaft_mm, L_shaft_mm,
-        b2_mm, b2_hyd_mm, w2_mm, b1_mm, t_shroud, L_inducer_mm, inducer_turns, blade_wrap_deg,
+        b2_mm, b2_hyd_mm, rad2deg(β1), w1_mm, w2_mm, b1_mm, t_shroud, L_inducer_mm, inducer_turns, blade_wrap_deg,
         r_vol_start_mm, r_vol_throat_mm, r_inlet_mm, r_discharge_mm, L_diffuser_mm,
         R_motor_flange_mm, R_motor_bolt_mm, t_casing_mm,
         issues, isempty(issues))
@@ -386,6 +403,8 @@ volute `casing` (tapered `Lattice` volute + `sparse_offset` uniform pressure
 shell + axial inlet + tangential discharge diffuser + rear electric motor
 flange) on one shared `SparseGrid`, optionally placed via PGA `M_world`.
 Multi-stage pumps are sized but not drawn yet: they throw an `ArgumentError`.
+The main blades are still drawn steeper at the eye (about 50°) than the sized
+`β1_deg` (about 20°): their inlet camber has to be redrawn before any CFD or print.
 """
 function build_centrifugal_pump(s::CentrifugalPumpSizing;
                                 resolution::Real = 0.35f0,
