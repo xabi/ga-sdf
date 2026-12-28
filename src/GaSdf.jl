@@ -48,6 +48,8 @@ include(joinpath("models", "aerospike_cooling.jl"))
 include(joinpath("physics", "wall_conduction_2d.jl"))
 include(joinpath("physics", "solid_conduction_3d.jl"))
 include(joinpath("models", "aerospike_thermal_3d.jl"))
+include("design_loop.jl")
+include(joinpath("models", "aerospike_design_loop.jl"))
 
 # ── Exports ───────────────────────────────────────────────────
 
@@ -191,5 +193,11 @@ export verify_propulsion_assembly, export_propulsion_assembly
 # Coupled engineering models — Regeneratively-Cooled Toroidal Aerospike Rocket Engine (Prandtl-Meyer + LPBF)
 export AerospikeSpec, AerospikeSizing, AerospikeModel
 export size_aerospike_engine, build_aerospike_engine, verify_aerospike_engine, export_aerospike_engine, aerospike_cooling
+
+# Generic Parametric Design Loop + 3D-Guided Aerospike Loop
+export DesignMove, DesignEval, DesignHistoryEntry, DesignLoopResult, DesignProblem
+export run_design_loop, compare_control
+export AerospikeCandidate, aerospike_candidate, aerospike_design_problem
+export solve_aerospike_design, aerospike_control_comparison
 
 end # module GaSdf

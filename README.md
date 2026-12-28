@@ -295,6 +295,7 @@ src/GaSdf.jl                     ← Package entry point (~2–3 s warm load, pu
 ├── src/voxelizer.jl             ← 2-pass narrow-band sparse CPU voxelizer
 ├── src/mesh_export.jl           ← Parallel block-sparse Marching Cubes → binary STL / ParaView VTU + QEM wrapper
 ├── src/dfm.jl                   ← LPBF overhang analyzer, orientation optimizer, build-volume check, VTU heatmap
+├── src/design_loop.jl           ← Generic mixed continuous/categorical parametric design loop (`run_design_loop`, `compare_control`)
 ├── src/physics/                 ← FluidProps, turbulent & curved-duct correlations, compressible flow, Bartz HTC
 └── src/models/                  ← Standalone coupled models (Spec → size_* → build_* → verify_* → export_*)
     ├── compact_hx.jl
@@ -305,7 +306,8 @@ src/GaSdf.jl                     ← Package entry point (~2–3 s warm load, pu
     ├── rocket_engine.jl
     ├── centrifugal_pump.jl
     ├── propulsion_assembly.jl
-    └── aerospike_engine.jl
+    ├── aerospike_engine.jl
+    └── aerospike_design_loop.jl
 ```
 
 ---
