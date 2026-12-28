@@ -279,7 +279,7 @@ function size_centrifugal_pump(spec::CentrifugalPumpSpec; verbose::Bool = true)
     # Inducer geometry (upstream of impeller eye)
     L_inducer_mm  = max(1.15 * R_eye_mm, 13.0)
     inducer_turns = L_inducer_mm / lead_mm
-    blade_wrap_deg = 78.0
+    blade_wrap_deg = rad2deg(log(R_tip_mm / R_eye_mm) * (cot(β1) + cot(β2)) / 2)   # see `_blade_camber`
 
     # Spiral volute sizing (Pfleiderer constant angular momentum v_vol ≈ 0.42 * U2)
     v_vol = 0.42 * U2
@@ -327,6 +327,21 @@ end
 # ─────────────────────────────────────────────────────────────
 # 3. TWO-PART SPARSEGRID + PGA + LATTICE GEOMETRY BUILDER
 # ─────────────────────────────────────────────────────────────
+
+"""
+    _blade_camber(s::CentrifugalPumpSizing, r_mm) → (θ, cotβ)
+
+Wrap angle [rad] and blade angle of the impeller blades at radius `r_mm`. The
+blade leaves the eye rim at `β1_deg` (the inducer outlet angle) and reaches the
+wheel rim at `β2_deg`; `cot β = r dθ/dr` varies linearly with `ln r`.
+"""
+function _blade_camber(s::CentrifugalPumpSizing, r_mm::Real)
+    T = typeof(float(r_mm))
+    L = T(log(s.R_tip_mm / s.R_eye_mm))
+    x = clamp(log(max(r_mm, one(T)) / T(s.R_eye_mm)), zero(T), L)
+    c1, c2 = T(cotd(s.β1_deg)), T(cotd(s.spec.β2_deg))
+    (c1 * x + (c2 - c1) * x^2 / 2L, c1 + (c2 - c1) * x / L)
+end
 
 """
     CentrifugalPumpModel
@@ -403,8 +418,8 @@ volute `casing` (tapered `Lattice` volute + `sparse_offset` uniform pressure
 shell + axial inlet + tangential discharge diffuser + rear electric motor
 flange) on one shared `SparseGrid`, optionally placed via PGA `M_world`.
 Multi-stage pumps are sized but not drawn yet: they throw an `ArgumentError`.
-The main blades are still drawn steeper at the eye (about 50°) than the sized
-`β1_deg` (about 20°): their inlet camber has to be redrawn before any CFD or print.
+The main blades start at the eye rim, once the flow has turned radial, at the
+sized `β1_deg` (`_blade_camber`).
 """
 function build_centrifugal_pump(s::CentrifugalPumpSizing;
                                 resolution::Real = 0.35f0,
@@ -519,10 +534,9 @@ function build_centrifugal_pump(s::CentrifugalPumpSizing;
     end
 
     # (1a) Solid continuous rotor SDF: hub disk + nose cone + keyed motor shaft +
-    #      filleted 7+7 backward-curved blades + filleted 3-blade helical inducer!
+    #      filleted main + splitter backward-curved blades + filleted 3-blade helical inducer!
     #      All blades have exact perpendicular thickness tapering from thick root
     #      (1.45× blade_t) at the hub/shroud to 0.90× blade_t at the outer tip.
-    wrap_rad  = Float32(deg2rad(s.blade_wrap_deg))
     n_main    = p.n_blades
     n_split   = p.n_splitters
     n_ind     = p.n_inducer_blades
@@ -530,7 +544,6 @@ function build_centrifugal_pump(s::CentrifugalPumpSizing;
     t_root    = 1.45f0 * t_bld
     t_tip     = 0.90f0 * t_bld
     r_split_0 = 0.50f0 * (R_eye + R_tip)
-    inv_dr_hub = 1f0 / max(R_tip - R_hub, 1f0)
 
     # Exact periodic angular distance Δθ ∈ [-π/N, +π/N]
     @inline function _wrap_dtheta(dθ::Float32, N::Int)
@@ -540,12 +553,9 @@ function build_centrifugal_pump(s::CentrifugalPumpSizing;
 
     @inline function _impeller_blade_family_sdf(r::Float32, θ::Float32, z::Float32,
                                                 r_start::Float32, N::Int, θ_phase::Float32)
-        u = clamp((r - R_hub) * inv_dr_hub, 0f0, 1f0)
-        θ_cam = θ_phase - wrap_rad * u^1.15f0
-        dθ_dr = -1.15f0 * wrap_rad * (max(u, 1f-4)^0.15f0) * inv_dr_hub
-        # Exact normal projection cos(ψ) so blade thickness is true Euclidean perpendicular
-        cos_lean = 1f0 / sqrt(1f0 + (r * dθ_dr)^2)
-        d_sheet  = abs(_wrap_dtheta(θ - θ_cam, N)) * r * cos_lean
+        θ_wrap, cotβ = _blade_camber(s, r)
+        # sin β projects the arc onto the blade normal, so the thickness is perpendicular
+        d_sheet = abs(_wrap_dtheta(θ - θ_phase + θ_wrap, N)) * r / sqrt(1f0 + cotβ^2)
 
         zh = imp_hub_z(r)
         zf = imp_front_z(r)
@@ -594,7 +604,7 @@ function build_centrifugal_pump(s::CentrifugalPumpSizing;
         d_core = min(min(d_disk, min(d_ind_hub, d_nose)), d_shaft)
 
         # Solid backward-curved main + splitter blades fused with 1.4 mm root fillets
-        d_bld = _impeller_blade_family_sdf(r, θ, z, R_hub - 0.5f0, n_main, 0f0)
+        d_bld = _impeller_blade_family_sdf(r, θ, z, R_eye, n_main, 0f0)
         if n_split > 0
             d_spl = _impeller_blade_family_sdf(r, θ, z, r_split_0, n_split, Float32(π / n_main))
             d_bld = min(d_bld, d_spl)

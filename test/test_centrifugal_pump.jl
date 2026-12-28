@@ -35,6 +35,24 @@ using GaSdf
     @test all(imp_lo .> dom_lo .+ model.resolution_mm)
     @test all(imp_hi .< dom_hi .- model.resolution_mm)
 
+    # Drawn blades follow the sized angles: metal on the camber line, room in between
+    @test GaSdf._blade_camber(sizing, sizing.R_eye_mm)[2] ≈ cotd(sizing.β1_deg)
+    @test GaSdf._blade_camber(sizing, sizing.R_tip_mm)[2] ≈ cotd(spec.β2_deg)
+    @test rad2deg(GaSdf._blade_camber(sizing, sizing.R_tip_mm)[1]) ≈ sizing.blade_wrap_deg
+    function blades_ok(m)
+        s = m.sizing; N = s.spec.n_blades
+        at(r, θ, z) = m.impeller[GaSdf._world_to_idx(m.impeller, Vec3(r * cos(θ), r * sin(θ), z))...]
+        # `free` = fraction of the pitch expected open (a splitter stands at one half);
+        # heights stay above the root fillets
+        follows(r, z, free) = all(0:N-1) do k
+            θ = 2π * k / N - GaSdf._blade_camber(s, r)[1]
+            at(r, θ, s.t_shroud_mm + z) < 0 && at(r, θ + 2π * free / N, s.t_shroud_mm + z) > 0
+        end
+        follows(1.1 * s.R_eye_mm, 0.8 * s.b1_mm, 0.5) &&
+            all(f -> follows(f * s.R_tip_mm, 0.85 * s.b2_mm, 0.25), range(0.75, 0.95, 6))
+    end
+    @test blades_ok(model)
+
     # 3. 3D verification: flow continuity + zero casing leak + ZERO rotor-stator clash!
     chk = verify_centrifugal_pump(model; verbose=true)
     @test chk.flow_connected
@@ -70,6 +88,12 @@ using GaSdf
     @test any(contains("cavitation"), lox(n_stages = 2, rpm = 80_000).issues)
     @test any(contains("too close"), lox(n_stages = 2, rpm = 50_000, n_splitters = 7, blade_t_mm = 1.8).issues)
     @test_throws ArgumentError build_centrifugal_pump(two; verbose = false)
+
+    # One LOX stage of the aerospike pump, 5+5 thin blades, drawn and verified
+    stage = lox(dp_Pa = 8.85e6 / 2, rpm = 50_000, n_blades = 5, n_splitters = 5)
+    drawn = build_centrifugal_pump(stage; resolution = 0.30f0, verbose = false)
+    ok = verify_centrifugal_pump(drawn; verbose = false)
+    @test ok.flow_connected && ok.zero_casing_leak && ok.zero_rotor_stator_clash && blades_ok(drawn)
 
     # 5. Room between the blades at the eye, behind the inducer
     @test sizing.w1_mm >= spec.passage_min_mm && 10 < sizing.β1_deg < 35
