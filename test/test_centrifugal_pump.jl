@@ -42,4 +42,34 @@ using GaSdf
     @test chk.zero_rotor_stator_clash
     @test chk.clash_vol_mm3 == 0.0
     @test chk.fluid_voxels > 10_000
+
+    # 4. Efficiency estimate, stages, and warnings
+    @test sizing.feasible && isempty(sizing.issues)
+    @test 0.3 < sizing.η_pump < 0.55
+    @test sizing.b2_mm == sizing.b2_hyd_mm > spec.passage_min_mm        # drawn as computed
+    @test GaSdf.pump_efficiency(0.5, 45) > 0.85                         # large industrial pump
+    @test GaSdf.pump_efficiency(2e-3, 25) > GaSdf.pump_efficiency(2e-3, 10)
+    pump(; kw...) = size_centrifugal_pump(CentrifugalPumpSpec(; kw...); verbose = false)
+    fixed = pump(η_total = 0.65)
+    @test fixed.η_pump == 0.65 && fixed.P_shaft_kW ≈ fixed.P_hyd_kW / 0.65
+
+    # Aerospike duty (9 MPa delivery + 0.2 MPa line)
+    lox(; kw...) = pump(; m_dot_kg_s = 2.334, dp_Pa = 8.85e6, n_blades = 7, n_splitters = 0,
+                        blade_t_mm = 1.2, kw...)
+    ch4(; kw...) = lox(; fluid = fluid(:lch4), m_dot_kg_s = 0.730, p_vapor_Pa = 1.33e5, kw...)
+    two = lox(n_stages = 2, rpm = 50_000)
+    four = ch4(n_stages = 4, rpm = 60_000)
+    @test two.feasible && four.feasible
+    @test 38 < two.P_elec_kW < 50 && 38 < four.P_elec_kW < 50
+    @test two.η_pump ≈ GaSdf.pump_efficiency(two.Q_m3s, two.n_q) - 0.04   # inter-stage losses
+    one = lox(rpm = 50_000)
+    @test two.U2_tip_m_s ≈ one.U2_tip_m_s / sqrt(2)                      # equal head split
+    @test two.P_hyd_kW ≈ one.P_hyd_kW && two.P_elec_kW < one.P_elec_kW
+    @test any(contains("too thin"), one.issues)
+    @test any(contains("n_q below 10"), ch4(rpm = 40_000).issues)
+    @test any(contains("cavitation"), lox(n_stages = 2, rpm = 80_000).issues)
+    @test any(contains("too close"), lox(n_stages = 2, rpm = 50_000, n_splitters = 7, blade_t_mm = 1.8).issues)
+    @test_throws ArgumentError build_centrifugal_pump(two; verbose = false)
+    @test_throws ErrorException CentrifugalPumpSpec(n_stages = 0)
+    @test_throws ErrorException CentrifugalPumpSpec(η_total = 1.2)
 end

@@ -42,12 +42,13 @@ Default: LOX feed pump matched to the 10 kN Methalox `RocketEngine`.
 struct CentrifugalPumpSpec
     fluid             :: FluidProps
     m_dot_kg_s        :: Float64       # target mass flow rate [kg/s]
-    dp_Pa             :: Float64       # pressure rise ΔP [Pa]
+    dp_Pa             :: Float64       # total pressure rise ΔP over all stages [Pa]
+    n_stages          :: Int           # impellers in series on one shaft (equal head split)
     p_inlet_Pa        :: Float64       # tank inlet pressure [Pa]
     p_vapor_Pa        :: Float64       # fluid vapor pressure at inlet T [Pa]
     rpm               :: Float64       # electric brushless motor speed [rpm]
     η_hydraulic       :: Float64       # hydraulic efficiency [-]
-    η_total           :: Float64       # overall pump efficiency [-]
+    η_total           :: Union{Nothing,Float64}  # imposed pump efficiency, `nothing` = `pump_efficiency` estimate
     η_motor           :: Float64       # brushless motor + ESC efficiency [-]
     n_blades          :: Int           # main backward-curved impeller blades
     n_splitters       :: Int           # splitter blades (0 or n_blades)
@@ -56,7 +57,8 @@ struct CentrifugalPumpSpec
     blade_t_mm        :: Float64       # blade thickness [mm]
     clearance_mm      :: Float64       # rotor-to-casing running clearance [mm]
     casing_t_mm       :: Float64       # volute pressure-wall thickness [mm]
-    σ_y_Pa            :: Float64       # material yield strength [Pa] (Inconel 718 / Ti-6Al-4V)
+    σ_y_Pa            :: Float64       # material yield strength [Pa] (Inconel 718; never titanium in LOX)
+    passage_min_mm    :: Float64       # narrowest printable / cleanable impeller passage [mm]
     n_motor_bolts     :: Int           # rear electric motor mounting flange bolts
     r_bolt_mm         :: Float64
 end
@@ -65,11 +67,12 @@ function CentrifugalPumpSpec(;
         fluid            = fluid(:lox),
         m_dot_kg_s       = 2.43,        # exact LOX flow of 10 kN Methalox RocketEngine
         dp_Pa            = 4.0e6,       # 40 bar head (30 bar Pc + 6 bar inj + 4 bar line)
+        n_stages         = 1,
         p_inlet_Pa       = 350_000.0,   # 3.5 bar tank ullage pressure
         p_vapor_Pa       = 101_325.0,   # LOX saturation @ 90 K
         rpm              = 32_000.0,    # high-speed electric brushless motor
         η_hydraulic      = 0.78,
-        η_total          = 0.65,
+        η_total          = nothing,     # estimated from size and specific speed
         η_motor          = 0.92,
         n_blades         = 7,
         n_splitters      = 7,
@@ -79,16 +82,20 @@ function CentrifugalPumpSpec(;
         clearance_mm     = 1.0,         # clean voxel/DFM clearance (scale down for CNC finish)
         casing_t_mm      = 3.0,
         σ_y_Pa           = 900e6,       # Inconel 718
+        passage_min_mm   = 1.5,
         n_motor_bolts    = 6,
         r_bolt_mm        = 2.2)
     n_blades >= 4 || error("CentrifugalPumpSpec: n_blades must be ≥ 4")
     n_inducer_blades >= 2 || error("CentrifugalPumpSpec: n_inducer_blades must be ≥ 2")
+    n_stages >= 1 || error("CentrifugalPumpSpec: n_stages must be ≥ 1")
+    η_total === nothing || 0 < η_total <= 1 || error("CentrifugalPumpSpec: η_total must be in (0, 1]")
     CentrifugalPumpSpec(
-        fluid, Float64(m_dot_kg_s), Float64(dp_Pa), Float64(p_inlet_Pa), Float64(p_vapor_Pa),
-        Float64(rpm), Float64(η_hydraulic), Float64(η_total), Float64(η_motor),
+        fluid, Float64(m_dot_kg_s), Float64(dp_Pa), Int(n_stages), Float64(p_inlet_Pa), Float64(p_vapor_Pa),
+        Float64(rpm), Float64(η_hydraulic),
+        η_total === nothing ? nothing : Float64(η_total), Float64(η_motor),
         Int(n_blades), Int(n_splitters), Int(n_inducer_blades),
         Float64(β2_deg), Float64(blade_t_mm), Float64(clearance_mm), Float64(casing_t_mm),
-        Float64(σ_y_Pa), Int(n_motor_bolts), Float64(r_bolt_mm))
+        Float64(σ_y_Pa), Float64(passage_min_mm), Int(n_motor_bolts), Float64(r_bolt_mm))
 end
 
 """
@@ -101,12 +108,17 @@ struct CentrifugalPumpSizing
     spec             :: CentrifugalPumpSpec
     # Hydraulic & turbomachinery KPIs
     Q_m3s            :: Float64
-    head_m           :: Float64       # delivery head H = ΔP / (ρ g0) [m]
+    head_m           :: Float64       # total delivery head H = ΔP / (ρ g0) [m]
     ω_rad_s          :: Float64
-    Ω_s              :: Float64       # dimensionless specific speed
+    Ω_s              :: Float64       # dimensionless specific speed of one stage
+    n_q              :: Float64       # metric specific speed of one stage, rpm √Q / H^0.75
+    η_pump           :: Float64       # pump efficiency used (imposed or estimated)
     U2_tip_m_s       :: Float64       # impeller tip peripheral speed [m/s]
     slip_wiesner     :: Float64       # Wiesner slip factor σ [-]
     NPSHa_m          :: Float64       # Net Positive Suction Head available [m]
+    NPSHr_m          :: Float64       # estimated NPSH required at the first-stage eye [m]
+    c_eye_m_s        :: Float64       # axial velocity through the eye [m/s]
+    dT_K             :: Float64       # propellant heating by pump losses [K]
     # Electric motor drive requirements
     P_hyd_kW         :: Float64       # fluid hydraulic power Q·ΔP [kW]
     P_shaft_kW       :: Float64       # mechanical shaft power [kW]
@@ -119,6 +131,8 @@ struct CentrifugalPumpSizing
     r_shaft_mm       :: Float64       # rear electric motor drive shaft radius
     L_shaft_mm       :: Float64       # drive shaft extension rearward (-Z)
     b2_mm            :: Float64       # blade height at impeller tip R2
+    b2_hyd_mm        :: Float64       # height required by the flow; b2_mm is larger if it is not printable
+    w2_mm            :: Float64       # gap between two blades at the tip, normal to the flow
     b1_mm            :: Float64       # blade axial width at eye R1
     t_shroud_mm      :: Float64       # rear impeller disk thickness
     L_inducer_mm     :: Float64       # axial length of 3-blade helical inducer
@@ -133,20 +147,23 @@ struct CentrifugalPumpSizing
     R_motor_flange_mm:: Float64       # rear electric motor mount flange outer radius
     R_motor_bolt_mm  :: Float64       # rear motor bolt circle radius
     t_casing_mm      :: Float64
+    issues           :: Vector{String} # why this pump is not usable as sized
+    feasible         :: Bool
 end
 
 function Base.show(io::IO, s::CentrifugalPumpSizing)
     p = s.spec
     println(io, "CentrifugalPumpSizing — Electric Cryogenic e-Pump ($(p.fluid.name))")
-    @printf(io, "  Duty       : ṁ=%.2f kg/s (%.2f L/s)  ΔP=%.1f bar  H=%.0f m  NPSHa=%.1f m\n",
-            p.m_dot_kg_s, s.Q_m3s * 1e3, p.dp_Pa / 1e5, s.head_m, s.NPSHa_m)
-    @printf(io, "  Drive      : %.0f rpm  Ω_s=%.2f  P_hyd=%.1f kW → P_shaft=%.1f kW → P_elec=%.1f kW  τ=%.2f N·m\n",
-            p.rpm, s.Ω_s, s.P_hyd_kW, s.P_shaft_kW, s.P_elec_kW, s.torque_Nm)
-    @printf(io, "  Impeller   : Ø_tip=%.1f mm  Ø_eye=%.1f mm  b2=%.1f mm  U2=%.1f m/s  (%d+%d blades, %d inducer)\n",
-            2*s.R_tip_mm, 2*s.R_eye_mm, s.b2_mm, s.U2_tip_m_s,
+    @printf(io, "  Duty       : ṁ=%.2f kg/s (%.2f L/s)  ΔP=%.1f bar  H=%.0f m  %d stage(s)  NPSH=%.1f m (needs ~%.1f)\n",
+            p.m_dot_kg_s, s.Q_m3s * 1e3, p.dp_Pa / 1e5, s.head_m, p.n_stages, s.NPSHa_m, s.NPSHr_m)
+    @printf(io, "  Drive      : %.0f rpm  Ω_s=%.2f  n_q=%.1f  η=%.0f%%  P_hyd=%.1f kW → P_shaft=%.1f kW → P_elec=%.1f kW  τ=%.2f N·m\n",
+            p.rpm, s.Ω_s, s.n_q, 100s.η_pump, s.P_hyd_kW, s.P_shaft_kW, s.P_elec_kW, s.torque_Nm)
+    @printf(io, "  Impeller   : Ø_tip=%.1f mm  Ø_eye=%.1f mm  b2=%.1f mm (flow needs %.2f)  gap=%.1f mm  U2=%.1f m/s  (%d+%d blades, %d inducer)\n",
+            2*s.R_tip_mm, 2*s.R_eye_mm, s.b2_mm, s.b2_hyd_mm, s.w2_mm, s.U2_tip_m_s,
             p.n_blades, p.n_splitters, p.n_inducer_blades)
     @printf(io, "  Volute     : r_vol=%.1f→%.1f mm  r_in=%.1f mm  r_out=%.1f mm  motor flange Ø=%.0f mm\n",
             s.r_vol_start_mm, s.r_vol_throat_mm, s.r_inlet_mm, s.r_discharge_mm, 2*s.R_motor_flange_mm)
+    @printf(io, "  Feasible   : %s%s\n", s.feasible, isempty(s.issues) ? "" : " — " * join(s.issues, "; "))
 end
 
 # ─────────────────────────────────────────────────────────────
@@ -154,11 +171,33 @@ end
 # ─────────────────────────────────────────────────────────────
 
 """
+    pump_efficiency(Q_m3s, n_q) → Float64
+
+Attainable efficiency of one radial stage from flow and metric specific speed,
+after the single-stage correlation of Gülich (*Centrifugal Pumps*). The
+coefficients still have to be checked against the book, and it describes
+industrial pumps with tight clearances: at a few L/s, treat it as ±10 points,
+and expect less with the open 1 mm clearance drawn here. Floored at 5 %.
+"""
+function pump_efficiency(Q_m3s::Real, n_q::Real)
+    q = 1.0 / Q_m3s
+    m = 0.1 * q^0.15 * (45 / n_q)^0.06
+    max(1 - 0.095 * q^m - 0.3 * (0.35 - log10(n_q / 23))^2 * q^0.05, 0.05)
+end
+
+"""
     size_centrifugal_pump(spec::CentrifugalPumpSpec; verbose=true) → CentrifugalPumpSizing
 
 Derive rotor (inducer + impeller + shaft), spiral volute, diffuser, and
 electric motor drive parameters from Euler's turbomachinery equation, Wiesner
-slip factor, continuity, and shaft torsion stress.
+slip factor, continuity, and shaft torsion stress. The head is split equally
+between `spec.n_stages` identical impellers. `feasible` is false, with the
+reasons in `issues`, when a stage is outside the radial range (`n_q < 10`), a
+passage is narrower than `passage_min_mm` at the wheel exit, or the eye lacks a
+20 % NPSH margin. The NPSH estimate assumes a real inducer with thin leading
+edges. Not checked: blade blockage at the eye (severe unless the leading edges are
+thinned below ~0.6 mm), the thicker blade roots drawn by the builder, bearings,
+seals, rotor dynamics and motor cooling.
 """
 function size_centrifugal_pump(spec::CentrifugalPumpSpec; verbose::Bool = true)
     fl = spec.fluid
@@ -166,8 +205,9 @@ function size_centrifugal_pump(spec::CentrifugalPumpSpec; verbose::Bool = true)
     H  = spec.dp_Pa / (fl.ρ * g0)
     ω  = 2π * spec.rpm / 60.0
 
-    # Dimensionless specific speed Ω_s = ω √Q / (g H)^(3/4)
-    gH  = spec.dp_Pa / fl.ρ
+    # Specific speeds of one stage: Ω_s = ω √Q / (g H)^(3/4)
+    gH  = spec.dp_Pa / spec.n_stages / fl.ρ
+    n_q = spec.rpm * sqrt(Q) / (gH / g0)^0.75
     Ω_s = ω * sqrt(Q) / (gH^0.75)
 
     # NPSH available at inlet
@@ -175,7 +215,11 @@ function size_centrifugal_pump(spec::CentrifugalPumpSpec; verbose::Bool = true)
 
     # Power & electric motor torque
     P_hyd   = Q * spec.dp_Pa
-    P_shaft = P_hyd / spec.η_total
+    η_pump  = something(spec.η_total,
+                        # return channels and inter-stage leakage: 4 points, assumed
+                        max(pump_efficiency(Q, n_q) - (spec.n_stages > 1 ? 0.04 : 0.0), 0.05))
+    P_shaft = P_hyd / η_pump
+    dT      = (1 / η_pump - 1) * spec.dp_Pa / (fl.ρ * fl.cp)
     P_elec  = P_shaft / spec.η_motor
     torque  = P_shaft / ω
 
@@ -200,12 +244,19 @@ function size_centrifugal_pump(spec::CentrifugalPumpSpec; verbose::Bool = true)
     # Suction eye radius R1 sized for low axial inlet velocity (~6.5 m/s) to prevent cavitation
     c_m1_target = 6.5
     A_eye_m2    = Q / c_m1_target + π * (R_hub_mm * 1e-3)^2
-    R_eye_mm    = clamp(sqrt(A_eye_m2 / π) * 1e3, R_hub_mm + 5.0, 0.56 * R_tip_mm)
+    R_eye_mm    = min(max(sqrt(A_eye_m2 / π) * 1e3, R_hub_mm + 5.0), 0.56 * R_tip_mm)
+    # NPSH required: inlet dynamic head + blade suction peak (0.05 assumed for an inducer)
+    A_eye = π * max(R_eye_mm^2 - R_hub_mm^2, 0.0) * 1e-6   # zero: the hub fills the eye
+    c_eye = Q / A_eye
+    NPSHr = (1.2 * c_eye^2 + 0.05 * (c_eye^2 + (ω * R_eye_mm * 1e-3)^2)) / (2g0)
 
-    # Impeller exit passage width b2 from continuity (with blade blockage ~0.85) + DFM floor
+    # Impeller exit height b2 from continuity in the area left by the blades + DFM floor
     c_m2 = φ2 * U2
-    b2_hyd_mm = (Q / (2π * (R_tip_mm * 1e-3) * c_m2 * 0.85)) * 1e3
-    b2_mm     = clamp(b2_hyd_mm, 3.2, 0.35 * R_tip_mm)
+    pitch_mm  = 2π * R_tip_mm / Z_eff
+    w2_mm     = pitch_mm * sin(β2) - spec.blade_t_mm
+    open_frac = max(w2_mm / (pitch_mm * sin(β2)), 0.05)
+    b2_hyd_mm = (Q / (2π * (R_tip_mm * 1e-3) * c_m2 * open_frac)) * 1e3
+    b2_mm     = min(max(b2_hyd_mm, spec.passage_min_mm), 0.35 * R_tip_mm)
     b1_mm     = max(b2_mm * 1.9, 7.5)
     t_shroud  = max(2.8, 0.09 * R_tip_mm)
 
@@ -237,13 +288,21 @@ function size_centrifugal_pump(spec::CentrifugalPumpSpec; verbose::Bool = true)
     R_motor_bolt_mm   = max(R_tip_mm + spec.clearance_mm + r_vol_throat_mm + spec.r_bolt_mm + 2.0, 28.0)
     R_motor_flange_mm = R_motor_bolt_mm + spec.r_bolt_mm + 4.5
 
+    issues = String[]
+    n_q < 10 && push!(issues, "n_q below 10: more stages or a higher speed needed")
+    b2_hyd_mm < spec.passage_min_mm && push!(issues, "impeller exit too thin for the flow")
+    b2_hyd_mm > 0.35 * R_tip_mm && push!(issues, "impeller exit too tall for the wheel")
+    w2_mm < spec.passage_min_mm && push!(issues, "blades too close: fewer or thinner blades needed")
+    1.2NPSHr > NPSHa && push!(issues, "cavitation at the eye")
+
     sizing = CentrifugalPumpSizing(
-        spec, Q, H, ω, Ω_s, U2, σ_slip, NPSHa,
+        spec, Q, H, ω, Ω_s, n_q, η_pump, U2, σ_slip, NPSHa, NPSHr, c_eye, dT,
         P_hyd / 1e3, P_shaft / 1e3, P_elec / 1e3, torque,
         R_tip_mm, R_eye_mm, R_hub_mm, r_shaft_mm, L_shaft_mm,
-        b2_mm, b1_mm, t_shroud, L_inducer_mm, inducer_turns, blade_wrap_deg,
+        b2_mm, b2_hyd_mm, w2_mm, b1_mm, t_shroud, L_inducer_mm, inducer_turns, blade_wrap_deg,
         r_vol_start_mm, r_vol_throat_mm, r_inlet_mm, r_discharge_mm, L_diffuser_mm,
-        R_motor_flange_mm, R_motor_bolt_mm, t_casing_mm)
+        R_motor_flange_mm, R_motor_bolt_mm, t_casing_mm,
+        issues, isempty(issues))
     verbose && println(sizing)
     sizing
 end
@@ -326,6 +385,7 @@ backward-curved blades + hub + keyed motor shaft) and the stationary spiral
 volute `casing` (tapered `Lattice` volute + `sparse_offset` uniform pressure
 shell + axial inlet + tangential discharge diffuser + rear electric motor
 flange) on one shared `SparseGrid`, optionally placed via PGA `M_world`.
+Multi-stage pumps are sized but not drawn yet: they throw an `ArgumentError`.
 """
 function build_centrifugal_pump(s::CentrifugalPumpSizing;
                                 resolution::Real = 0.35f0,
@@ -334,6 +394,9 @@ function build_centrifugal_pump(s::CentrifugalPumpSizing;
                                 verbose::Bool = true)
     res   = Float32(resolution)
     p     = s.spec
+    p.n_stages == 1 || throw(ArgumentError("build_centrifugal_pump draws single-stage pumps only (n_stages = $(p.n_stages))"))
+    s.R_eye_mm > s.R_hub_mm || throw(ArgumentError("the hub fills the impeller eye: lower the speed or the stage count"))
+    s.feasible || @warn "Drawing a pump that is not usable as sized: $(join(s.issues, "; "))"
     R_tip = Float32(s.R_tip_mm)
     R_eye = Float32(s.R_eye_mm)
     R_hub = Float32(s.R_hub_mm)

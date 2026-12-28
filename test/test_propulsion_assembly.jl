@@ -10,6 +10,7 @@ using GaSdf
     @test sizing.lox_pump.spec.m_dot_kg_s  ≈ sizing.engine.m_dot_ox_kg_s
     @test sizing.fuel_pump.spec.m_dot_kg_s ≈ sizing.engine.m_dot_fuel_kg_s
     @test sizing.P_elec_total_kW > 15.0 && sizing.P_elec_total_kW < 60.0
+    @test sizing.lox_pump.feasible && sizing.fuel_pump.feasible
     @test sizing.battery_kWh > 0.5 && sizing.battery_kWh < 5.0
 
     # 2. PGA port routing & C¹ tangency
