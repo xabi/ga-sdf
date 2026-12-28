@@ -128,6 +128,38 @@ using GaSdf
     @test verif.pockets_depowderable
     @test verif.no_bbox_clipping
 
+    # 3b. 3D metal temperature on the same voxels (rough channels, 25 % plume assumption)
+    # Cold downcomers, as assumed by the 1D sizing: optimistic bound for the LOX side
+    map = aerospike_temperature_map(model; couple_lox = false, verbose = true)
+    @test map.converged && map.energy_error < 1e-4 && map.n_unanchored < 1e-4 * map.n_solid
+    @test map.passes && map.over_mm2 == 0
+    @test map.T_max_K == map.parts[:spike_upper].T_K
+    @test 820 < map.T_max_K < 880                       # rounded ridge; the sharp one gives 1047 K
+    ridge = map.parts[:spike_upper].point
+    @test 90 < hypot(ridge[1], ridge[2]) < 95 && 0 < ridge[3] < 8
+    @test 770 < map.parts[:lip].T_K < 840
+    @test map.heat_in_W ≈ (sizing.cooling.Q_fuel_W + sizing.cooling.Q_ox_W) / 8 rtol = 0.25
+    @test map.lox.trim_flow_ratio ≈ 1 rtol = 1e-3
+    @test map.lox.p_out_Pa == map.lox.sizing_p_out_Pa
+    mktempdir() do dir
+        info = export_aerospike_temperature(map, model, joinpath(dir, "T.vtu"))
+        @test info.n_tris > 10_000
+    end
+    surface = WallTemperature(map)
+    @test all(w -> sparse_sample(surface, Vec3(model.solid.xs[w.open[1]], model.solid.ys[w.open[2]],
+                                               model.solid.zs[w.open[3]])) > 0, map.walls[1:97:end])
+
+    # 3c. KNOWN DEFECT of the current design, found by the coupled map: the downcomers
+    # preheat the LOX, the jacket loses its pressure and the exit trims choke the flow.
+    # Update these bounds with the LOX circuit redesign, which must reach `passes`.
+    coarse = build_aerospike_engine(sizing; resolution = 0.8f0, verbose = false)
+    warm = aerospike_temperature_map(coarse; verbose = false)
+    @test warm.converged && warm.lox.coupled && !warm.passes
+    @test 140 < warm.lox.T_torus_K < 160
+    @test 180e3 < warm.lox.Q_W.downcomers < 320e3
+    @test warm.lox.p_out_Pa < 4e6 < warm.lox.sizing_p_out_Pa
+    @test warm.lox.trim_flow_ratio < 0.6
+
     # 4. Native LPBF DFM verification (manifold-down, spike-tip-up: build_dir = -Z)
     # 20 bar Ø_flange ≈ 267 mm (X ≈ 275.4 mm) exceeds EOS M290 (250 mm); SLM 280 is borderline
     # (2.3 mm/side, no practical margin) → recommended machines: Velo3D Sapphire / EOS M400

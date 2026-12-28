@@ -1,0 +1,354 @@
+# ============================================================
+#  aerospike_thermal_3d.jl — Temperature map of the real aerospike voxels
+#
+#  A 45° sector of the built SparseGrid, conduction solved in 3D. Open voxels
+#  are labelled by flood fill (hot gas, vented bays); the rest are coolant
+#  passages. Film coefficients come from the 1D march, not from a flow solution.
+# ============================================================
+
+const _AERO_GAS = UInt8(1)
+const _AERO_BAY = UInt8(2)
+
+function _flood_label!(labels, g, seeds, value, open_at)
+    queue = NTuple{3,Int}[]
+    for s in seeds
+        g[s...] >= 0 && labels[s...] == 0 && open_at(s) || continue
+        labels[s...] = value
+        push!(queue, s)
+    end
+    head = 1
+    while head <= length(queue)
+        I = queue[head]; head += 1
+        for e in _FACE_STEPS
+            J = I .+ e
+            all(a -> 1 <= J[a] <= g.dims[a], 1:3) || continue
+            (g[J...] < 0 || labels[J...] != 0 || !open_at(J)) && continue
+            labels[J...] = value
+            push!(queue, J)
+        end
+    end
+    length(queue)
+end
+
+const _AERO_DOWNCOMER_BINS = 40
+
+_aerospike_downcomer_z(a) = range(_aerospike_lip_geom(a, a.spec).z_bot, a.z_top_mm;
+                                  length=_AERO_DOWNCOMER_BINS)
+
+# Film of one LOX downcomer at bulk temperature T, before the wall correction.
+function _aerospike_downcomer_htc(a, T; smooth::Bool)
+    p = a.spec
+    D = 2e-3 * p.r_cowl_downcomer_mm
+    s = cryo_props(:o2, p.p_ox_cool_in_Pa, T)
+    v = a.m_dot_ox_kg_s / p.n_cowl_downcomers / (s.ρ * π * D^2 / 4)
+    Re = reynolds(s.ρ, v, D, s.μ)
+    h = gnielinski(Re, s.Pr, s.k, D)
+    smooth && return h
+    h * norris_roughness_factor(colebrook_friction(Re, 1e-6p.roughness_um / D),
+                                colebrook_friction(Re, 0.0), s.Pr)
+end
+
+# Bulk LOX temperature along the downcomers (flow from the top to the torus), from
+# the heat found in 3D on the supply torus and on each height bin [W, full engine].
+function _aerospike_downcomer_T(a, Q_supply, Q_bins)
+    p = a.spec
+    P = p.p_ox_cool_in_Pa
+    h = cryo_props(:o2, P, p.T_ox_in_K).h + Q_supply / a.m_dot_ox_kg_s
+    T = similar(Q_bins)
+    for i in reverse(eachindex(Q_bins))
+        T[i] = cryo_temperature(:o2, P, h + 0.5Q_bins[i] / a.m_dot_ox_kg_s)
+        h += Q_bins[i] / a.m_dot_ox_kg_s
+    end
+    T, cryo_temperature(:o2, P, h)
+end
+
+# Wall laws of the engine and the rule that assigns one to each open voxel.
+# `T_dn` is the LOX temperature per downcomer bin, `lox_loop` the jacket fed by it.
+function _aerospike_wall_laws(a, labels, dx, T_dn, lox_loop; smooth::Bool, plume::Float64)
+    p = a.spec
+    cooling = smooth ? a.cooling_smooth : a.cooling
+    lip = _aerospike_lip_geom(a, p)
+    zf, z_tip, z_split = a.z_face_mm, a.z_tip_mm, _aerospike_spike_split_z(a, p)
+    laws = WallLaw[]
+    add(law) = (push!(laws, law); length(laws))
+
+    # Hot gas: Bartz with the local wall temperature.
+    c_star = p.p_c_Pa * a.A_throat_mm2 * 1e-6 / a.m_dot_tot_kg_s
+    D_t = 2a.throat_gap_mm * 1e-3
+    mach = _aerospike_spike_mach(a, p)
+    area = (spike=_aerospike_subsonic_area(a, true), cowl=_aerospike_subsonic_area(a, false))
+    function gas(z, spike, factor)
+        s = _aerospike_gas_state(a, p, mach, spike ? area.spike : area.cowl, z, spike)
+        b = [bartz_htc_local(p.p_c_Pa, D_t, c_star, p.mu_g, p.cp_g, p.Pr_g, p.T_c_K, p.γ_gas;
+                             area_ratio=s.area_ratio, M=s.M, T_wall_K=T) for T in _WALL_T_K]
+        add(WallLaw(factor .* Float64.(first.(b)), Float64.(getindex.(b, 2))))
+    end
+    zg = range(z_tip, zf; length=1200)
+    n_z(z) = clamp(round(Int, (z - z_tip) / (zf - z_tip) * 1199) + 1, 1, 1200)
+    spike_gas = [gas(z, true, 1.0) for z in zg]
+    cowl_gas = [gas(max(z, 0.0), false, z >= 0 ? 1.0 : plume) for z in zg]
+    face_gas = gas(zf, false, 1.0)
+    base_gas = gas(z_tip, true, 0.25)
+    lip_gas = gas(0.0, false, plume)
+
+    # Coolants: film of the 1D march, corrected by the local wall temperature.
+    film(fluid, P, T, h) = add(WallLaw(
+        Tw -> h * jackson_hall_factor(fluid, P, T, max(Tw, T + 0.5)).factor, T))
+    function channel(fluid, march)
+        profile = march.profile[1:2:end]
+        ids = [film(fluid, s.p_Pa, s.T_cool_K, s.h_c / s.jh_factor) for s in profile]
+        [ids[argmin(abs(s.z_mm - z) for s in profile)] for z in zg]
+    end
+    up = channel(:ch4, cooling.fuel_up)
+    down = channel(:ch4, cooling.fuel_down)
+    lox = channel(:o2, lox_loop.ox)
+    ox_in = lox_loop.ox.profile[1]
+    swirl = lox_loop.lip_swirl
+    torus = film(:o2, ox_in.p_Pa, ox_in.T_cool_K, smooth ? swirl.h_c_min_smooth : swirl.h_c_min_rough)
+    dn_ids = [film(:o2, p.p_ox_cool_in_Pa, T, _aerospike_downcomer_htc(a, T; smooth)) for T in T_dn]
+    dn_z = _aerospike_downcomer_z(a)
+    downcomer(z) = dn_ids[clamp(round(Int, (z - first(dn_z)) / step(dn_z)) + 1, 1, length(dn_ids))]
+    # Plenums and feed passages: rounded assumptions, far from the hot walls.
+    T_ox, T_fuel = a.ox_injection.T_K, a.fuel_injection.T_K
+    ox_supply = add(WallLaw(5e3, p.T_ox_in_K))
+    ox_plenum = add(WallLaw(2e3, T_ox)); ox_post = add(WallLaw(1.2e4, T_ox))
+    core = add(WallLaw(8e3, p.T_fuel_in_K)); fuel_plenum = add(WallLaw(2e3, T_fuel))
+    annulus = add(WallLaw(1.5e4, T_fuel)); base_cavity = add(WallLaw(5e3, cooling.fuel_down.T_out_K))
+
+    r_spike(z) = Float64(_aerospike_spike_r(a, clamp(z, z_tip, zf)))
+    r_cowl(z) = Float64(_aerospike_cowl_in_r(a, clamp(z, 0.0, zf)))
+    slope(f, z) = hypot(1.0, (f(z + 0.05) - f(z - 0.05)) / 0.1)
+    Rs, Rc = r_spike.(zg), r_cowl.(zg)
+    Ss, Sc = slope.(r_spike, zg), slope.(r_cowl, zg)
+    z_fuel_top = zf + a.t_face_mm + a.h_fuel_plenum_mm
+    r_ch_out, r_ch_in = a.R_ch_out_mm, a.R_ch_in_mm
+    r_downcomer = r_ch_out + p.t_hot_mm + 2p.r_ch_cowl_mm + 1
+
+    function gas_law(r, z, n)
+        z > zf - 1.2dx && r_ch_in - 1 < r < r_ch_out + 1 && return face_gas
+        z > zf && return 0
+        r > a.R_cowl_out_mm - 0.6 && return 0
+        z < z_tip + 0.35 && r < Rs[1] - 0.35 && return base_gas
+        if z < 0
+            r < Rs[n] + 1.2 && return spike_gas[n]
+            z <= lip.z_bot + 0.35 && return r <= a.R_e_mm + 4 ? lip_gas : 0
+            return cowl_gas[n]
+        end
+        abs(r - Rs[n]) / Ss[n] < abs(r - Rc[n]) / Sc[n] ? spike_gas[n] : cowl_gas[n]
+    end
+    function head_law(x, y, r, z)
+        pitch = 2π / p.n_elements
+        th = atan(y, x); th -= round(th / pitch) * pitch
+        r_el = hypot(r * cos(th) - a.R_inj_ring_mm, r * sin(th))
+        r_el < a.r_ox_mm + 0.35 && return ox_post
+        if z > z_fuel_top + 1.5
+            r < 60 && return core
+            z > a.z_top_mm - 22 && r > r_ch_out + 6 && return ox_supply
+            r > r_downcomer && return downcomer(z)
+            r > r_ch_out + 0.9 && return lox[end]
+            return ox_plenum
+        end
+        r > r_downcomer && return downcomer(z)
+        r > r_ch_out + 0.2 && return lox[end]
+        r < r_ch_in - 6 && return core
+        r_el < a.r_fuel_out_mm + 0.35 && z < zf + a.t_face_mm + 3 && return annulus
+        z < zf + a.t_face_mm + 0.1 && return up[end]
+        fuel_plenum
+    end
+    function coolant_law(r, z, n)
+        if r > Rc[n] && z > lip.z_bot
+            z < 0.3 && return hypot(r - lip.r_lip_c, z - lip.z_lip) < 2.3 ? torus : downcomer(z)
+            depth = (r - Rc[n]) / Sc[n]
+            return depth < p.t_hot_mm + 2_aerospike_cowl_ch_r(p, z) + 0.5 ? lox[n] : downcomer(z)
+        end
+        depth = (Rs[n] - r) / Ss[n]
+        if z > z_split + 2.3
+            reach = -10 < z < 14 ? 7.0 : p.t_hot_mm + 2_aerospike_spike_ch_r(a, p, z) + 0.8
+            return depth < reach ? up[n] : core
+        end
+        z > z_split - 2.4 && return depth < p.t_hot_mm + 1.3 ? down[n] : core
+        depth < p.t_hot_mm + 2_aerospike_lower_ch_r(a, p, z) + 0.6 && return down[n]
+        z < z_tip + 25 ? base_cavity : core
+    end
+    function law_at(q, I)
+        x, y, z = Float64.(q)
+        label = labels[I...]
+        label == _AERO_BAY && return 0
+        r = hypot(x, y); n = n_z(z)
+        label == _AERO_GAS ? gas_law(r, z, n) :
+            z > zf + 0.2 ? head_law(x, y, r, z) : coolant_law(r, z, n)
+    end
+    # Wall families, to report hot spots by part.
+    part = fill(:coolant, length(laws))
+    for (z, s, c) in zip(zg, spike_gas, cowl_gas)
+        part[s] = z > z_split ? :spike_upper : :spike_lower
+        part[c] = z > 1.5 ? :cowl : :lip
+    end
+    part[lip_gas] = :lip; part[face_gas] = :injector_face; part[base_gas] = :base
+    (; laws, law_at, part, ox_supply, dn_ids, torus, lox_ids=unique(lox))
+end
+
+"""
+    aerospike_temperature_map(model; smooth=false, plume=0.25,
+                              limit_K=900, k_W_mK=320, couple_lox=true, verbose=true)
+
+Metal temperature of the built aerospike `model.solid`, by 3D conduction on the
+voxels of a 45° sector centred on `y = 0` (adiabatic cuts). `smooth=true` uses
+the smooth-channel films instead of the rough LPBF ones; `plume` is the
+unmeasured fraction of the throat heat flux reaching the lip below `z = 0`.
+
+Returns the `solve_solid_conduction` result with `parts` (peak temperature,
+position and area over `limit_K` for each wall family), `T_max_K`, `over_mm2`
+(sector), `passes` and `lox`: the 3D heat taken by the LOX on its way (supply,
+downcomers, torus, jacket), its torus temperature and jacket exit state, next to
+the exit state of the 1D sizing, which keeps the downcomers adiabatic.
+`lox.trim_flow_ratio` is the share of the nominal LOX flow that the built exit trims
+pass in that state; `passes` also requires it to reach 98 %.
+
+With `couple_lox=true` the LOX temperature follows that heat. If the jacket can no
+longer deliver the nominal flow (`lox.status !== :ok`), the iteration stops: `converged`
+and `passes` are false and the temperatures are those of the last feasible pass.
+`couple_lox=false` keeps the downcomers at the supply temperature, as the 1D sizing
+does: an optimistic bound for the cowl and the lip.
+
+The sector is exact for the 64/48/24 channel patterns, not for the 6 struts
+(1/8 instead of 1/6), the 6 risers (none inside) and the 18 injectors. The map is only as good as its film coefficients: it
+locates hot spots, it does not demonstrate a margin.
+"""
+function aerospike_temperature_map(model; smooth::Bool=false, plume::Real=0.25,
+                                   limit_K::Real=900.0, k_W_mK::Real=320.0,
+                                   couple_lox::Bool=true,
+                                   verbose::Bool=true, kwargs...)
+    plume > 0 || throw(ArgumentError("expected a positive plume fraction"))
+    a = model.sizing
+    g = model.solid
+    p = a.spec
+    zf, zt, z_tip = a.z_face_mm, a.z_top_mm, a.z_tip_mm
+    half = tand(22.5)
+    in_sector(q) = q[1] >= 0 && abs(q[2]) <= q[1] * half + 0.01
+    region(q) = in_sector(q) && q[3] < zt
+    y_max = half * last(g.xs) + voxel_size(g)
+    ranges = (searchsortedfirst(g.xs, 0f0):g.dims[1],
+              searchsortedfirst(g.ys, -y_max):searchsortedlast(g.ys, y_max), 1:g.dims[3])
+
+    at(x, z) = (argmin(abs.(g.xs .- x)), argmin(abs.(g.ys)), argmin(abs.(g.zs .- z)))
+    labels = SparseField{UInt8}(g)
+    # Stop the gas at the injector ports (chamber radii only) and at the top flange.
+    function gas_open(I)
+        q = _voxel_point(g, I)
+        port = zf <= q[3] <= zf + 2.2 && hypot(q[1], q[2]) < a.R_ch_out_mm + 2
+        !port && q[3] < zt - 0.7 && in_sector(q)
+    end
+    n_gas = _flood_label!(labels, g, [at(0.5 * (a.R_ch_in_mm + a.R_ch_out_mm), zf - 12), at(100, -60),
+                                      (g.dims[1] - 1, at(0, 0)[2], at(0, 60)[3])], _AERO_GAS, gas_open)
+    r_bay = min(0.5 * (a.r_core_supply_mm + a.R_ch_in_mm - 0.3 - p.t_hot_mm - 2p.r_ch_base_mm), 32.0)
+    n_bay = _flood_label!(labels, g, [at(r_bay, zf - 15), at(18, max(z_tip + 40, -45.0))], _AERO_BAY,
+                          I -> g.zs[I[3]] < zt - 0.7 && in_sector(_voxel_point(g, I)))
+    n_gas > 0 && n_bay > 0 || error("hot gas or bay seed is not in an open voxel")
+
+    # The LOX warms up in the downcomers before it cools the lip: iterate on their heat.
+    c_star = p.p_c_Pa * a.A_throat_mm2 * 1e-6 / a.m_dot_tot_kg_s
+    T_dn = fill(Float64(p.T_ox_in_K), _AERO_DOWNCOMER_BINS)
+    T_torus = T_jacket = Float64(p.T_ox_in_K)
+    scale = 1.0
+    Q = (; supply=0.0, downcomers=0.0, torus=0.0, jacket=0.0)
+    local result, part, lox_loop, lox_status
+    start = nothing; coupled = false; n_loops = 0; p_out = Inf
+    while !coupled && n_loops < 25
+        n_loops += 1
+        lox_loop = _aerospike_lox_loop(a, p, c_star; T_torus_K=T_torus, T_jacket_K=T_jacket,
+                                       heat_scale=scale, allow_gas=true, rough_htc=!smooth)
+        lox_status = lox_loop.ox.status
+        # The jacket must still feed the injector: below p_c the flow cannot exist.
+        lox_status === :ok && lox_loop.ox.p_out_Pa <= p.p_c_Pa + a.dp_ox_Pa && (lox_status = :pressure_lost)
+        if lox_status !== :ok
+            n_loops == 1 && error("the LOX jacket cannot feed the injector even with cold downcomers ($lox_status)")
+            break
+        end
+        w = _aerospike_wall_laws(a, labels, voxel_size(g), T_dn, lox_loop; smooth, plume=Float64(plume))
+        part = w.part
+        result = solve_solid_conduction(g, w.laws, w.law_at; k_W_mK, region, ranges, verbose, start, kwargs...)
+        start = result
+        heat = zeros(length(w.laws))
+        for face in result.walls
+            heat[face.law] -= 8face.heat_W          # 45° sector → engine
+        end
+        Q = (; supply=heat[w.ox_supply], downcomers=sum(heat[w.dn_ids]),
+             torus=heat[w.torus], jacket=sum(heat[w.lox_ids]))
+        couple_lox || (coupled = true; break)
+        T_new, T_torus_new = _aerospike_downcomer_T(a, Q.supply, heat[w.dn_ids])
+        h_jacket = cryo_props(:o2, p.p_ox_cool_in_Pa, T_torus_new).h + Q.torus / a.m_dot_ox_kg_s
+        T_jacket_new = cryo_temperature(:o2, lox_loop.p_jacket_in_Pa, h_jacket)
+        scale_new = scale * Q.jacket / (lox_loop.ox.Q_channel_W * p.n_cowl_channels)
+        verbose && @printf("  LOX : %.0f kW descentes, %.0f kW tore, %.0f kW canaux ; tore %.1f K, sortie %.1f K, %.2f MPa\n",
+                           1e-3(Q.supply + Q.downcomers), 1e-3Q.torus, 1e-3Q.jacket, T_torus_new,
+                           lox_loop.ox.T_out_K, 1e-6lox_loop.ox.p_out_Pa)
+        coupled = abs(T_jacket_new - T_jacket) < 0.5 && abs(scale_new - scale) < 0.005 &&
+                  abs(lox_loop.ox.p_out_Pa - p_out) < 2e4
+        p_out = lox_loop.ox.p_out_Pa
+        # Under-relax: near 154 K the film and the density change fast.
+        T_dn = 0.5 .* (T_dn .+ T_new)
+        T_torus = 0.5 * (T_torus + T_torus_new)
+        T_jacket = 0.5 * (T_jacket + T_jacket_new)
+        scale = 0.5 * (scale + scale_new)
+    end
+    parts = Dict{Symbol,Any}()
+    for name in (:spike_upper, :spike_lower, :cowl, :lip, :injector_face, :base)
+        hot = conduction_hotspots(result, g; limit_K, count=1, select=w -> part[w.law] === name)
+        parts[name] = (; T_K=hot.T_max_K, hot.spots[1].point, hot.over_mm2)
+    end
+    T_max = maximum(q -> q.T_K, values(parts))
+    over = sum(q -> q.over_mm2, values(parts))
+    if verbose
+        for (name, q) in sort!(collect(parts); by=x -> -x[2].T_K)
+            @printf("  %-14s %6.0f K  r=%.1f z=%.1f mm  %.1f mm² > %.0f K\n", name, q.T_K,
+                    hypot(q.point[1], q.point[2]), q.point[3], q.over_mm2, limit_K)
+        end
+    end
+    converged = result.converged && coupled
+    # Can the exit trims sized for the 1D jacket still pass the nominal LOX flow?
+    ox = lox_loop.ox
+    trim_flow_ratio = if ox.p_out_Pa > p.p_c_Pa + a.dp_ox_Pa && isfinite(ox.T_out_K)
+        jet = cryo_orifice_flow(:o2, cryo_props(:o2, ox.p_out_Pa, ox.T_out_K).h, ox.p_out_Pa, p.p_c_Pa + a.dp_ox_Pa)
+        p.n_cowl_channels * p.Cd_trim * π * (1e-3a.r_ox_trim_mm)^2 * jet.G / a.m_dot_ox_kg_s
+    else
+        0.0
+    end
+    verbose && @printf("  LOX : %.2f MPa et %.0f K en sortie, orifices : %.0f %% du débit nominal\n",
+                       1e-6ox.p_out_Pa, ox.T_out_K, 100trim_flow_ratio)
+    verbose && lox_status !== :ok &&
+        println("  Circuit LOX : débit nominal impossible ($lox_status), carte indicative seulement")
+    (; result..., converged, parts, T_max_K=T_max, over_mm2=over,
+       passes=converged && T_max < limit_K && trim_flow_ratio > 0.98,
+       lox=(; status=lox_status, coupled=couple_lox, Q_W=Q, trim_flow_ratio, T_torus_K=T_torus, T_out_K=lox_loop.ox.T_out_K, p_out_Pa=lox_loop.ox.p_out_Pa,
+            sizing_T_out_K=(smooth ? a.cooling_smooth : a.cooling).ox.T_out_K,
+            sizing_p_out_Pa=(smooth ? a.cooling_smooth : a.cooling).ox.p_out_Pa))
+end
+
+"""
+    export_aerospike_temperature(map, model, filename)
+
+Write the metal temperature of an `aerospike_temperature_map` on the surface of
+the solved sector as VTK point data (`T_K`). The displayed cuts lie two voxels
+inside the solved metal, so that every surface point has a temperature.
+"""
+function export_aerospike_temperature(map, model, filename::String)
+    g = model.solid
+    dx = voxel_size(g)
+    s, c = sincosd(22.5)
+    z_cut = model.sizing.z_top_mm - 2dx
+    cut = SparseGrid(g.dims, g.xs, g.ys, g.zs; bg_value=dx, block_size=g.block_size)
+    B = g.block_size
+    for key in keys(map.T.blocks)
+        lo = key .* B
+        for I in CartesianIndices(min.(g.dims .- lo, B))
+            J = lo .+ Tuple(I)
+            x, y, z = _voxel_point(g, J)
+            wedge = max(abs(y) * c - x * s + 2dx, z - z_cut)
+            cut[J...] = clamp(max(g[J...], Float32(wedge)), -dx, dx)
+        end
+    end
+    verts, tris = extract_mesh(cut)
+    _write_vtk(verts, tris, filename; fields=(T_K=WallTemperature(map),))
+    (n_verts=length(verts), n_tris=length(tris))
+end

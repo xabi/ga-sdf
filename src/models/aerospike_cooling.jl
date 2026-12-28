@@ -321,11 +321,15 @@ flow order (mm, except `dl`, `ds` in m); `dp_inlet_Pa` accounts for an upstream
 cold feeder/downcomer drop, and `turn = (index, K)` adds a local loss. The static-pressure
 change `(ṁ/A)·Δv` of the expanding, accelerating coolant is included. `K_in` scales the
 dynamic head at the first station: 1 for the acceleration from a manifold at rest, plus
-the entrance loss coefficient. The exit dynamic head is not recovered.
+the entrance loss coefficient. The exit dynamic head is not recovered. `heat_scale`
+multiplies the heat entering the coolant (3D share of the hot-wall heat).
+`allow_gas` lets a coolant that crosses the critical pressure already hotter than the
+vapour line go on as a gas; without it any subcritical state above the liquid line stops.
 """
 function _march_coolant(spec, fluid::Symbol, m_ch, p_in, T_in, stations, gas_at, c_star, D_t;
                         dp_inlet_Pa = 0.0, unheated_in_m = 0.0, unheated_out_m = 0.0, turn = nothing,
-                        K_in = 0.0, film_model::Symbol = :none, rough_htc::Bool = false)
+                        K_in = 0.0, film_model::Symbol = :none, rough_htc::Bool = false,
+                        heat_scale = 1.0, allow_gas::Bool = false)
     ε = spec.roughness_um * 1e-6
     p = p_in - dp_inlet_Pa
     h = cryo_props(fluid, p, T_in).h
@@ -341,14 +345,15 @@ function _march_coolant(spec, fluid::Symbol, m_ch, p_in, T_in, stations, gas_at,
     prof = NamedTuple[]
     status = :ok
     Q = 0.0
+    is_gas(sat, h, p) = allow_gas && h >= cryo_props(fluid, p, sat.T_sat + 1e-6).h
     v_prev = NaN
     for (i, st) in enumerate(stations)
         sat = cryo_saturation(fluid, p)
-        if sat !== nothing && h >= sat.h_liq
+        if sat !== nothing && h >= sat.h_liq && !is_gas(sat, h, p)
             status = :boiling; break
         end
         T = try
-            cryo_temperature(fluid, p, h)
+            cryo_temperature(fluid, p, h; vapour = allow_gas)
         catch err
             err isa DomainError || rethrow()
             status = :out_of_table; break
@@ -366,7 +371,7 @@ function _march_coolant(spec, fluid::Symbol, m_ch, p_in, T_in, stations, gas_at,
         t_hot_st = get(st, :t_hot_mm, spec.t_hot_mm)
         w = _aerospike_wall(spec, gas, c_star, D_t, T, h_c_base, st.w_hot * (st.ds / st.dl), D;
                             t_hot_mm = t_hot_st, fluid, p_Pa = p, film_model)
-        dQ = w.q * st.w_hot * st.ds
+        dQ = heat_scale * w.q * st.w_hot * st.ds
         Q += dQ
         push!(prof, (; z_mm = st.z, T_cool_K = T, p_Pa = p, T_wall_hot_K = w.T_wg,
                        T_wall_cold_K = w.T_wc, q_MW_m2 = w.q * 1e-6, h_g = w.h_g, T_aw_K = w.T_aw, σ = w.σ,
@@ -383,11 +388,11 @@ function _march_coolant(spec, fluid::Symbol, m_ch, p_in, T_in, stations, gas_at,
     T_out = NaN
     if status === :ok
         sat_end = cryo_saturation(fluid, p)
-        if sat_end !== nothing && h >= sat_end.h_liq
+        if sat_end !== nothing && h >= sat_end.h_liq && !is_gas(sat_end, h, p)
             status = :boiling
         else
             T_out = try
-                cryo_temperature(fluid, p, h)
+                cryo_temperature(fluid, p, h; vapour = allow_gas)
             catch err
                 err isa DomainError || rethrow()
                 status = :out_of_table
@@ -422,6 +427,43 @@ function _cooling_summary(fluid, status, prof, p_in, p_out, T_in, T_out, Q_ch, m
        film_clamped_stations = n_clamped)
 end
 
+# LOX jacket of the cowl. The 1D sizing keeps the downcomers adiabatic; the 3D map passes
+# the torus temperature reached after the heat they really pick up.
+function _aerospike_lox_loop(g, spec, c_star; T_torus_K::Real = spec.T_ox_in_K,
+                             T_jacket_K::Real = T_torus_K, heat_scale::Real = 1.0,
+                             allow_gas::Bool = false, n_stations::Int = 960, film_model::Symbol = :fixed_n,
+                             rough_htc::Bool = true)
+    # ── LOX cowl loop: cold outer downcomers → lip torus → 1-pass variable-pitch helical UP ──
+    zc = collect(range(0.0, g.z_face_mm; length = n_stations + 1))
+    cowl_st = map(1:n_stations) do i
+        za, zb = zc[i], zc[i + 1]; z = 0.5 * (za + zb)
+        ra, rb = _aerospike_cowl_in_r(g, za), _aerospike_cowl_in_r(g, zb)
+        r_w = 0.5 * (ra + rb)
+        ds = hypot(zb - za, rb - ra) * 1e-3
+        r_ch = _aerospike_cowl_ch_r(spec, z)
+        β = _aerospike_cowl_helix_deg(spec, z)
+        r_c = r_w + spec.t_hot_mm + r_ch
+        dl = ds * hypot(1.0, tand(β))
+        κ = β == 0.0 ? 0.0 : curvature_ratio(2e-3 * r_ch, 2e-3 * (r_c / sind(β)^2))
+        (; z, r_wall = r_w, r_ch, w_hot = 2π * r_w * 1e-3 / spec.n_cowl_channels, dl, ds, κ)
+    end
+    L_dn_m = (g.z_face_mm + 55.0) * 1e-3
+    dp_ox_dn = _feeder_dp(spec, :o2, g.m_dot_ox_kg_s / spec.n_cowl_downcomers,
+                          spec.p_ox_cool_in_Pa, spec.T_ox_in_K,
+                          2e-3 * spec.r_cowl_downcomer_mm, L_dn_m, 1.5)
+    p_before_jet = max(spec.p_ox_cool_in_Pa - dp_ox_dn, 1.5e6)
+    lip_swirl = _aerospike_lip_torus_swirl(g, spec, p_before_jet, T_torus_K)
+    m_ox_ch = g.m_dot_ox_kg_s / spec.n_cowl_channels
+    spike_mach = _aerospike_spike_mach(g, spec)
+    area_cw = _aerospike_subsonic_area(g, false)
+    ox = _march_coolant(spec, :o2, m_ox_ch, spec.p_ox_cool_in_Pa, T_jacket_K,
+                        cowl_st, z -> _aerospike_gas_state(g, spec, spike_mach, area_cw, z, false),
+                        c_star, 2.0 * g.throat_gap_mm * 1e-3; dp_inlet_Pa = dp_ox_dn + lip_swirl.dp_jet_Pa,
+                        unheated_out_m = 0.055, K_in = 1.5,
+                        film_model, rough_htc, heat_scale, allow_gas)
+    (; ox, lip_swirl, p_jacket_in_Pa = spec.p_ox_cool_in_Pa - dp_ox_dn - lip_swirl.dp_jet_Pa)
+end
+
 """
     aerospike_cooling(g, spec, c_star; n_stations=960) → NamedTuple
 
@@ -438,7 +480,7 @@ function aerospike_cooling(g, spec, c_star; n_stations::Int = 960,
                            film_model::Symbol = :fixed_n, rough_htc::Bool = true)
     D_t = 2.0 * g.throat_gap_mm * 1e-3
     spike_mach = _aerospike_spike_mach(g, spec)
-    area_sp, area_cw = _aerospike_subsonic_area(g, true), _aerospike_subsonic_area(g, false)
+    area_sp = _aerospike_subsonic_area(g, true)
     gas_sp = z -> _aerospike_gas_state(g, spec, spike_mach, area_sp, z, true)
 
     # ── CH₄ full-spike split-flow loop: 6 spokes → split torus (z_split) → UP + DOWN ──
@@ -562,32 +604,7 @@ function aerospike_cooling(g, spec, c_star; n_stations::Int = 960,
                             spec.T_fuel_in_K, T_fuel_out,
                             Q_fuel_W / spec.n_channels, g.m_dot_fuel_kg_s / spec.n_channels)
 
-    # ── LOX cowl loop: cold outer downcomers → lip torus → 1-pass variable-pitch helical UP ──
-    zc = collect(range(0.0, z1; length = n_stations + 1))
-    cowl_st = map(1:n_stations) do i
-        za, zb = zc[i], zc[i + 1]; z = 0.5 * (za + zb)
-        ra, rb = _aerospike_cowl_in_r(g, za), _aerospike_cowl_in_r(g, zb)
-        r_w = 0.5 * (ra + rb)
-        ds = hypot(zb - za, rb - ra) * 1e-3
-        r_ch = _aerospike_cowl_ch_r(spec, z)
-        β = _aerospike_cowl_helix_deg(spec, z)
-        r_c = r_w + spec.t_hot_mm + r_ch
-        dl = ds * hypot(1.0, tand(β))
-        κ = β == 0.0 ? 0.0 : curvature_ratio(2e-3 * r_ch, 2e-3 * (r_c / sind(β)^2))
-        (; z, r_wall = r_w, r_ch, w_hot = 2π * r_w * 1e-3 / spec.n_cowl_channels, dl, ds, κ)
-    end
-    L_dn_m = (g.z_face_mm + 55.0) * 1e-3
-    dp_ox_dn = _feeder_dp(spec, :o2, g.m_dot_ox_kg_s / spec.n_cowl_downcomers,
-                          spec.p_ox_cool_in_Pa, spec.T_ox_in_K,
-                          2e-3 * spec.r_cowl_downcomer_mm, L_dn_m, 1.5)
-    p_before_jet = max(spec.p_ox_cool_in_Pa - dp_ox_dn, 1.5e6)
-    lip_swirl = _aerospike_lip_torus_swirl(g, spec, p_before_jet, spec.T_ox_in_K)
-    m_ox_ch = g.m_dot_ox_kg_s / spec.n_cowl_channels
-    ox = _march_coolant(spec, :o2, m_ox_ch, spec.p_ox_cool_in_Pa, spec.T_ox_in_K,
-                        cowl_st, z -> _aerospike_gas_state(g, spec, spike_mach, area_cw, z, false),
-                        c_star, D_t; dp_inlet_Pa = dp_ox_dn + lip_swirl.dp_jet_Pa,
-                        unheated_out_m = 0.055, K_in = 1.5,
-                        film_model, rough_htc)
+    (; ox, lip_swirl) = _aerospike_lox_loop(g, spec, c_star; n_stations, film_model, rough_htc)
 
     (; fuel, fuel_up, fuel_down, fuel_split_dn, fuel_split_dp_rel, ox, lip_swirl,
        Q_fuel_W, Q_fuel_up_W, Q_fuel_down_W,

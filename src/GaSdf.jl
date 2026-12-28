@@ -46,6 +46,8 @@ include(joinpath("models", "propulsion_assembly.jl"))
 include(joinpath("models", "aerospike_engine.jl"))
 include(joinpath("models", "aerospike_cooling.jl"))
 include(joinpath("physics", "wall_conduction_2d.jl"))
+include(joinpath("physics", "solid_conduction_3d.jl"))
+include(joinpath("models", "aerospike_thermal_3d.jl"))
 
 # ── Exports ───────────────────────────────────────────────────
 
@@ -135,6 +137,10 @@ export extract_mesh, weld_mesh, export_stl, export_vtk, export_3mf, export_mesh,
 # Additive Manufacturing DFM (LPBF / SLM overhang analysis & orientation search)
 export LPBF_MACHINES, OverhangReport, read_binary_stl
 export analyze_overhang, find_best_build_orientation, check_build_volume, export_overhang_vtk
+
+# Steady 3D conduction on solid voxels
+export WallLaw, WallTemperature, solve_solid_conduction, conduction_hotspots
+export aerospike_temperature_map, export_aerospike_temperature
 
 # Physics constants & fluid properties
 export R_univ, g0, σ_SB

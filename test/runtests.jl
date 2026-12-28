@@ -25,4 +25,5 @@ using GaSdf
     include("test_aerospike_engine.jl")
     include("test_aerospike_cooling.jl")
     include("test_wall_conduction_2d.jl")
+    include("test_solid_conduction_3d.jl")
 end
