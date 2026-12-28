@@ -49,7 +49,7 @@ using GaSdf
 
     # Injector sized on the hot gases leaving both jackets, not on cold liquids
     ox, ch4 = sizing.ox_injection, sizing.fuel_injection
-    @test 40.0 < ox.ρ < 100.0 && 6.0 < ch4.ρ < 20.0
+    @test 35.0 < ox.ρ < 100.0 && 6.0 < ch4.ρ < 20.0
     @test ox.T_K < sizing.cooling.ox.T_out_K - 10.0           # throttling cools the oxygen
     @test cryo_props(:o2, spec.p_c_Pa + sizing.dp_ox_Pa, ox.T_K).h ≈
           cryo_props(:o2, sizing.cooling.ox.p_out_Pa, sizing.cooling.ox.T_out_K).h rtol = 1e-4
@@ -129,7 +129,7 @@ using GaSdf
     @test verif.no_bbox_clipping
 
     # 3b. 3D metal temperature on the same voxels (rough channels, 25 % plume assumption)
-    # Cold downcomers, as assumed by the 1D sizing: optimistic bound for the LOX side
+    # LOX temperatures of the 1D sizing
     map = aerospike_temperature_map(model; couple_lox = false, verbose = true)
     @test map.converged && map.energy_error < 1e-4 && map.n_unanchored < 1e-4 * map.n_solid
     @test map.passes && map.over_mm2 == 0
@@ -149,20 +149,36 @@ using GaSdf
     @test all(w -> sparse_sample(surface, Vec3(model.solid.xs[w.open[1]], model.solid.ys[w.open[2]],
                                                model.solid.zs[w.open[3]])) > 0, map.walls[1:97:end])
 
-    # 3c. KNOWN DEFECT of the current design, found by the coupled map: the downcomers
-    # preheat the LOX, the jacket loses its pressure and the exit trims choke the flow.
-    # Update these bounds with the LOX circuit redesign, which must reach `passes`.
+    # 3c. Coupled map: the LOX fed at the lip keeps its pressure and the exit trims pass
+    # the nominal flow. The former full-height downcomers took 260 kW and passed 23 %.
     coarse = build_aerospike_engine(sizing; resolution = 0.8f0, verbose = false)
     warm = aerospike_temperature_map(coarse; verbose = false)
-    @test warm.converged && warm.lox.coupled && !warm.passes
-    @test 140 < warm.lox.T_torus_K < 160
-    @test 180e3 < warm.lox.Q_W.downcomers < 320e3
-    @test warm.lox.p_out_Pa < 4e6 < warm.lox.sizing_p_out_Pa
-    @test warm.lox.trim_flow_ratio < 0.6
+    @test warm.converged && warm.lox.coupled && warm.passes
+    @test warm.lox.Q_W.collector + warm.lox.Q_W.jets ≈ spec.Q_ox_feed_W rtol = 0.15
+    @test warm.lox.Q_W.torus ≈ spec.Q_ox_torus_W rtol = 0.25
+    @test warm.lox.p_out_Pa ≈ warm.lox.sizing_p_out_Pa rtol = 0.05
+    @test 1.0 < warm.lox.trim_flow_ratio < 1.15
+    @test warm.parts[:lip].T_K < 850
+    # Hot gas on the flat rim of the collector is the open risk: hotter lip, less flow.
+    rim = aerospike_temperature_map(coarse; rim_plume = 0.25, verbose = false)
+    @test rim.converged && !rim.passes
+    @test rim.parts[:lip].T_K > warm.parts[:lip].T_K + 40
+    @test rim.lox.trim_flow_ratio < 0.98
+    # An insulating tile (C/C, 5 W/m·K through 3 mm) on that rim restores the flow.
+    tiled = aerospike_temperature_map(coarse; rim_plume = 0.25, verbose = false,
+                                      rim_tile = (; t_mm = 3, k_W_mK = 5, R_contact = 2e-4))
+    @test tiled.passes && tiled.parts[:lip].T_K < rim.parts[:lip].T_K - 30
+    @test 2000 < tiled.tile.T_hot_max_K < 2700 && tiled.tile.T_back_max_K < 700
+    @test 20e3 < tiled.tile.heat_W < 45e3
+    @test_throws ArgumentError aerospike_temperature_map(coarse; rim_tile = (; t_mm = 3, k_W_mK = 5, R_contact = 0.0))
+    # The tile law: same flux through gas film and tile, no effect without resistance.
+    gas = WallLaw(2000.0, 3300.0)
+    bare, shield = GaSdf._shielded_law(gas, 1e-9), GaSdf._shielded_law(gas, 1e-3)
+    @test GaSdf._wall_value(bare.h, 600.0) ≈ 2000.0 rtol = 1e-3
+    @test GaSdf._wall_value(shield.h, 600.0) ≈ 1 / (1 / 2000.0 + 1e-3) rtol = 1e-6
 
     # 4. Native LPBF DFM verification (manifold-down, spike-tip-up: build_dir = -Z)
-    # 20 bar Ø_flange ≈ 267 mm (X ≈ 275.4 mm) exceeds EOS M290 (250 mm); SLM 280 is borderline
-    # (2.3 mm/side, no practical margin) → recommended machines: Velo3D Sapphire / EOS M400
+    # The ±Y LOX ports (Y ≈ 258 mm) exceed EOS M290 (250 mm); SLM 280 fits
     dfm = analyze_overhang(model.solid; build_dir = Vec3(0f0, 0f0, -1f0), max_pct = 2.0, verbose = true)
     @test dfm.overhang_pct < 2.0
     @test dfm.severe_pct   < 1.0

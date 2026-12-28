@@ -27,16 +27,18 @@
 #         65° → 35°) down to z_tip → Base Collection Torus → Base Impingement Cavity
 #         (cools flat base!) → 6 vertical return risers inside the 6 structural ribs →
 #         sonic exit trims → Annular Fuel Plenum → 18 fuel annuli!
-#    2. Liquid Oxygen (LOX) cools the OUTER TOROIDAL COWL & BLUNT SONIC LIP (1-pass UP):
-#       radial teardrop port (-X) → Outer LOX Supply Torus → 24 cold vertical outer
-#       downcomers → 24 horizontal -Z teardrop tangential jets (r = 0.85 mm, 25° from tangent) →
-#       Swirled Cowl Lip Distribution Torus (r = R_e+2.8, z = -2.0 mm inside blunt lip nose
-#       z_bot = -5.5 mm, zero azimuthal stagnation, v_min ≈ 15.9 m/s) → 64 1-pass variable-pitch
-#       helical UP channels (tight 62° helix at lip, 15° in chamber) → sonic exit trims →
-#       Upper Annular LOX Plenum (47° V-vault) → 18 PGA coaxial LOX posts → toroidal chamber!
+#    2. Liquid Oxygen (LOX) cools the OUTER TOROIDAL COWL & BLUNT SONIC LIP (direct lip feed, 1-pass UP):
+#       2 symmetric radial ±Y teardrop ports → Outer LOX Lip Collector Torus (R_col ≈ 112 mm, z_col = +3.4 mm,
+#       r_col = 4.0 mm, 48° -Z teardrop, supported by 47° LPBF chamfer/gussets) → 24 short vertical tapered
+#       feeders (L ≈ 5.9 mm, r = 1.50 → 0.95 mm) → 24 horizontal -Z teardrop tangential jets (r = 0.95 mm,
+#       25° from tangent) → Swirled Cowl Lip Distribution Torus (r = R_e+2.8, z = -2.0 mm inside blunt lip nose
+#       z_bot = -5.5 mm, zero azimuthal stagnation, v_min ≈ 12.7 m/s) → 64 1-pass variable-pitch helical UP
+#       channels (tight 62° helix at lip, 15° in chamber) → sonic exit trims → Upper Annular LOX Plenum
+#       (47° V-vault) → 18 PGA coaxial LOX posts → toroidal chamber!
+#       (Eliminates the 24 full-height outer downcomers and upper LOX supply torus, cutting ~260 kW of
+#       parasitic preheating, slimming R_cowl_out by ~5.5 mm and Ø_flange by ~23 mm.)
 #    3. Designed natively for inverted LPBF metal printing (`build_dir = -Z`,
-#       manifold flat on build plate, spike tip pointing UP): Velo3D Sapphire / EOS M400
-#       recommended (Ø_flange ≈ 267 mm exceeds EOS M290 250 mm; SLM 280 borderline with 2.3 mm/side).
+#       manifold flat on build plate, spike tip pointing UP): Ø_flange ≈ 244 mm, X×Y ≈ 244×258 mm.
 
 # ─────────────────────────────────────────────────────────────
 # 1. SPECIFICATION & SIZING TYPES
@@ -85,10 +87,10 @@ struct AerospikeSpec
     r_ch_lower_tip_mm         :: Float64     # lower channel radius at truncated spike tip [mm]
     spike_lower_helix_top_deg :: Float64     # lower helix angle at split torus [deg]
     spike_lower_helix_tip_deg :: Float64     # lower helix angle at truncated spike tip [deg]
-    # Outer cowl LOX regenerative cooling jacket (cold outer downcomers → swirled lip torus → 1-pass helical UP)
+    # Outer cowl LOX regenerative cooling jacket (direct lip collector → 24 tangential lip jets → 1-pass helical UP)
     n_cowl_channels         :: Int         # 1-pass variable-pitch helical UP LOX cowl channels
-    n_cowl_downcomers       :: Int         # cold vertical outer LOX downcomers & tangential lip jets
-    r_cowl_downcomer_mm     :: Float64     # cold outer LOX downcomer radius [mm]
+    n_cowl_downcomers       :: Int         # number of tangential lip feeder jets (kept field name for API compat)
+    r_cowl_downcomer_mm     :: Float64     # short vertical lip-collector-to-jet feeder radius [mm]
     r_cowl_lip_jet_mm       :: Float64     # tangential -Z teardrop lip feeder radius [mm]
     r_ch_cowl_lip_mm        :: Float64     # outer cowl LOX channel radius at sonic lip [mm]
     r_ch_cowl_mm            :: Float64     # outer cowl LOX channel radius in chamber [mm]
@@ -111,6 +113,8 @@ struct AerospikeSpec
     T_ox_in_K          :: Float64
     p_fuel_cool_in_Pa  :: Float64     # CH₄ pressure at the spike channel inlet
     p_ox_cool_in_Pa    :: Float64     # LOX pressure at the cowl channel inlet
+    Q_ox_feed_W        :: Float64     # heat taken by the LOX in the lip collector and jets (from the 3D map)
+    Q_ox_torus_W       :: Float64     # heat taken by the LOX in the lip torus (from the 3D map)
     roughness_um       :: Float64     # channel sand-grain roughness (LPBF) [µm]
 end
 
@@ -156,9 +160,9 @@ function AerospikeSpec(;
         n_cowl_channels           = 64,
         n_cowl_downcomers         = 24,
         r_cowl_downcomer_mm       = 1.50,
-        r_cowl_lip_jet_mm         = 0.85,
-        r_ch_cowl_lip_mm          = 0.65,
-        r_ch_cowl_mm              = 1.10,
+        r_cowl_lip_jet_mm         = 0.95,
+        r_ch_cowl_lip_mm          = 0.70,
+        r_ch_cowl_mm              = 1.25,
         cowl_helix_lip_deg        = 62.0,
         cowl_helix_chamber_deg    = 15.0,
         n_elements                = 18,
@@ -176,6 +180,9 @@ function AerospikeSpec(;
         # Default supercritical inlet pressures (keep both loops above p_crit through outlet).
         p_fuel_cool_in_Pa         = nothing,
         p_ox_cool_in_Pa           = nothing,
+        # Heat the 1D march cannot see; `aerospike_temperature_map(...).lox.Q_W` checks it.
+        Q_ox_feed_W               = 80e3,
+        Q_ox_torus_W              = 65e3,
         roughness_um              = 15.0)
     p_fuel_cool_in_Pa = something(p_fuel_cool_in_Pa,
                                   max(p_c_Pa * (1 + dp_frac_fuel_inj) + dp_regen_max_Pa, 9.0e6))
@@ -215,7 +222,7 @@ function AerospikeSpec(;
         Float64(sleeve_t_mm), Float64(gap_min_mm), Float64(recess_mm),
         Int(n_bolts), Float64(r_bolt_mm),
         Float64(T_ox_in_K), Float64(p_fuel_cool_in_Pa), Float64(p_ox_cool_in_Pa),
-        Float64(roughness_um))
+        Float64(Q_ox_feed_W), Float64(Q_ox_torus_W), Float64(roughness_um))
 end
 
 """
@@ -268,8 +275,8 @@ struct AerospikeSizing
     dp_regen_Pa       :: Float64       # CH₄ spike loop pressure drop [Pa]
     T_wall_cowl_K     :: Float64       # LOX-cooled outer cowl peak wall temperature [K]
     dp_lox_regen_Pa   :: Float64       # LOX outer cowl 2-pass pressure drop [Pa]
-    R_lox_sup_mm      :: Float64       # Outer LOX supply torus radius [mm]
-    r_lox_sup_mm      :: Float64       # Outer LOX supply torus cross-section radius [mm]
+    R_lox_sup_mm      :: Float64       # Outer LOX lip collector torus centerline radius [mm]
+    r_lox_sup_mm      :: Float64       # Outer LOX lip collector torus cross-section radius [mm]
     # Annular coaxial injector ring [mm]
     R_inj_ring_mm     :: Float64
     r_ox_mm           :: Float64
@@ -294,8 +301,8 @@ struct AerospikeSizing
     t_bulkhead_mm     :: Float64
     h_lox_plenum_mm   :: Float64
     t_top_plate_mm    :: Float64
-    r_ox_port_mm      :: Float64
-    x_ox_port_mm      :: Float64       # radial -X LOX inlet flange position (positive magnitude)
+    r_ox_port_mm      :: Float64       # radius of each of the 2 symmetric ±Y radial LOX lip ports [mm]
+    x_ox_port_mm      :: Float64       # radial ±Y LOX lip inlet flange position (positive magnitude [mm])
     R_mount_flange_mm :: Float64
     R_bolt_circle_mm  :: Float64
     z_top_mm          :: Float64
@@ -585,14 +592,23 @@ function size_aerospike_engine(spec::AerospikeSpec; verbose::Bool = true)
     L_ch_cyl = clamp((V_ch_target - 0.55 * A_ch_mm2 * L_conv_mm) / A_ch_mm2, 32.0, 95.0)
     z_face   = z_t_crest + L_conv_mm + L_ch_cyl
 
-    # Outer cowl pressure-shell thickness: hosts inner 1-pass helical UP channels,
-    # a 2.2 mm solid CuCrZr separator wall, and outer cold vertical LOX downcomers!
+    # Outer cowl pressure-shell thickness: hosts inner 1-pass helical UP channels only
+    # (no full-height outer downcomers — LOX enters directly via the outer lip collector torus!).
     σ_allow = spec.σ_y_Pa / spec.safety_factor
     t_lame  = R_ch_out * (sqrt((σ_allow + spec.p_c_Pa) / (σ_allow - spec.p_c_Pa)) - 1.0)
     t_up_jacket = spec.t_hot_mm + 2.0 * spec.r_ch_cowl_mm
-    t_dn_jacket = 2.0 * spec.r_cowl_downcomer_mm
-    t_cowl  = max(t_lame, t_up_jacket + 2.2 + t_dn_jacket + spec.t_cold_mm, 11.5)
+    t_cowl  = max(t_lame, t_up_jacket + spec.t_cold_mm, 6.0)
     R_cowl_out = R_ch_out + t_cowl
+
+    Q_ox = m_dot_ox / spec.fluid_ox.ρ
+    # Direct lip-feed outer LOX collector torus (48° -Z teardrop, z_col = +3.4 mm) +
+    # 2 symmetric radial ±Y inlet ports (each carries 0.5*Q_ox at ~18 m/s; keeps 45° +X sector port-free
+    # and gives v_col ≈ 10 m/s in each quadrant → ΔP_jet / q_col ≈ 13.8 for uniform 24-jet distribution).
+    r_ox_port_mm = clamp(nozzle_radius(0.5 * Q_ox; v_target = 18.0) * 1e3, 3.8, 4.8)
+    r_lox_sup_mm = 4.0
+    R_lox_sup_mm = max(R_cowl_out + 1.55, R_ch_out + t_up_jacket + 4.0)
+    R_col_outer  = R_lox_sup_mm + r_lox_sup_mm + 2.6
+    x_ox_port_mm   = R_col_outer + 10.5   # ±Y radial lip-port outer flange magnitude [mm]
 
     # 3. Station-by-station regenerative cooling of both loops (real CH₄ / O₂ properties,
     #    full Bartz with σ and local A/A_t, Jackson-Hall n=0.4 film factor; compute BOTH
@@ -604,6 +620,7 @@ function size_aerospike_engine(spec::AerospikeSpec; verbose::Bool = true)
                  L_conv_mm, R_ch_in_mm = R_ch_in, R_ch_out_mm = R_ch_out, R_e_mm,
                  spike_zs, spike_rs = sp.rs, ν_exit_deg = rad2deg(sp.ν_e),
                  M_exit = noz.M_e, throat_gap_mm = throat_gap, A_throat_mm2 = A_t_mm2,
+                 R_lox_sup_mm, r_lox_sup_mm, r_ox_port_mm, x_ox_port_mm,
                  z_face_mm = z_face, m_dot_fuel_kg_s = m_dot_fuel, m_dot_ox_kg_s = m_dot_ox)
     cooling        = aerospike_cooling(contour, spec, c_star; film_model = :fixed_n, rough_htc = true)
     cooling_smooth = aerospike_cooling(contour, spec, c_star; film_model = :fixed_n, rough_htc = false)
@@ -679,16 +696,10 @@ function size_aerospike_engine(spec::AerospikeSpec; verbose::Bool = true)
     h_lox_plenum    = 14.0
     t_top_plate_mm  = max(t_lame * 1.5, 8.5)
 
-    Q_ox = m_dot_ox / spec.fluid_ox.ρ
-    r_ox_port_mm = clamp(nozzle_radius(Q_ox; v_target = 18.0) * 1e3, 5.2, 6.2)
-    r_lox_sup_mm = 3.6
-    # Outer LOX Supply Torus sits above the cold outer downcomers, ≥ 4.2 mm outside UP risers!
-    R_lox_sup_mm = max(R_cowl_out - 0.25, R_ch_out + t_up_jacket + 4.2 + r_lox_sup_mm)
-    R_sup_outer  = R_lox_sup_mm + r_lox_sup_mm + 2.6
-
-    R_bolt_circle  = R_sup_outer + spec.r_bolt_mm + 2.8
+    # Top mounting flange (no upper LOX supply torus → much more compact Ø_flange ≈ 244 mm!)
+    R_up_outer     = R_ch_out + t_up_jacket + 2.4
+    R_bolt_circle  = max(R_cowl_out, R_up_outer) + spec.r_bolt_mm + 2.8
     R_mount_flange = R_bolt_circle + spec.r_bolt_mm + 3.4
-    x_ox_port_mm   = R_mount_flange + 8.5
 
     # V-vault pitch adds half-width * tan(47°) to each plenum's axial stack height!
     α_v = tan(deg2rad(47.0))
@@ -884,8 +895,32 @@ function _aerospike_min_throat_area(a::AerospikeSizing)
             best_A = A; best_zc = zc; best_zs = zs_s[idx_min]; best_d = d_min
         end
     end
+    # Exact geometric audit of the global minimum annular flow cross-section between the
+    # Angelino spike profile and the outer cowl inner wall (detects any upstream throat pinch!).
     (A_min_mm2 = best_A, ratio_to_At = best_A / a.A_throat_mm2,
      gap_min_mm = best_d, z_cowl_mm = best_zc, z_spike_mm = best_zs)
+end
+
+# Shared geometry of the direct lip-feed outer LOX collector torus, 2 ±Y radial inlet ports,
+# and 24 short vertical feeders into the tangential lip jets (used by builder, cooling, and 3D map).
+function _aerospike_lip_collector_geom(a, p)
+    lg         = _aerospike_lip_geom(a, p)
+    R_col      = a.R_lox_sup_mm
+    r_col      = a.r_lox_sup_mm
+    z_col      = 3.4                     # teardrop apex at -2.58 mm → 2.92 mm wall to z_bot = -5.5 mm
+    t_col_wall = 2.6                     # σ_hoop ≈ 13.8 MPa under 9 MPa
+    R_col_out  = R_col + r_col + t_col_wall
+    z_jet      = lg.z_lip - 0.5          # -2.5 mm: overlaps torus & ≥ 1.73 mm wall to z_bot = -5.5 mm
+    r_feed     = p.r_cowl_downcomer_mm   # 1.50 mm short vertical stub into collector belly
+    L_feed     = z_col - z_jet           # 5.9 mm vertical feeder height
+    sin_at     = sind(lg.α_tan_deg)
+    s_jet      = -lg.r_lip_c * sin_at + sqrt((lg.r_lip_c * sin_at)^2 + max(R_col^2 - lg.r_lip_c^2, 1.0))
+    # Free tangential jet length outside the lip torus (r_tor) and vertical feeder (r_feed)
+    s_jet_free = max(s_jet - lg.r_tor - r_feed, 1.0)
+    (; R_col, z_col, r_col, t_col_wall, R_col_out,
+       n_ports = 2, r_port = a.r_ox_port_mm, y_port = a.x_ox_port_mm,
+       z_jet, r_jet = lg.r_jet, s_jet, s_jet_free, r_feed, L_feed,
+       L_quadrant = 0.5 * π * R_col)
 end
 
 # ─────────────────────────────────────────────────────────────
@@ -923,8 +958,9 @@ struct AerospikeModel
     spike_base_cav_pt   :: Vec3     # inside truncated spike base impingement cavity (z ≈ z_tip + 14 mm)
     spike_split_pt      :: Vec3     # inside CH₄ spike split torus (z ≈ -14 mm)
     fuel_plenum_pt      :: Vec3     # inside annular Fuel injector plenum
-    ox_inlet_pt         :: Vec3     # radial -X LOX inlet port → Outer LOX Supply Torus
-    cowl_lip_probe_pt   :: Vec3     # inside Cowl Lip Distribution Torus (z ≈ +5.5 mm)
+    ox_inlet_pt         :: Vec3     # radial -Y LOX lip inlet port → Outer LOX Lip Collector Torus
+    ox_inlet_pt2        :: Vec3     # radial +Y LOX lip inlet port → Outer LOX Lip Collector Torus
+    cowl_lip_probe_pt   :: Vec3     # inside Swirled Cowl Lip Distribution Torus (z = -2.0 mm)
     ox_plenum_pt        :: Vec3     # inside Upper Annular LOX Plenum (post-cowl!)
     chamber_probe_pt    :: Vec3     # inside toroidal combustion chamber
     throat_probe_pt     :: Vec3     # inside annular sonic throat gap
@@ -1065,31 +1101,32 @@ function build_aerospike_engine(a::AerospikeSizing;
     z_lox_apex = z_fpl_hi + t_bulk_f
     z_lox_hi   = z_lox_apex + h_lox_f   # = z_top - t_top_plate!
 
-    # Radial -X LOX inlet port → Outer LOX Supply Torus (48° -Z-oriented teardrop!)
-    t_ox_port_sh  = max(Float32(p.t_cold_mm) * 1.45f0, 3.2f0)
-    r_ox_port_out = r_ox_port_f + t_ox_port_sh
-    flange_ox_r   = r_ox_port_out + 4.0f0
-    flange_ox_t   = 4.5f0
-    # Centerline safely below z_top so both port bore and supply torus have thick top wall
-    z_ox_port     = z_top_f - r_ox_port_f - 3.6f0
-
-    # Swirled Blunt Cowl Lip Distribution Torus (fresh 90 K LOX inside blunt nose z_bot = -5.5 mm;
-    # 48° -Z teardrop!) fed by n_cowl_downcomers horizontal tangential -Z teardrop jets!
+    # Direct lip-feed Outer LOX Collector Torus (48° -Z teardrop at z_col = +3.4 mm, R_col ≈ 112 mm)
+    # + 2 symmetric radial ±Y inlet ports (keeps 45° +X 3D thermal sector port-free!)
+    # + 24 short vertical feeders (5.9 mm) → 24 horizontal tangential -Z teardrop jets → Swirled Lip Torus!
     lg           = _aerospike_lip_geom(a, p)
+    cg           = _aerospike_lip_collector_geom(a, p)
     z_lip_bot_f  = Float32(lg.z_bot)
     z_lip_ring   = Float32(lg.z_lip)
     r_lip_ring   = Float32(lg.r_tor)
     r_lip_center = Float32(lg.r_lip_c)
     r_jet_f      = Float32(lg.r_jet)
-    z_jet_f      = Float32(lg.z_lip - 0.5)   # -2.5 mm: full overlap into torus + ≥ 1.7 mm above z_bot + clear of UP channels!
+    z_jet_f      = Float32(cg.z_jet)
+    z_col_f      = Float32(cg.z_col)
+    R_col_f      = Float32(cg.R_col)
+    r_col_f      = Float32(cg.r_col)
+    R_col_out_f  = Float32(cg.R_col_out)
+    t_ox_port_sh = max(Float32(p.t_cold_mm) * 1.35f0, 3.0f0)
+    r_ox_port_out = r_ox_port_f + t_ox_port_sh
+    flange_ox_r   = r_ox_port_out + 3.5f0
+    y_ox_port_f   = Float32(cg.y_port)
+
     n_dn         = p.n_cowl_downcomers
     r_up_vert    = R_ch_out + Float64(t_hot_f) + Float64(p.r_ch_cowl_mm)
-    r_dn_vert    = r_up_vert + Float64(p.r_ch_cowl_mm) + 2.2 + Float64(p.r_cowl_downcomer_mm)
-    r_dn_vert_f  = Float32(r_dn_vert)
     # Horizontal tangent chord in z = z_jet plane entering torus at α_tan_deg (25°) from +θ tangent:
-    # Entry point P_ent = (r_lip_c, 0), backward ray d_back = (+sin α, -cos α) to r = r_dn_vert.
+    # Entry point P_ent = (r_lip_c, 0), backward ray d_back = (+sin α, -cos α) to r = R_col.
     sin_at = sind(lg.α_tan_deg); cos_at = cosd(lg.α_tan_deg)
-    s_jet_d = -lg.r_lip_c * sin_at + sqrt((lg.r_lip_c * sin_at)^2 + max(r_dn_vert^2 - lg.r_lip_c^2, 1.0))
+    s_jet_d = cg.s_jet
     jet_ax  = Float32(lg.r_lip_c);               jet_ay = 0f0
     jet_bx  = Float32(lg.r_lip_c + s_jet_d * sin_at)
     jet_by  = Float32(-s_jet_d * cos_at)
@@ -1145,7 +1182,8 @@ function build_aerospike_engine(a::AerospikeSizing;
     # Fuel plenum probe sits at mid-angle between elements #1 and #2 (always open!)
     θ_mid_el = Float32(π / p.n_elements)
     fuel_plenum_pt    = Vec3(R_fpl_mid * cos(θ_mid_el), R_fpl_mid * sin(θ_mid_el), z_fpl_hi - 2.5f0)
-    ox_inlet_pt       = Vec3(-x_ox_port_f + 2f0 * res, 0f0, z_ox_port)
+    ox_inlet_pt       = Vec3(0f0, -y_ox_port_f + 2f0 * res, z_col_f)
+    ox_inlet_pt2      = Vec3(0f0,  y_ox_port_f - 2f0 * res, z_col_f)
     cowl_lip_probe_pt = Vec3(r_lip_center, 0f0, z_lip_ring)
     ox_plenum_pt      = Vec3(R_lox_mid * cos(θ_mid_el), R_lox_mid * sin(θ_mid_el), z_lox_hi - 3.0f0)
     chamber_probe_pt  = Vec3(R_inj_f, 0f0, z_face_f - 12f0)
@@ -1153,38 +1191,43 @@ function build_aerospike_engine(a::AerospikeSizing;
 
     # Conservative bounding box (unclipped on all 6 faces!)
     pad = 8f0 * res + 4.0f0
-    x_lo = -max(x_ox_port_f, R_mflg_f) - pad
-    x_hi =  R_mflg_f + pad
-    y_ext = max(R_mflg_f, flange_ox_r) + pad
-    z_lo = z_tip_f - pad
-    z_hi = z_top_f + pad
+    x_ext = max(R_mflg_f, R_col_out_f) + pad
+    x_lo  = -x_ext
+    x_hi  =  x_ext
+    y_ext = max(max(R_mflg_f, R_col_out_f), y_ox_port_f) + pad
+    z_lo  = z_tip_f - pad
+    z_hi  = z_top_f + pad
 
     t0 = time()
     dom = make_grid(Vec3(x_lo, -y_ext, z_lo), Vec3(x_hi, y_ext, z_hi), res; bg_value = 10f0 * res)
     if verbose
-        println("\n=== build_aerospike_engine ($(p.n_channels)+$(p.n_lower_channels) CH4 spike + $(p.n_cowl_channels) LOX cowl + $(p.n_cowl_downcomers) dn + $(p.n_elements) elems, res=$(res) mm) ===")
-        @printf("  Domain : %d×%d×%d voxels  (Ø=%.0f mm, H=%.1f mm)\n",
-                dom.dims[1], dom.dims[2], dom.dims[3], 2*R_mflg_f, a.total_height_mm)
+        println("\n=== build_aerospike_engine ($(p.n_channels)+$(p.n_lower_channels) CH4 spike + $(p.n_cowl_channels) LOX cowl + $(p.n_cowl_downcomers) lip jets + $(p.n_elements) elems, res=$(res) mm) ===")
+        @printf("  Domain : %d×%d×%d voxels  (Ø_flange=%.0f mm, Y_ports=%.0f mm, H=%.1f mm)\n",
+                dom.dims[1], dom.dims[2], dom.dims[3], 2*R_mflg_f, 2*y_ox_port_f, a.total_height_mm)
     end
 
-    # ── 1. Monolithic Outer Body (Prandtl-Meyer Spike + Cowl + Head + LPBF Flange + -X LOX Port)
-    # Top mounting flange rim extends below the Outer LOX Supply Torus teardrop apex (+2.6 mm wall)
-    # so the supply torus sits completely embedded inside the self-supporting flange housing!
-    z_sup_apex = z_ox_port - r_lox_sup_f / 0.6691306f0
-    t_mflg_top = max(z_top_f - (z_sup_apex - 2.8f0), 10.0f0)
+    # ── 1. Monolithic Outer Body (Prandtl-Meyer Spike + Cowl + Lip Collector + ±Y Ports + Head + LPBF Flange)
+    # Slim top mounting flange (no upper LOX supply torus to embed!) with 47° LPBF chamfer toward -Z
+    t_mflg_top = 12.0f0
     dh_mflg    = max(R_mflg_f - R_cowl_o_f, 1f0) * α_v
     z_mflg_bot = z_top_f - t_mflg_top
+    # Outer LOX lip collector ring housing (z ∈ [z_bot, z_col_top]) + 47° upward LPBF cone to R_cowl_out
+    z_col_top  = z_col_f + r_col_f + 0.5f0
+    dh_col_ch  = max(R_col_out_f - R_cowl_o_f, 0.5f0) * α_v
+    y_p_lo     = R_col_f - 0.5f0 * r_col_f - t_ox_port_sh
+    y_p_hi     = y_ox_port_f
+    z_port_top = z_col_f + r_ox_port_out
 
     function aerospike_outer_sdf(pt::Vec3)
         x, y, z = pt[1], pt[2], pt[3]
-        r = sqrt(x * x + y * y)
+        r  = sqrt(x * x + y * y)
+        ay = abs(y)
         rs, ssp, rcin, rcot, scin = lookup_profiles(z)
 
         # (a) Solid central Prandtl-Meyer spike + inner combustion chamber core (z ∈ [z_tip, z_face + 4])
         d_spike = max((r - rs) / ssp, max(z_tip_f - z, z - (z_face_f + 4f0)))
 
         # (b) Hollow outer combustion chamber cowl wall + blunt cooled sonic lip nose (z ∈ [z_lip_bot, z_face + 4])
-        #     For z < 0, r_cin = R_e (strictly outside exhaust plume; flat bottom at z_lip_bot has 0% -Z overhang!).
         d_cowl_in  = (rcin - r) / scin
         d_cowl_out = r - rcot
         d_cowl = max(max(d_cowl_in, d_cowl_out), max(z_lip_bot_f - z, z - (z_face_f + 4f0)))
@@ -1198,21 +1241,24 @@ function build_aerospike_engine(a::AerospikeSizing;
                                      Vec3(0f0, 0f0, z_mflg_bot), R_cowl_o_f, R_mflg_f)
         d_mflg    = min(d_flg_rim, d_flg_ch)
 
-        # (e) Radial -X LOX inlet port + flange with -Z-oriented 48° teardrop roof & top pedestal to z_top
-        # Extends cleanly inward past Outer LOX Supply Torus so taller port teardrop stays sealed!
-        x_p_hi  = -(R_lox_sup_f - 0.5f0 * r_lox_sup_f - t_ox_port_sh)
-        x_p_lo  = -x_ox_port_f
-        d_px_td = max(_sdf_teardrop_2d_negz(y, z - z_ox_port, r_ox_port_out),
-                      max(x_p_lo - x, x - x_p_hi))
-        d_px_pd = max(abs(y) - r_ox_port_out,
-                      max(max(x_p_lo - x, x - x_p_hi), max(z_ox_port - z, z - z_top_f)))
-        d_pf_td = max(_sdf_teardrop_2d_negz(y, z - z_ox_port, flange_ox_r),
-                      max(x_p_lo - x, x - (x_p_lo + flange_ox_t)))
-        d_pf_pd = max(abs(y) - flange_ox_r,
-                      max(max(x_p_lo - x, x - (x_p_lo + flange_ox_t)), max(z_ox_port - z, z - z_top_f)))
-        d_ox_p  = min(min(d_px_td, d_px_pd), min(d_pf_td, d_pf_pd))
+        # (e) Outer LOX lip collector ring housing (r ≤ R_col_out, z ∈ [z_lip_bot, z_col_top])
+        #     + 47° upward conical flare into R_cowl_out (0% -Z LPBF overhang!)
+        d_col_cyl = max(r - R_col_out_f, max(z_lip_bot_f - z, z - z_col_top))
+        d_col_ch  = _sdf_capped_cone(pt, Vec3(0f0, 0f0, z_col_top),
+                                     Vec3(0f0, 0f0, z_col_top + dh_col_ch), R_col_out_f, R_cowl_o_f)
+        d_col_ext = max(min(d_col_cyl, d_col_ch), d_cowl_in)
 
-        d_body = min(min(d_spike, d_cowl), min(d_head, min(d_mflg, d_ox_p)))
+        # (f) Two symmetric radial ±Y LOX lip inlet bosses + 47° LPBF buttress gussets toward +Z
+        #     (teardrop -Z bottom clipped flat at z_lip_bot; 47° sloped roof on +Z back to cowl → 0% -Z overhang!)
+        z_gus_roof = z_port_top + (y_p_hi - ay) * α_v
+        d_py_roof  = (z - z_gus_roof) / sec_v
+        d_py_bot   = _sdf_teardrop_2d_negz(x, z - z_col_f, flange_ox_r)
+        d_py_side  = max(abs(x) - flange_ox_r, max(y_p_lo - ay, ay - y_p_hi))
+        # Blend teardrop lower half (z ≤ z_col) smoothly with 47° buttress upper half (z ≥ z_col)
+        d_py_z     = z <= z_col_f ? max(d_py_bot, z_lip_bot_f - z) : d_py_roof
+        d_ox_p     = max(d_py_side, max(d_py_z, z_lip_bot_f - z))
+
+        d_body = min(min(d_spike, d_cowl), min(d_head, min(d_mflg, min(d_col_ext, d_ox_p))))
         # Keep top flat strictly at z = z_top and bottom flat at z = z_tip
         max(d_body, max(z_tip_f - z, z - z_top_f))
     end
@@ -1256,14 +1302,14 @@ function build_aerospike_engine(a::AerospikeSizing;
         d_lox_rad  = max(R_lox_in - r, r - R_lox_out)
         d_lox_pl   = max(d_lox_rad, max(d_lox_lo, z - z_lox_hi))
 
-        # (e) Outer LOX Supply Torus (48° -Z teardrop, radially separated from Upper LOX Plenum by >6 mm!)
-        d_lox_sup  = _sdf_teardrop_2d_negz(r - R_lox_sup_f, z - z_ox_port, r_lox_sup_f)
+        # (e) Outer LOX Lip Collector Torus (48° -Z teardrop at R_col, z_col = +3.4 mm; ≥ 3.2 mm outside UP channels!)
+        d_lox_sup  = _sdf_teardrop_2d_negz(r - R_col_f, z - z_col_f, r_col_f)
 
         # (f) Swirled Cowl Lip Distribution Torus (48° -Z teardrop at z = -2.0 mm inside blunt lip nose)
         #     + N_dn horizontal tangential -Z teardrop feeder jets (z = -2.5 mm, 25° from tangent → 0% overhang!)
         d_lip_ring = _sdf_teardrop_2d_negz(r - r_lip_center, z - z_lip_ring, r_lip_ring)
         d_lip_jets = 100f0
-        if abs(z - z_jet_f) < 4.5f0 && r > r_lip_center - 3.5f0 && r < r_dn_vert_f + 3.5f0
+        if abs(z - z_jet_f) < 4.5f0 && r > r_lip_center - 3.5f0 && r < R_col_f + 3.5f0
             θ_pt = atan(y, x)
             k0 = floor(Int, θ_pt / dφ_dn)
             @inbounds for dk in -1:2
@@ -1280,9 +1326,10 @@ function build_aerospike_engine(a::AerospikeSizing;
             end
         end
 
-        # (g) Radial -X teardrop LOX inlet bore feeds ONLY the Outer LOX Supply Torus (ZERO bypass to Upper LOX Plenum!)
-        d_lox_bore = max(_sdf_teardrop_2d_negz(y, z - z_ox_port, r_ox_port_f),
-                         max((-x_ox_port_f - overshoot) - x, x - (-(R_lox_sup_f - 0.35f0 * r_lox_sup_f))))
+        # (g) Two symmetric radial ±Y teardrop LOX inlet bores feeding ONLY the Outer LOX Lip Collector Torus
+        ay = abs(y)
+        d_lox_bore = max(_sdf_teardrop_2d_negz(x, z - z_col_f, r_ox_port_f),
+                         max((R_col_f - 0.35f0 * r_col_f) - ay, ay - (y_ox_port_f + overshoot)))
         d_lox_cav  = min(min(d_lox_pl, d_lox_sup), min(min(d_lip_ring, d_lip_jets), d_lox_bore))
 
         min(d_fuel_core, min(d_fuel_pl, d_lox_cav))
@@ -1518,34 +1565,26 @@ function build_aerospike_engine(a::AerospikeSizing;
     rasterize_lattice!(ch_grid, ch_lat)
     sparse_subtract!(solid_grid, ch_grid)
 
-    # ── 4b. Carve LOX Outer Cowl Jacket:
-    #       Outer LOX Supply Torus → N_dn Cold Vertical Outer Downcomers (at θ_dn0 + k·Δφ) →
+    # ── 4b. Carve LOX Outer Cowl Jacket (Direct Lip Feed — ZERO Full-Height Downcomers!):
+    #       2 ±Y Radial Ports → Outer LOX Lip Collector Torus (z_col = +3.4 mm) →
+    #       N_dn Short Vertical Tapered Feeders (L = 5.9 mm, r = 1.50 → 0.95 mm) →
     #       N_dn Horizontal Tangential -Z Teardrop Jets (in cavities_sdf) →
     #       Swirled Cowl Lip Distribution Torus (fresh 90 K LOX inside blunt nose!) →
     #       N_cowl 1-Pass Variable-Pitch Helical UP Channels → Upper Annular LOX Plenum!
     n_cw        = p.n_cowl_channels
     r_dn_f      = Float32(p.r_cowl_downcomer_mm)
 
-    # (i) Cold vertical outer downcomer reference polyline:
-    #     starts at outer end of tangential jet (jet_bx, jet_by, z_jet_f) with gentle 9.5° cone
-    #     taper r_jet → r_dn (0% -Z LPBF overhang!), runs straight vertical to z_dn_knee, then
-    #     flares into Outer LOX Supply Torus.
+    # (i) Short vertical tapered feeder reference polyline (5.9 mm, ≤ 12° cone → 0% -Z overhang):
+    #     connects outer end of tangential jet (jet_bx, jet_by, z_jet_f = -2.5) straight up into
+    #     the belly of the Outer LOX Lip Collector Torus at (R_col, z_col = +3.4).
     c_dn0, s_dn0 = cos(θ_dn0), sin(θ_dn0)
     z_dn_taper = Float64(z_jet_f) + 3.0
-    z_dn_knee  = min(Float64(z_mflg_bot) - 10.0, Float64(z_ox_port) - 14.0)
     dn_ref = Vec3[
         Vec3(jet_bx, jet_by, z_jet_f),
-        Vec3(Float32(r_dn_vert) * c_dn0, Float32(r_dn_vert) * s_dn0, Float32(z_dn_taper)),
-        Vec3(Float32(r_dn_vert) * c_dn0, Float32(r_dn_vert) * s_dn0, Float32(z_dn_knee)),
+        Vec3(R_col_f * c_dn0, R_col_f * s_dn0, Float32(z_dn_taper)),
+        Vec3(R_col_f * c_dn0, R_col_f * s_dn0, z_col_f),
     ]
     dn_rads = Float32[r_jet_f, r_dn_f, r_dn_f]
-    for k in 1:8
-        u = k / 8.0
-        rk = r_dn_vert + u * (Float64(R_lox_sup_f) - r_dn_vert)
-        zk = z_dn_knee + u * (Float64(z_ox_port)   - z_dn_knee)
-        push!(dn_ref, Vec3(Float32(rk) * c_dn0, Float32(rk) * s_dn0, Float32(zk)))
-        push!(dn_rads, r_dn_f)
-    end
 
     # (ii) 1-pass variable-pitch helical UP channel reference polyline:
     #      Lip Torus (r_lip_c, z_lip = -2.0) → exact normal-offset cowl inner wall (z_w ≥ 1.5 mm,
@@ -1565,8 +1604,6 @@ function build_aerospike_engine(a::AerospikeSizing;
         off   = Float64(t_hot_f) + r_ch
         r_c   = rc_in + off * inv_s
         z_c   = z     - off * sl_c * inv_s
-        # Stay cleanly inside the separator wall from the cold outer downcomers!
-        r_c   = min(r_c, r_dn_vert - Float64(p.r_cowl_downcomer_mm) - r_ch - 1.9)
         r_cw_wall[idx] = r_c
         z_cw_wall[idx] = z_c
         r_cw_rads[idx] = Float32(r_ch)
@@ -1613,7 +1650,7 @@ function build_aerospike_engine(a::AerospikeSizing;
     ox_trim_centers = radial_copies(p_up_turn + 0.25f0 * (p_up_end - p_up_turn), n_cw - 1, z_axis...)
 
     cowl_lat = Lattice()
-    # Rasterize N_dn cold vertical outer downcomers
+    # Rasterize N_dn short vertical lip feeders
     all_dn = [Vector{Vec3}(undef, length(dn_ref)) for _ in 1:n_dn]
     for (vi, pt) in enumerate(dn_ref)
         copies = radial_copies(pt, n_dn - 1, z_axis...)
@@ -1788,7 +1825,7 @@ function build_aerospike_engine(a::AerospikeSizing;
         cowl_ch_centers, lip_jet_centers, ox_trim_centers, fuel_up_trim_centers, fuel_dn_trim_centers,
         elem_centers, bolt_centers,
         fuel_inlet_pt, spike_base_cav_pt, spike_split_pt, fuel_plenum_pt,
-        ox_inlet_pt, cowl_lip_probe_pt, ox_plenum_pt, chamber_probe_pt, throat_probe_pt)
+        ox_inlet_pt, ox_inlet_pt2, cowl_lip_probe_pt, ox_plenum_pt, chamber_probe_pt, throat_probe_pt)
 end
 
 # ─────────────────────────────────────────────────────────────
@@ -1823,14 +1860,16 @@ function verify_aerospike_engine(model::AerospikeModel; verbose::Bool = true)
     base_idx = _world_to_idx(g, model.spike_base_cav_pt)
     fpl_idx  = _world_to_idx(g, model.fuel_plenum_pt)
     ox_idx   = _world_to_idx(g, model.ox_inlet_pt)
+    ox2_idx  = _world_to_idx(g, model.ox_inlet_pt2)
     lip_idx  = _world_to_idx(g, model.cowl_lip_probe_pt)
     opl_idx  = _world_to_idx(g, model.ox_plenum_pt)
     ch_idx   = _world_to_idx(g, model.chamber_probe_pt)
     th_idx   = _world_to_idx(g, model.throat_probe_pt)
 
-    # Grid-aligned caps at external inlet mouths (axial +Z CH₄ bore & radial -X LOX port)
+    # Grid-aligned caps at external inlet mouths (axial +Z CH₄ bore & 2 symmetric ±Y LOX lip ports)
     z_fuel_cap = g.zs[fuel_idx[3]]
-    x_ox_cap   = g.xs[ox_idx[1]]
+    y_ox_lo    = g.ys[ox_idx[2]]
+    y_ox_hi    = g.ys[ox2_idx[2]]
     z_plug_hi  = Float32(a.z_face_mm + a.spec.recess_mm) + 0.5f0 * res
     z_plug_lo  = Float32(a.z_face_mm) - 2.5f0
     R_plug_in  = Float32(a.R_ch_in_mm) - 0.5f0 * res
@@ -1854,7 +1893,7 @@ function verify_aerospike_engine(model::AerospikeModel; verbose::Bool = true)
                 (1 <= ii <= nx && 1 <= jj <= ny && 1 <= kk <= nz) || continue
                 @inbounds visited[ii, jj, kk] && continue
                 xg = g.xs[ii]; yg = g.ys[jj]; zg = g.zs[kk]
-                (zg <= z_fuel_cap && xg >= x_ox_cap) || continue
+                (zg <= z_fuel_cap && yg >= y_ox_lo && yg <= y_ox_hi) || continue
                 if plug_chamber
                     # Plug ONLY the toroidal chamber exit interface below z_face
                     # (leaves spike channels at r < R_ch_in AND cowl channels at r > R_ch_out 100% open!)
@@ -1888,9 +1927,10 @@ function verify_aerospike_engine(model::AerospikeModel; verbose::Bool = true)
 
     fuel_to_base    = vis_fuel_int[base_idx...]
     fuel_to_plenum  = fuel_to_base && vis_fuel_int[fpl_idx...]
-    ox_to_lip       = vis_ox_int[lip_idx...]
+    ox_both_ports   = vis_ox_int[ox2_idx...]
+    ox_to_lip       = ox_both_ports && vis_ox_int[lip_idx...]
     ox_cowl_to_pl   = ox_to_lip && vis_ox_int[opl_idx...]
-    zero_cross_leak = !vis_fuel_int[ox_idx...] && !vis_fuel_int[opl_idx...] && !vis_fuel_int[lip_idx...] &&
+    zero_cross_leak = !vis_fuel_int[ox_idx...] && !vis_fuel_int[ox2_idx...] && !vis_fuel_int[opl_idx...] && !vis_fuel_int[lip_idx...] &&
                       !vis_ox_int[fuel_idx...] && !vis_ox_int[fpl_idx...]   && !vis_ox_int[base_idx...]
     zero_hot_burn   = !vis_fuel_int[ch_idx...] && !vis_fuel_int[th_idx...] &&
                       !vis_ox_int[ch_idx...]   && !vis_ox_int[th_idx...]
@@ -1955,9 +1995,10 @@ function verify_aerospike_engine(model::AerospikeModel; verbose::Bool = true)
         end && (n_open_fuel_el += 1)
     end
 
-    # Pass C: cowl mid-plane plugged — prove LOX CANNOT bypass the cowl jacket to reach Upper LOX Plenum!
+    # Pass C: cowl mid-plane plugged — prove LOX enters lip collector & lip torus (below plug)
+    # and CANNOT bypass the 64 UP cowl channels to reach Upper LOX Plenum (above plug)!
     vis_ox_bypass, _ = bfs_spike(ox_idx; plug_chamber = true, plug_cowl = true)
-    zero_lox_bypass  = !vis_ox_bypass[opl_idx...] && !vis_ox_bypass[lip_idx...]
+    zero_lox_bypass  = vis_ox_bypass[lip_idx...] && vis_ox_bypass[ox2_idx...] && !vis_ox_bypass[opl_idx...]
 
     # Pass B: open chamber — BOTH circuits must flood into toroidal chamber & annular sonic throat!
     vis_fuel_open, _ = bfs_spike(fuel_idx; plug_chamber = false)
@@ -1983,7 +2024,7 @@ function verify_aerospike_engine(model::AerospikeModel; verbose::Bool = true)
         println("  Spike CH4 upper channels open @ throat : $(n_open_throat) / $(a.spec.n_channels)  $(n_open_throat == a.spec.n_channels ? "PASS" : "FAIL")")
         println("  Spike CH4 lower channels open → tip    : $(n_open_lower) / $(a.spec.n_lower_channels)  $(n_open_lower == a.spec.n_lower_channels ? "PASS" : "FAIL")")
         println("  Spike CH4 return risers open (6 ribs)  : $(n_open_risers) / 6  $(n_open_risers == 6 ? "PASS" : "FAIL")")
-        println("  LOX port → $(a.spec.n_cowl_downcomers) dn → lip → $(n_cowl_tot) ch → plenum: $(ox_cowl_to_pl   ? "PASS" : "FAIL")  ($(n_ox_int) vox)")
+        println("  LOX ±Y lip ports → $(a.spec.n_cowl_downcomers) jets → lip → $(n_cowl_tot) ch → pl: $(ox_cowl_to_pl   ? "PASS" : "FAIL")  ($(n_ox_int) vox)")
         println("  Outer cowl LOX channels open           : $(n_open_cowl) / $(n_cowl_tot)  $(n_open_cowl == n_cowl_tot ? "PASS" : "FAIL")")
         println("  Cowl lip tangential jets open          : $(n_open_lip_jets) / $(a.spec.n_cowl_downcomers)  $(n_open_lip_jets == a.spec.n_cowl_downcomers ? "PASS" : "FAIL")")
         println("  Exit trim orifices open (O2/CH4u/CH4d) : $(n_open_ox_trim)/$(n_cowl_tot), $(n_open_fup_trim)/$(a.spec.n_channels), $(n_open_fdn_trim)/6  $((n_open_ox_trim == n_cowl_tot && n_open_fup_trim == a.spec.n_channels && n_open_fdn_trim == 6) ? "PASS" : "FAIL")")

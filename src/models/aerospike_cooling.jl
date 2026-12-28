@@ -13,8 +13,8 @@
 #           (inside the 6 structural ribs) → Annular Fuel Plenum.
 #       The flow split fraction `split_dn` is solved by bisection so both parallel
 #       branches have equal pressure drop from the split torus to the fuel plenum.
-#   • LOX cowl loop : outer supply torus → N_dn cold vertical outer downcomers →
-#       lip distribution torus → N_cowl 1-pass variable-pitch helical UP channels
+#   • LOX cowl loop : 2 radial ports → outer lip collector → N_dn short feeders and
+#       tangential jets → lip distribution torus → N_cowl 1-pass variable-pitch helical UP channels
 #       (tight helix at the sonic lip, near-axial in the chamber) → LOX plenum.
 # At each station: full Bartz with σ, local A/A_t and Mach (Angelino Prandtl-Meyer on
 # the spike, isentropic subsonic in the annular chamber, sonic at the cowl lip), 1D
@@ -427,13 +427,13 @@ function _cooling_summary(fluid, status, prof, p_in, p_out, T_in, T_out, Q_ch, m
        film_clamped_stations = n_clamped)
 end
 
-# LOX jacket of the cowl. The 1D sizing keeps the downcomers adiabatic; the 3D map passes
+# LOX jacket of the cowl. The 1D sizing uses the lip heat of the spec; the 3D map passes
 # the torus temperature reached after the heat they really pick up.
 function _aerospike_lox_loop(g, spec, c_star; T_torus_K::Real = spec.T_ox_in_K,
                              T_jacket_K::Real = T_torus_K, heat_scale::Real = 1.0,
                              allow_gas::Bool = false, n_stations::Int = 960, film_model::Symbol = :fixed_n,
                              rough_htc::Bool = true)
-    # ── LOX cowl loop: cold outer downcomers → lip torus → 1-pass variable-pitch helical UP ──
+    # ── LOX cowl loop: ±Y ports → lip collector → feeders and jets → lip torus → 1-pass variable-pitch helical UP ──
     zc = collect(range(0.0, g.z_face_mm; length = n_stations + 1))
     cowl_st = map(1:n_stations) do i
         za, zb = zc[i], zc[i + 1]; z = 0.5 * (za + zb)
@@ -447,10 +447,16 @@ function _aerospike_lox_loop(g, spec, c_star; T_torus_K::Real = spec.T_ox_in_K,
         κ = β == 0.0 ? 0.0 : curvature_ratio(2e-3 * r_ch, 2e-3 * (r_c / sind(β)^2))
         (; z, r_wall = r_w, r_ch, w_hot = 2π * r_w * 1e-3 / spec.n_cowl_channels, dl, ds, κ)
     end
-    L_dn_m = (g.z_face_mm + 55.0) * 1e-3
-    dp_ox_dn = _feeder_dp(spec, :o2, g.m_dot_ox_kg_s / spec.n_cowl_downcomers,
-                          spec.p_ox_cool_in_Pa, spec.T_ox_in_K,
-                          2e-3 * spec.r_cowl_downcomer_mm, L_dn_m, 1.5)
+    # The collector flow falls to zero half-way between the ports: friction of L/3 at full
+    # flow. The jet head itself is in `lip_swirl.dp_jet_Pa`; its bore friction is here.
+    cg = _aerospike_lip_collector_geom(g, spec)
+    m_port, m_jet = g.m_dot_ox_kg_s / cg.n_ports, g.m_dot_ox_kg_s / spec.n_cowl_downcomers
+    feed_dp(m, r_mm, L_mm, K) = _feeder_dp(spec, :o2, m, spec.p_ox_cool_in_Pa, T_torus_K,
+                                           2e-3r_mm, 1e-3L_mm, K)
+    dp_ox_dn = feed_dp(m_port, cg.r_port, cg.y_port - cg.R_col, 1.5) +
+               feed_dp(0.5m_port, cg.r_col, cg.L_quadrant / 3, 0.0) +
+               feed_dp(m_jet, cg.r_feed, cg.L_feed, 1.5) +
+               feed_dp(m_jet, cg.r_jet, cg.s_jet_free, 0.0)
     p_before_jet = max(spec.p_ox_cool_in_Pa - dp_ox_dn, 1.5e6)
     lip_swirl = _aerospike_lip_torus_swirl(g, spec, p_before_jet, T_torus_K)
     m_ox_ch = g.m_dot_ox_kg_s / spec.n_cowl_channels
@@ -604,9 +610,17 @@ function aerospike_cooling(g, spec, c_star; n_stations::Int = 960,
                             spec.T_fuel_in_K, T_fuel_out,
                             Q_fuel_W / spec.n_channels, g.m_dot_fuel_kg_s / spec.n_channels)
 
-    (; ox, lip_swirl) = _aerospike_lox_loop(g, spec, c_star; n_stations, film_model, rough_htc)
+    # The LOX reaches the channels already warmed by the lip feed and the torus.
+    h_ox = cryo_props(:o2, spec.p_ox_cool_in_Pa, spec.T_ox_in_K).h + spec.Q_ox_feed_W / g.m_dot_ox_kg_s
+    T_ox_torus_K = cryo_temperature(:o2, spec.p_ox_cool_in_Pa, h_ox)
+    lox_loop(T_jacket_K) = _aerospike_lox_loop(g, spec, c_star; T_torus_K = T_ox_torus_K, T_jacket_K,
+                                               n_stations, film_model, rough_htc)
+    p_jacket = lox_loop(T_ox_torus_K).p_jacket_in_Pa
+    T_ox_jacket_K = cryo_temperature(:o2, p_jacket, h_ox + spec.Q_ox_torus_W / g.m_dot_ox_kg_s)
+    (; ox, lip_swirl) = lox_loop(T_ox_jacket_K)
 
     (; fuel, fuel_up, fuel_down, fuel_split_dn, fuel_split_dp_rel, ox, lip_swirl,
+       T_ox_torus_K, T_ox_jacket_K,
        Q_fuel_W, Q_fuel_up_W, Q_fuel_down_W,
        Q_ox_W = ox.Q_channel_W * spec.n_cowl_channels)
 end
