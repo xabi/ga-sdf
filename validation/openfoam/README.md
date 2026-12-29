@@ -5,7 +5,8 @@ Ce dossier regroupe les scripts reproductibles de **validation CFD externe** dan
 pour deux modèles de `GaSdf.jl` :
 
 1. **Aérospike toroïdal 10 kN Methalox** (`aerospike/`) — CFD supersonique compressible 2D axisymétrique (`rhoCentralFoam`, `k-ω SST`), qui a directement révélé et validé la correction d’un pincement géométrique au col.
-2. **Échangeur gyroïde 5 kW** (`gyroid/`) — CFD incompressible 3D body-fitted (`snappyHexMesh` + `simpleFoam`, laminaire à `Re = 105` et `k-ω SST` aux points de fonctionnement 5 kW) en croisement avec le solveur LBM périodique interne (`validation/lbm/`).
+2. **Flux thermique sous la lèvre émoussée et le collecteur LOX de l’aérospike `20 bar`** ([`aerospike_rim/README.md`](aerospike_rim/README.md)) — CFD compressible 2D axisymétrique (`rhoCentralFoam`, `k-ω SST`, non réactif) sur trois altitudes (`2`, `25` et `101 kPa`) ; seul `2 kPa` converge (`0,1 %` Bartz sur le collecteur), `25`/`101 kPa` plantent dans le sillage (tendance `1–2 %`, borne basse sans postcombustion), `rim_plume = 0,25` conservé dans le code.
+3. **Échangeur gyroïde 5 kW** (`gyroid/`) — CFD incompressible 3D body-fitted (`snappyHexMesh` + `simpleFoam`, laminaire à `Re = 105` et `k-ω SST` aux points de fonctionnement 5 kW) en croisement avec le solveur LBM périodique interne (`validation/lbm/`).
 
 > Tous les maillages et champs lourds sont générés dans `output/openfoam/` (ignoré par git).
 
