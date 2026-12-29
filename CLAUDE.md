@@ -47,7 +47,7 @@ src/GaSdf.jl                 ← Package entry point (~1-3s warm load, CPU multi
 ├── src/mesh_export.jl       ← Block-sparse Marching Cubes + fast binary STL & ParaView VTU writers
 ├── src/dfm.jl               ← Native LPBF overhang analysis, orientation optimizer, build-volume check & VTU heatmap
 ├── src/design_loop.jl       ← Generic mixed continuous/categorical parametric design loop (`run_design_loop`, `compare_control`)
-├── src/physics/             ← FluidProps, turbulent/curved-duct correlations, compressible flow, Bartz HTC
+├── src/physics/             ← FluidProps, CoolProp cryo tables, Cantera CH₄/O₂ equilibrium tables (`combustion.jl`), turbulent/curved-duct correlations, compressible flow, Bartz HTC
 └── src/models/              ← Coupled models: Spec → size_* → build_* → verify_* → export_*
     ├── compact_hx.jl
     ├── swirl_injector.jl

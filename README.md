@@ -69,7 +69,7 @@ All models follow a clean, standalone **`Spec → size_* → build_* → verify_
 
 ### Requirements
 - **Julia ≥ 1.11** (tested on Julia 1.13.4, multithreaded CPU)
-- *(Optional)* [`uv`](https://docs.astral.sh/uv/) for QEM mesh decimation (`decimate_stl` via `scripts/decimate.py`)
+- *(Optional)* [`uv`](https://docs.astral.sh/uv/) for QEM mesh decimation (`decimate_stl` via `scripts/decimate.py`) and live Cantera equilibrium queries (`cantera_combustion` via `scripts/combustion_tables.py`; precomputed CH₄/O₂ equilibrium tables in `src/physics/data/combustion_ch4_o2.csv` run 100% offline in pure Julia via `combustion_props`)
 
 ### Install & Run Tests
 
