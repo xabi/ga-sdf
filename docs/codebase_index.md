@@ -92,6 +92,7 @@ Noyau léger 100 % CPU multithread (~2–3 s au chargement, sans dépendances lo
 - [Cycles sous bridage du cœur](../validation/calculix/RESTRAINED_CYCLES.md) — `validation/calculix/restrained_cycles.jl` relit directement `throat_restraint.csv`, projette les déformations mécaniques du cœur sur les deux normales de la tranche (`RestrainedCycles.loading`) et résout les cycles plastiques à chaud (`HotCycles.PlaneStrains`, CuCrZr moyen/bas + sensibilité méridienne).
 - [Éprouvette cyclique CuCrZr](../validation/calculix/COPPER_COUPON.md) — comparaison avec Armstrong–Frederick et diagnostic du rappel cinématique dans CCX 2.23.
 - [UMAT élastique témoin](../validation/calculix/umat/README.md) pour CCX 2.23, construction Nix et tests de reprise.
+- [Loi cyclique du CuCrZr](../validation/calculix/copper_af/README.md) (Armstrong-Frederick et écrouissage isotrope, PH et AS, 20 à 550 °C) en UMAT pour CCX 2.23, validée sur éprouvettes ; col non calculé.
 - [Comparaison Gmsh et CalculiX sur le quart de tube](../validation/calculix/GMSH.md) — `validation/calculix/compare_meshes.jl` compare C3D8, C3D4, C3D10 courbes et C3D10 à faces planes. Le lecteur MSH 2.2 traite les deux groupes physiques de `quarter.geo`.
 
 ---

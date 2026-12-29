@@ -1,0 +1,26 @@
+--- a/ccx_2.23/src/umat.f
++++ b/ccx_2.23/src/umat.f
+@@ -45,4 +45,23 @@
+       integer i,j
+       real*8 e,un,al,um,am1,am2
++      integer phase,ierr
++      if(cmname.eq.'COPPERPH'.or.cmname.eq.'COPPERAS') then
++         if(nstatv.ne.14.or.nprops.ne.2.or.ntens.ne.6) then
++            write(*,*) '*ERROR: copper UMAT needs 14 SDV, E, nu'
++            call exit(1)
++         endif
++         phase=1
++         if(cmname.eq.'COPPERAS') phase=2
++         call copper_update(phase,temp,props(1),props(2),stran+dstran,
++     &        statev,stress,ddsdde,ierr)
++         if(ierr.eq.1) then
++            write(*,*) '*ERROR: copper T outside [20,550] C:',temp
++            call exit(1)
++         elseif(ierr.ne.0) then
++            write(*,*) '*ERROR: invalid copper properties or strain'
++            call exit(1)
++         endif
++         return
++      endif
+ !
+ c      write(*,*) 'noel,npt ',noel,npt
