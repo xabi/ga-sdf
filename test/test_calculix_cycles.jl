@@ -87,3 +87,33 @@ using Test, GaSdf
         @test_throws ErrorException read_calculix_cycles(mesh,IOBuffer(bad);n_steps=2)
     end
 end
+
+@testset "Tabulated cycle material and multipoint constraints" begin
+    g = SparseGrid((2,2,2),0:1,0:1,0:1)
+    g[1,1,1] = -1
+    m = voxel_mesh(g)
+    args = (; E_MPa=t -> 130000-100t, nu=0.25,reference_K=300.,
+        alpha_per_K=t -> 1e-5+(t-300)*2.5e-8,plastic_curve=t -> [(350-0.5t,0.)],
+        material_temperatures_K=(300.,500.),temperatures_K=[fill(500.,8),300.],
+        fixed=p -> p[3]<0)
+    io = IOBuffer()
+    export_calculix_cycles(m,io;args...,mechanical_strain=true,equal_displacements=[(3,[5,6,7,8])])
+    deck = String(take!(io))
+    @test occursin("*ELASTIC\n100000, 0.25, 300\n80000, 0.25, 500",deck)
+    @test occursin("*EXPANSION,ZERO=300\n1e-05, 300\n1.5e-05, 500",deck)
+    @test occursin("*PLASTIC,HARDENING=ISOTROPIC\n200, 0, 300\n100, 0, 500",deck)
+    @test count("*EQUATION",deck)==3
+    @test count("S,PEEQ,ME",deck)==2
+    @test_throws ErrorException read_calculix_cycles(m,IOBuffer("");n_steps=1,mechanical_strain=true)
+    for kw in ((;material_temperatures_K=nothing),(;material_temperatures_K=[300.]),
+               (;material_temperatures_K=[300.,300.,500.]),(;material_temperatures_K=[500.,300.]),
+               (;material_temperatures_K=[300.,NaN]),(;material_temperatures_K=[300.,499.]),
+               (;reference_K=290.),(;temperatures_K=[300.,501.]),(;alpha_per_K=t->Inf),
+               (;E_MPa=t->500-t),(;plastic_curve=t->[(NaN,0.)]),
+               (;plastic_curve=t->[(100.,0.),(200.,t/10000)]),
+               (;equal_displacements=[(1,[1,5])]),(;equal_displacements=[(3,[5,5])]),
+               (;equal_displacements=[(3,[6,9])]),(;prescribed_mm=(i,id,k)->NaN))
+        @test_throws ArgumentError export_calculix_cycles(m,io;args...,kw...)
+        @test position(io)==0
+    end
+end

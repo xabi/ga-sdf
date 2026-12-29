@@ -5,11 +5,12 @@ plusieurs rampes de température et de pression. Le même calcul CalculiX
 conserve les déformations plastiques et l’écrouissage à chaque inversion
 de charge. Les appuis restent fixes.
 
-Le modèle suppose de petites déformations, une élasticité isotrope, une
-dilatation thermique constante et une plasticité de von Mises avec
+Le modèle suppose de petites déformations, une élasticité isotrope et
+une plasticité de von Mises avec
 [écrouissage isotrope](https://www.feacluster.com/CalculiX/ccx_2.18/doc/ccx/node314.html).
-Les propriétés sont indépendantes de la température. L’exemple utilise un
-matériau fictif. Il ne prédit ni l’effet Bauschinger, ni le fluage, ni
+Les exemples ci-dessous utilisent un matériau fictif à propriétés constantes.
+L’[étape 8](HOT_CYCLES.md) ajoute les lois en température et deux cas de
+paroi en cuivre. Le modèle ne prédit ni l’effet Bauschinger, ni le fluage, ni
 le nombre de cycles avant rupture.
 
 ## Exemple

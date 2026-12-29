@@ -43,7 +43,9 @@ function _ccx_index(x,n)
     i
 end
 
-function _read_ccx_fields(io,nn,ne,nip;step=nothing,peeq=nothing)
+const _CCX_ME = r"^mechanical strains\s+\(elem,\s*integ\.pnt\.,exx,eyy,ezz,exy,exz,eyz\)\s+for set SOLID and time\s+(\S+)$"i
+
+function _read_ccx_fields(io,nn,ne,nip;step=nothing,peeq=nothing,me=nothing)
     u = fill(NaN,3,nn)
     s = fill(NaN,6,nip,ne)
     section = :none
@@ -51,7 +53,7 @@ function _read_ccx_fields(io,nn,ne,nip;step=nothing,peeq=nothing)
     seen = Set{Symbol}()
     # Cyclic decks request one complete U/S/PEEQ block per step. Stop
     # exactly at the last record so the next call starts at its header.
-    remaining = nn + 2ne*nip
+    remaining = nn + (1 + !isnothing(peeq) + !isnothing(me))*ne*nip
     need_step = !isnothing(step)
     need_increment = need_step
     for line in eachline(io)
@@ -82,6 +84,10 @@ function _read_ccx_fields(io,nn,ne,nip;step=nothing,peeq=nothing)
                 header = match(_CCX_PE,text)
                 section = :peeq
             end
+            if isnothing(header) && !isnothing(me)
+                header = match(_CCX_ME,text)
+                section = :me
+            end
             isnothing(header) && error("unexpected CCX header: $text")
             section in seen && error("repeated CCX section $section")
             push!(seen,section)
@@ -93,8 +99,8 @@ function _read_ccx_fields(io,nn,ne,nip;step=nothing,peeq=nothing)
         fields = split(text)
         if section == :u && length(fields) == 4
             row = view(u,:,_ccx_index(fields[1],nn))
-        elseif section == :s && length(fields) == 8
-            row = view(s,:,_ccx_index(fields[2],nip),_ccx_index(fields[1],ne))
+        elseif section in (:s,:me) && length(fields) == 8
+            row = view(section == :s ? s : me,:,_ccx_index(fields[2],nip),_ccx_index(fields[1],ne))
         elseif section == :peeq && length(fields) == 3
             row = view(peeq,_ccx_index(fields[2],nip),_ccx_index(fields[1],ne))
         else

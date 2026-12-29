@@ -1,6 +1,6 @@
 # Vérification thermo-mécanique avec CalculiX
 
-## Étape 1 sur 7 · Maillage volumique
+## Étape 1 · Maillage volumique
 
 `voxel_mesh(g)` transforme chaque valeur strictement négative d’une
 `SparseGrid` en hexaèdre C3D8 à huit nœuds. Les coordonnées de la grille
@@ -56,7 +56,7 @@ aux huit points d’intégration de chaque élément. La section reste constante
 selon Z, même avec une frontière en escalier. Cette vérification ne suffit
 donc pas pour conclure sur les contraintes sous pression radiale.
 
-## Étape 2 sur 7 · Pression interne et cylindre de Lamé
+## Étape 2 · Pression interne et cylindre de Lamé
 
 Dans une étape statique, `export_calculix_pressure(mesh, io, pression)` écrit
 le bloc `*DLOAD` selon la [numérotation des faces C3D8 de CalculiX](https://feacluster.com/CalculiX/ccx_2.18/doc/ccx/node198.html).
@@ -173,6 +173,18 @@ contraintes locales, ajoute une couche au SDF et réévalue le pic global
 sur le nouveau maillage. La démonstration compare le résultat à un ajout
 de matière identique dans une autre zone, puis vérifie les deux solutions
 au demi-pas.
+
+## Étape 8 · Propriétés du matériau en fonction de la température
+
+Les [cycles à chaud](HOT_CYCLES.md) utilisent le module de Young, la
+dilatation moyenne et la loi plastique à chaque température. L’essai
+analytique sur barre précède les calculs sur le col et la lèvre du capot.
+
+## Étape 9 · Bridage du col par le cœur
+
+Le [transfert du bridage](RESTRAINED_CYCLES.md) projette les déformations
+de la pointe dans les axes du canal. La tranche C3D10 suit ensuite les
+cycles de pression, de température et de déplacement imposés.
 
 ## Vérifications externes
 

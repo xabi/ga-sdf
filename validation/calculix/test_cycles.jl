@@ -76,3 +76,43 @@ end
     fine = gradient(8;substeps=20)
     @test maximum(last(fine.steps).peeq) ≈ surface-errors[2] atol=1e-9
 end
+
+@testset "Temperature-dependent uniaxial return mapping" begin
+    # Hot E = 80 GPa, yield 100 MPa, isotropic slope 10 GPa.
+    # At 400 K interpolate the two input rows, still elastic.
+    fixed(p) = (p[1]==0,p[2]==0,p[3] in (0,H))
+    data = (; E_MPa=t -> 130000-100t,nu=0.25,reference_K=300.,
+        alpha_per_K=t -> 1e-5+(t-300)*2.5e-8,material_temperatures_K=[300.,500.],
+        fixed,mechanical_strain=true)
+    # All nodal values are in range, yet quadratic interpolation at the
+    # integration points exceeds 500 K when all midpoints are hotter.
+    tet = CycleCases.bar(true)
+    values = fill(500.,length(tet.nodes_mm))
+    values[1:8] .= 300.
+    @test_throws ArgumentError export_calculix_cycles(tet,IOBuffer();data...,
+        temperatures_K=[values],plastic_curve=[(100.,0.)])
+    for tetra in (false,true), hard in (false,true)
+        m = CycleCases.bar(tetra)
+        curve(t) = hard ? [(200.0-0.5*(t-300),0.),(400.0-(t-300),0.01)] :
+                          [(200.0-0.5*(t-300),0.)]
+        states = solve_calculix_cycles(m;data...,plastic_curve=curve,
+            temperatures_K=[400.,500.,300.,500.,300.])
+        ep = (80000*0.003-100)/(80000+(hard ? 10000 : 0))
+        hot = -80000*(0.003-ep)
+        cold = 100000*ep
+        for (i,s) in enumerate(states)
+            σ = i==1 ? -112.5 : iseven(i) ? hot : cold
+            e = i==1 ? -0.00125 : iseven(i) ? -0.003 : 0.
+            @test maximum(abs,s.mechanics.stress_MPa[3,:,:] .- σ) < 1e-4
+            @test maximum(abs,s.mechanical_strain[3,:,:] .- e) < 1e-9
+            @test maximum(abs,s.peeq .- (i==1 ? 0. : ep)) < 1e-9
+        end
+        # An independently prescribed displacement cancels all thermal
+        # stress if the whole end follows the free thermal expansion.
+        motion(i,id,k) = k==3 && i==1 ? 0.003*m.nodes_mm[id][3] : 0.
+        free = solve_calculix_cycles(m;data...,plastic_curve=[(1000.,0.)],
+            temperatures_K=[fill(500.,length(m.nodes_mm)),300.],prescribed_mm=motion)
+        @test maximum(abs,first(free).mechanics.stress_MPa) < 1e-6
+        @test maximum(abs,last(free).mechanics.displacement_mm) < 1e-10
+    end
+end
