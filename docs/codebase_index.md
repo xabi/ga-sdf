@@ -90,6 +90,7 @@ Noyau léger 100 % CPU multithread (~2–3 s au chargement, sans dépendances lo
 - [Bridage au col](../validation/calculix/THROAT_RESTRAINT.md) — `validation/calculix/throat_restraint.jl` : conduction sur un quart de pointe, modèle C3D8I à blocs homogénéisés (`blocks`, `block_mesh`, `strains`), puis déformation imposée à la tranche (`wall_thermal`, `wall_strain`, `apply`).
 - [Cycles à chaud](../validation/calculix/HOT_CYCLES.md) — `material_temperatures_K` permet de tabuler `E_MPa(T)`, `alpha_per_K(T)` et `plastic_curve(T)` dans `solve_calculix_cycles`. Les options `equal_displacements`, `prescribed_mm` et `mechanical_strain` servent aux tranches du col et de la lèvre dans `validation/calculix/hot_cycles.jl`.
 - [Cycles sous bridage du cœur](../validation/calculix/RESTRAINED_CYCLES.md) — `validation/calculix/restrained_cycles.jl` relit directement `throat_restraint.csv`, projette les déformations mécaniques du cœur sur les deux normales de la tranche (`RestrainedCycles.loading`) et résout les cycles plastiques à chaud (`HotCycles.PlaneStrains`, CuCrZr moyen/bas + sensibilité méridienne).
+- [Éprouvette cyclique CuCrZr](../validation/calculix/COPPER_COUPON.md) — comparaison avec Armstrong–Frederick et diagnostic du rappel cinématique dans CCX 2.23.
 - [Comparaison Gmsh et CalculiX sur le quart de tube](../validation/calculix/GMSH.md) — `validation/calculix/compare_meshes.jl` compare C3D8, C3D4, C3D10 courbes et C3D10 à faces planes. Le lecteur MSH 2.2 traite les deux groupes physiques de `quarter.geo`.
 
 ---
