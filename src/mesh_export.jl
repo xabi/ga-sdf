@@ -65,7 +65,7 @@ _grid_to_mesh(grid, xs, ys, zs)             = extract_mesh(grid, xs, ys, zs; iso
 
 # ── Format writers ────────────────────────────────────────────
 # Fast IEEE-754 little-endian binary STL (5× smaller and ~10× faster than ASCII STL)
-function _write_stl(verts, tris, filename::String)
+function _write_stl(verts, tris, filename::String; verbose=true)
     mkpath(dirname(abspath(filename)))
     ntris = length(tris)
     open(filename, "w") do io
@@ -100,7 +100,7 @@ function _write_stl(verts, tris, filename::String)
         end
     end
     mb = round(filesize(filename) / 1024^2, digits=1)
-    println("STL : $filename  ($(length(verts)) vertices, $(ntris) faces, $(mb) MB binary)")
+    verbose && println("STL : $filename  ($(length(verts)) vertices, $(ntris) faces, $(mb) MB binary)")
 end
 
 # VTK UnstructuredGrid (.vtu): indexed vertices + zlib compression, ParaView-native.

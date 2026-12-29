@@ -55,6 +55,17 @@
 - [x] **WaterLily à 64³ et 80³ sur RX 6400.** [Comparer les pertes à la LBM](validation/waterlily/results/comparison_64.csv) à 64³ (−9,8 % chaud, +3,0 % froid) et [à 80³](validation/waterlily/results/comparison_80.csv) (−8,9 % chaud, −0,5 % froid) sur les deux circuits, et chronométrer le démarrage sur CPU et GPU.
 - [ ] **WaterLily** : comparer à la LBM en laminaire et chiffrer l’incertitude statistique côté chaud ; rouet en option qualitative ; thermique et swirl abandonnés.
 - [ ] **Validation FEA externe (CalculiX)** : couplage thermo-mécanique sur les géométries `.stl`/`.vtu` exportées (contraintes pression + gradients thermiques sur la tuyère / l’aérospike)
+- [x] **[Cas de référence CalculiX](validation/calculix/README.md)** — transfert des températures de GaSdf sur une plaque, vérification analytique des déplacements et des contraintes sous pression et gradient thermique sur deux maillages.
+- [x] **[Intégration de CalculiX](validation/calculix/README.md)** pour les pièces voxelisées
+  - [x] 1. Maillage volumique automatique depuis `SparseGrid`, export C3D8 pour CalculiX et VTU pour ParaView.
+  - [x] 2. Pressions sur les parois internes et [tube épais de Lamé](validation/calculix/README.md). À 0,0625 mm, erreurs L2 sous 2 % au cœur de la paroi, mais 17,3 % pour la contrainte circonférentielle près de l’alésage. Pic local non validé.
+  - [x] 2 bis A. [Gmsh sur le cylindre analytique](validation/calculix/GMSH.md). Avec 10 044 équations, le C3D10 donne 10,001 à 10,009 MPa aux centres des faces de l’alésage pour 10 MPa théoriques.
+  - [x] 2 bis B. [Remaillage Gmsh depuis le SDF](validation/calculix/SDF.md), contrôle des parois par rayons et borne sur les jacobiens C3D10. Sur le tube à mailles de 0,30 mm, la projection réduit l’erreur L2 de σθ près de l’alésage de 3,83 % à 3,27 %.
+  - [x] 3. [Transfert thermique 3D aux nœuds C3D8 et C3D10](validation/calculix/THERMAL.md). Sur le tube, écart quadratique moyen de 0,123 K en surface. Dilatation libre vérifiée sous chauffage radial et localisé.
+  - [x] 4. [Réimport des déplacements et des contraintes de von Mises](validation/calculix/RESULTS.md) dans GaSdf et ParaView. Pour les pics, conserver les résultats aux points d’intégration. La grille peut manquer de petits éléments.
+  - [x] 5. [Fréquences propres et déformées modales](validation/calculix/MODES.md) sur C3D8 et C3D10. Vérification analytique sur barre et comparaison des modes proches du tube sur deux maillages.
+  - [x] 6. [Plasticité sous chargements cycliques](validation/calculix/CYCLES.md). Trois cycles sur barres C3D8 et C3D10 et sur plaque sous gradient thermique et pression. Comparaison analytique des contraintes, du cumul plastique et du déplacement résiduel.
+  - [x] 7. [Renforcement du SDF guidé par les contraintes](validation/calculix/FEEDBACK.md). Sur éprouvette, baisse du pic de 24,52 % puis 25,15 % sur grille fine, avec 5,13 % de volume supplémentaire et témoin à volume égal.
 
 ## Workflow & Qualité
 

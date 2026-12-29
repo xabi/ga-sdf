@@ -125,6 +125,39 @@ end
     ib = run_design_loop(init_bad_conf_prob, _ToyCandidate(0.0, :none); confirm = true, verbose = false)
     @test ib.status === :converged && ib.confirmed === true && ib.feasible && ib.confirmation.improved
 
+    # 4b. When coarse loop fails to reach feasibility, confirm=true must NOT run
+    #     and must preserve the original status (never overwrite with :confirmation_failed
+    #     or return feasible=false with confirmed=true)
+    conf_calls = Ref(0)
+    infeas_conf_prob = DesignProblem(
+        name = "Coarse infeasible skips confirm",
+        check_geometry = c -> (true, "ok", nothing),
+        evaluate = (c, _) -> (; constraints = (ok = c.x >= 5.0,), objective = 100.0 - 10.0 * c.x, metrics = (;)),
+        propose = (cur, _) -> nothing,
+        confirm = c -> (conf_calls[] += 1; DesignEval(c, true, "ok", [:fine_ok => true], true, 0, 10.0, (;), nothing)),
+    )
+    ic = run_design_loop(infeas_conf_prob, _ToyCandidate(0.0, :none); confirm = true, verbose = false)
+    @test ic.status === :no_move
+    @test !ic.feasible
+    @test ic.confirmed === nothing
+    @test ic.confirmation === nothing
+    @test conf_calls[] == 0
+
+    budget_conf_prob = DesignProblem(
+        name = "Budget hit before feasibility skips confirm",
+        check_geometry = c -> (true, "ok", nothing),
+        evaluate = (c, _) -> (; constraints = (ok = c.x >= 5.0,), objective = 100.0 - 10.0 * c.x, metrics = (;)),
+        propose = (cur, _) -> DesignMove("step +1", _ToyCandidate(cur.candidate.x + 1.0, :none)),
+        confirm = c -> (conf_calls[] += 1; DesignEval(c, true, "ok", [:fine_ok => false], false, 1, 90.0, (;), nothing)),
+    )
+    bc = run_design_loop(budget_conf_prob, _ToyCandidate(0.0, :none);
+                         max_evaluations = 2, confirm = true, verbose = false)
+    @test bc.status === :max_evaluations
+    @test !bc.feasible
+    @test bc.confirmed === nothing
+    @test bc.confirmation === nothing
+    @test conf_calls[] == 0
+
     # 5. Paired control comparison (`compare_control`): noise floor + custom metric + sim-only tag
     guided = DesignMove("gyroid infill", _ToyCandidate(0.75, :gyroid); kind = :categorical, mode = :geometry)
     ctrl   = DesignMove("lattice infill", _ToyCandidate(0.75, :lattice); kind = :categorical, mode = :simulation_only)

@@ -974,12 +974,12 @@ end
 Estimate enclosed solid volume (`v < 0`) in mm³ directly from the sparse blocks
 and interior `bg_blocks` (without densifying).
 """
-function sparse_volume_mm3(g::SparseGrid)
+sparse_volume_mm3(g::SparseGrid) = _solid_voxel_count(g) * Float64(voxel_size(g))^3
+
+function _solid_voxel_count(g::SparseGrid)
     B = g.block_size
     nx, ny, nz = g.dims
     nbx = cld(nx, B); nby = cld(ny, B); nbz = cld(nz, B)
-    dx = Float64(voxel_size(g))
-    vox_vol = dx^3
     count_neg = 0
 
     for (key, blk) in g.blocks
@@ -1012,7 +1012,7 @@ function sparse_volume_mm3(g::SparseGrid)
         end
     end
 
-    count_neg * vox_vol
+    count_neg
 end
 
 """

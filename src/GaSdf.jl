@@ -30,6 +30,8 @@ include("sparse_fields.jl")
 include("lattice.jl")
 include("voxelizer.jl")
 include("mesh_export.jl")
+include("voxel_mesh.jl")
+include("tetra_mesh.jl")
 include("dfm.jl")
 include(joinpath("physics", "physics.jl"))
 include(joinpath("physics", "lbm.jl"))
@@ -47,9 +49,14 @@ include(joinpath("models", "aerospike_engine.jl"))
 include(joinpath("models", "aerospike_cooling.jl"))
 include(joinpath("physics", "wall_conduction_2d.jl"))
 include(joinpath("physics", "solid_conduction_3d.jl"))
+include("thermal_transfer.jl")
+include("calculix_results.jl")
+include("calculix_modes.jl")
+include("calculix_cycles.jl")
 include(joinpath("models", "aerospike_thermal_3d.jl"))
 include("design_loop.jl")
 include(joinpath("models", "aerospike_design_loop.jl"))
+include("calculix_feedback.jl")
 
 # ── Exports ───────────────────────────────────────────────────
 
@@ -135,6 +142,13 @@ export carve_path!, paint_path!
 export carve_path_cps!, paint_path_cps!, carve_channels_cps!
 export carve_sdf_local!
 export extract_mesh, weld_mesh, export_stl, export_vtk, export_3mf, export_mesh, decimate_stl
+export VoxelMesh, voxel_mesh, export_calculix, export_calculix_pressure
+export TetraMesh, tetra_mesh, project_tetra_mesh
+export nodal_temperatures, export_calculix_temperature
+export CalculixResult, read_calculix, export_calculix_output, calculix_fields, von_mises
+export CalculixModes, export_calculix_modal, read_calculix_modes, solve_calculix_modes
+export CalculixPlasticStep, export_calculix_cycles, read_calculix_cycles, solve_calculix_cycles
+export solve_calculix_pressure, reinforce_calculix
 
 # Additive Manufacturing DFM (LPBF / SLM overhang analysis & orientation search)
 export LPBF_MACHINES, OverhangReport, read_binary_stl

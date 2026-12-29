@@ -198,7 +198,10 @@ end
                     min_improvement=0.0, confirm=false, verbose=true) → DesignLoopResult
 
 Execute a multi-constraint parametric design loop (continuous, discrete, and
-categorical moves) under a hard physics evaluation budget.
+categorical moves) under a hard physics evaluation budget. When `confirm=true`
+and `problem.confirm` is provided, confirmation runs only if the search reached
+a feasible candidate (`best.feasible`); otherwise the search status is preserved
+with `confirmed === nothing` and `confirmation === nothing`.
 """
 function run_design_loop(problem::DesignProblem, initial_candidate;
                          max_iterations::Int = 8,
@@ -300,7 +303,7 @@ function run_design_loop(problem::DesignProblem, initial_candidate;
     conf = nothing
     confirmed = nothing
     final_feasible = best.feasible
-    if confirm && problem.confirm !== nothing
+    if confirm && problem.confirm !== nothing && best.feasible
         verbose && println("  [confirm] Re-evaluating baseline and best candidate at confirmation fidelity...")
         c_init = problem.confirm(init_eval.candidate)
         c_best = best.candidate == init_eval.candidate ? c_init : problem.confirm(best.candidate)
