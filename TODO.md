@@ -66,6 +66,8 @@
   - [x] 5. [Fréquences propres et déformées modales](validation/calculix/MODES.md) sur C3D8 et C3D10. Vérification analytique sur barre et comparaison des modes proches du tube sur deux maillages.
   - [x] 6. [Plasticité sous chargements cycliques](validation/calculix/CYCLES.md). Trois cycles sur barres C3D8 et C3D10 et sur plaque sous gradient thermique et pression. Comparaison analytique des contraintes, du cumul plastique et du déplacement résiduel.
   - [x] 7. [Renforcement du SDF guidé par les contraintes](validation/calculix/FEEDBACK.md). Sur éprouvette, baisse du pic de 24,52 % puis 25,15 % sur grille fine, avec 5,13 % de volume supplémentaire et témoin à volume égal.
+- [x] **[Tranche élastique du col de l’aérospike](validation/calculix/THROAT.md)** — propriétés sourcées en fonction de la température et C3D10 : `337 MPa` section libre, `1 640 MPa` élastiques section bloquée à froid, contre `142 MPa` dans l’estimation du code.
+- [ ] Bridage réel de la paroi du col par le cœur froid (modèle axisymétrique de la pointe), puis cycles plastiques avec E, α et loi plastique fonctions de T, puis lèvre du capot.
 
 ## Workflow & Qualité
 

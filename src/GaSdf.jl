@@ -162,6 +162,7 @@ export aerospike_temperature_map, export_aerospike_temperature
 export R_univ, g0, σ_SB
 export fluid, FLUIDS, cryo_props, cryo_saturation, cryo_temperature, cryo_critical, cryo_orifice_flow
 export cryo_pseudocritical_T, jackson_hall_factor
+export copper_alloy
 export combustion_props, combustion_spec_kwargs, cantera_combustion
 export solve_channel_wall_2d, solve_cowl_lip_2d, solve_spike_ridge_2d, audit_aerospike_thermal_2d, audit_rocket_thermal_2d
 export lbm_flow, lbm_mean_flow, periodic_heat

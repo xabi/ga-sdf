@@ -15,6 +15,7 @@
 include(joinpath(@__DIR__, "constants.jl"))
 include(joinpath(@__DIR__, "fluid_properties.jl"))
 include(joinpath(@__DIR__, "cryo_props.jl"))
+include(joinpath(@__DIR__, "copper_alloys.jl"))
 include(joinpath(@__DIR__, "combustion.jl"))
 include(joinpath(@__DIR__, "turbulent_flow.jl"))
 include(joinpath(@__DIR__, "curved_duct.jl"))
