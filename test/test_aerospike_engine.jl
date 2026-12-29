@@ -102,6 +102,29 @@ using GaSdf
     verif = verify_aerospike_engine(model; verbose = true)
     @test verif.throat_unpinched
     @test 0.95 <= verif.throat_area_ratio <= 1.05
+    # Physical minimum web between parallel CH₄ stub rings outside the split torus:
+    # ΔP = 0 between upper/lower branches leaving the same 9 MPa torus; local bore hoop
+    # stress p·r/t ≈ 9×0.73/1.5 = 4.4 MPa (Lamé ≈ 16 MPa << cold CuCrZr σ_y), so the
+    # governing floor is 1.5 mm (≥ 3 voxels at 0.50 mm, ~2 voxels at 0.80 mm, > 2× LPBF min wall).
+    @test verif.zero_split_clash
+    @test verif.split_min_clearance_mm > 0.3
+    @test verif.split_outside_wall_mm >= 1.5
+    # Verify across alternative specs that upper/lower CH₄ split stubs stay collision-free & inside torus
+    for alt_spec in (AerospikeSpec(p_c_Pa = 3.0e6),
+                     AerospikeSpec(spike_split_z_mm = -20.0),
+                     AerospikeSpec(spike_split_z_mm = -10.0))
+        sa = GaSdf._aerospike_split_clearance(size_aerospike_engine(alt_spec; verbose = false))
+        @test sa.ok && sa.n_clashes == 0 && sa.min_wall_outside_torus_mm >= 1.5
+        @test sa.upper_in_torus_margin_mm > 0.3 && sa.lower_in_torus_margin_mm > 0.2
+    end
+    # Direct voxel-grid proof: solid CuCrZr wall ring between upper & lower stubs just outside the split torus
+    stg = GaSdf._aerospike_split_torus_geom(sizing, spec)
+    r_mid_wall = Float32(stg.r_c + stg.r_tor + 1.5)
+    z_mid_wall = Float32(stg.z_sp - 0.5)
+    @test all(0:71) do k
+        φ = Float32(2π * k / 72)
+        sparse_sample(model.solid, Vec3(r_mid_wall * cos(φ), r_mid_wall * sin(φ), z_mid_wall)) < 0f0
+    end
     @test verif.fuel_spike_loop_to_plenum
     @test verif.channels_open_throat == spec.n_channels
     @test verif.lower_channels_open  == spec.n_lower_channels
@@ -135,6 +158,7 @@ using GaSdf
     @test map.passes && map.over_mm2 == 0
     @test map.T_max_K == map.parts[:spike_upper].T_K
     @test 820 < map.T_max_K < 880                       # rounded ridge; the sharp one gives 1047 K
+    @test map.parts[:spike_lower].T_K < 780             # 5.5 mm split-torus band (~745-747 K, well below 900 K)
     ridge = map.parts[:spike_upper].point
     @test 90 < hypot(ridge[1], ridge[2]) < 95 && 0 < ridge[3] < 8
     @test 770 < map.parts[:lip].T_K < 840

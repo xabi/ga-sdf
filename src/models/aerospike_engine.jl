@@ -946,6 +946,225 @@ function _aerospike_lip_collector_geom(a, p)
        L_quadrant = 0.5 * π * R_col)
 end
 
+# Shared geometry of the CH₄ spike split torus and the axially separated upper/lower
+# channel departure stubs (used 1-to-1 by builder and clearance audit so the N_ch upper
+# and N_lower lower channels leave opposite halves of the split torus with zero crossing).
+# Note on thermal modelling:
+#   - The 1D cooling march (`aerospike_cooling.jl`) still starts both branches at `z_sp`,
+#     so it does not see the 5.5 mm skin band `z ∈ [z_sp - 4, z_sp + 1.5]` without skin
+#     channels; only 3D conduction (`aerospike_temperature_map`) captures the resulting
+#     +75–100 K local skin rise (max 663 → 749 K at z ≈ -14 mm, `spike_lower` 721 → 745 K
+#     at 0.4 mm / 747 K at 0.5 mm, still well below 900 K).
+#   - In `aerospike_thermal_3d.jl`, the split-torus departure stubs receive the `core`
+#     wall law (`h = 8e3 W/(m²·K), 115 K`), which is an unmeasured assumption.
+function _aerospike_split_torus_geom(a, p)
+    z_sp      = _aerospike_spike_split_z(a, p)
+    r_tor     = 2.1
+    r_wall    = min(_aerospike_spike_r(a, z_sp), _aerospike_spike_r(a, max(z_sp - 3.2, a.z_tip_mm)))
+    r_c       = max(r_wall - p.t_hot_mm - r_tor - 1.5, a.r_core_supply_mm + 4.0)
+    # Both stub roots sit strictly inside the -Z teardrop split torus (top at z_sp + r_tor,
+    # apex at z_sp - r_tor / cos(48°)) on opposite axial sides so upper and lower channels
+    # never cross and keep ≥ 1.5 mm solid CuCrZr wall outside the split torus.
+    z_up_stub = z_sp + 0.55
+    z_lo_stub = z_sp - 1.15
+    z_up0     = min(z_sp + 1.5, a.z_throat_in_mm - 2.0)
+    z_lo0     = max(z_sp - 4.0, a.z_tip_mm + 12.0)
+    # Exact upper-branch taper start z_up_taper0 (shared by builder and clearance audit)
+    α_v           = 1.0723687
+    R_fpl_in      = a.R_ch_in_mm - p.t_hot_mm - 2.0 * p.r_ch_base_mm - 1.5
+    R_fpl_mid     = 0.5 * (R_fpl_in + (a.R_ch_out_mm - 0.8))
+    r_ch_up_end   = a.R_ch_in_mm - (p.t_hot_mm + p.r_ch_base_mm)
+    z_roof_up_out = (a.z_face_mm + a.t_face_mm) + abs(r_ch_up_end + a.r_fuel_up_trim_mm - R_fpl_mid) * α_v
+    z_up_trim0    = max(a.z_face_mm + 2.5, z_roof_up_out - 5.5)
+    z_up_taper0   = max(a.z_face_mm + 0.5, z_up_trim0 - 2.0)
+    (; z_sp, r_tor, r_c, z_up_stub, z_lo_stub, z_up0, z_lo0, z_up_taper0)
+end
+
+# Shared lower-spike CH₄ channel inward-normal centerline `(r_cs, z_cs, r_rs)` (used 1-to-1
+# by `build_aerospike_engine` and `_aerospike_split_clearance`).
+function _aerospike_lower_channel_rz(a, p, z_lo_samps::AbstractVector{Float64})
+    n_lo_pts = length(z_lo_samps)
+    z_tip    = a.z_tip_mm
+    z_t_in   = a.z_throat_in_mm
+    r_lo_cs  = Vector{Float64}(undef, n_lo_pts)
+    z_lo_cs  = Vector{Float64}(undef, n_lo_pts)
+    r_lo_rs  = Vector{Float64}(undef, n_lo_pts)
+    eps      = 0.05
+    for idx in 1:n_lo_pts
+        z      = z_lo_samps[idx]
+        rc_rad = _aerospike_lower_ch_r(a, p, z)
+        dr_dz  = (_aerospike_spike_r(a, min(z + eps, z_t_in)) - _aerospike_spike_r(a, max(z - eps, z_tip))) /
+                 max(min(z + eps, z_t_in) - max(z - eps, z_tip), 1e-4)
+        inv_s  = 1.0 / sqrt(1.0 + dr_dz * dr_dz)
+        off    = p.t_hot_mm + rc_rad
+        r_w    = _aerospike_spike_r(a, z)
+        z_c    = z + off * dr_dz * inv_s
+        r_c    = min(r_w - off * inv_s, _aerospike_spike_r(a, clamp(z_c, z_tip, z_t_in)) - off)
+        r_lo_cs[idx] = r_c
+        z_lo_cs[idx] = z_c
+        r_lo_rs[idx] = rc_rad
+    end
+    (; r_cs = r_lo_cs, z_cs = z_lo_cs, r_rs = r_lo_rs)
+end
+
+# Azimuthal helix offset Δθ from z_sp to z_up0 so upper-branch channels above z_up0 keep
+# the exact same azimuthal phase (including at the sonic throat z ≥ 0) as the split-plane
+# reference.
+function _aerospike_upper_phase_offset(a, p, z_sp::Float64, z_up0::Float64)
+    z_up0 <= z_sp && return 0.0
+    zs  = collect(range(z_sp, z_up0; length = 16))
+    rz  = _aerospike_spike_channel_rz(a, p, zs; use_legacy_smoothing = false)
+    θ   = 0.0
+    for i in 2:length(zs)
+        zm   = 0.5 * (rz.z_cs[i - 1] + rz.z_cs[i])
+        ds   = hypot(rz.z_cs[i] - rz.z_cs[i - 1], rz.r_cs[i] - rz.r_cs[i - 1])
+        β    = _aerospike_spike_helix_deg(a, p, zm)
+        rmid = max(0.5 * (rz.r_cs[i - 1] + rz.r_cs[i]), 1.0)
+        θ   += (tand(β) / rmid) * ds
+    end
+    θ
+end
+
+# Exact Euclidean distance between two 3D line segments (Ericson, Real-Time Collision Detection §5.1.9).
+function _seg_seg_dist3(a1::NTuple{3,Float64}, a2::NTuple{3,Float64},
+                        b1::NTuple{3,Float64}, b2::NTuple{3,Float64})
+    d1 = (a2[1] - a1[1], a2[2] - a1[2], a2[3] - a1[3])
+    d2 = (b2[1] - b1[1], b2[2] - b1[2], b2[3] - b1[3])
+    r  = (a1[1] - b1[1], a1[2] - b1[2], a1[3] - b1[3])
+    a  = d1[1]*d1[1] + d1[2]*d1[2] + d1[3]*d1[3]
+    e  = d2[1]*d2[1] + d2[2]*d2[2] + d2[3]*d2[3]
+    f  = d2[1]*r[1]  + d2[2]*r[2]  + d2[3]*r[3]
+    eps = 1e-14
+    if a <= eps && e <= eps
+        return hypot(r[1], r[2], r[3])
+    elseif a <= eps
+        s = 0.0
+        t = clamp(f / e, 0.0, 1.0)
+    else
+        c = d1[1]*r[1] + d1[2]*r[2] + d1[3]*r[3]
+        if e <= eps
+            t = 0.0
+            s = clamp(-c / a, 0.0, 1.0)
+        else
+            b = d1[1]*d2[1] + d1[2]*d2[2] + d1[3]*d2[3]
+            denom = a * e - b * b
+            s = denom != 0.0 ? clamp((b * f - c * e) / denom, 0.0, 1.0) : 0.0
+            t = (b * s + f) / e
+            if t < 0.0
+                t = 0.0
+                s = clamp(-c / a, 0.0, 1.0)
+            elseif t > 1.0
+                t = 1.0
+                s = clamp((b - c) / a, 0.0, 1.0)
+            end
+        end
+    end
+    dx = (a1[1] + s * d1[1]) - (b1[1] + t * d2[1])
+    dy = (a1[2] + s * d1[2]) - (b1[2] + t * d2[2])
+    dz = (a1[3] + s * d1[3]) - (b1[3] + t * d2[3])
+    hypot(dx, dy, dz)
+end
+
+"""
+    _aerospike_split_clearance(a::AerospikeSizing) → NamedTuple
+
+Exact 3D geometric clearance audit at the CH₄ spike split torus (`z ≈ -14 mm`) between
+all `n_channels` upper helical channels and all `n_lower_channels` lower helical channels:
+verifies zero segment intersection (`n_clashes == 0`), positive wall clearance everywhere
+including stub roots, ≥ 1.5 mm solid CuCrZr wall outside the split torus, and strict
+containment of both stub roots inside the `-Z` teardrop split torus.
+"""
+function _aerospike_split_clearance(a::AerospikeSizing)
+    p   = a.spec
+    stg = _aerospike_split_torus_geom(a, p)
+
+    # First 10 skin nodes of upper and lower branches (identical sampling to build_aerospike_engine)
+    z_up_samps = collect(range(stg.z_up0, stg.z_up_taper0; length = 140))
+    z_lo_samps = collect(range(stg.z_lo0, a.z_tip_mm + 6.5; length = 96))
+    n_k = 10
+    up_rz = _aerospike_spike_channel_rz(a, p, z_up_samps[1:n_k]; use_legacy_smoothing = false)
+    lo_rz = _aerospike_lower_channel_rz(a, p, z_lo_samps[1:n_k])
+
+    θ_up0 = _aerospike_upper_phase_offset(a, p, stg.z_sp, stg.z_up0)
+    θu = fill(θ_up0, n_k)
+    θl = zeros(Float64, n_k)
+    for i in 2:n_k
+        zmu = 0.5 * (up_rz.z_cs[i - 1] + up_rz.z_cs[i])
+        dsu = hypot(up_rz.z_cs[i] - up_rz.z_cs[i - 1], up_rz.r_cs[i] - up_rz.r_cs[i - 1])
+        θu[i] = θu[i - 1] + (tand(_aerospike_spike_helix_deg(a, p, zmu)) /
+                             max(0.5 * (up_rz.r_cs[i - 1] + up_rz.r_cs[i]), 1.0)) * dsu
+        zml = 0.5 * (lo_rz.z_cs[i - 1] + lo_rz.z_cs[i])
+        dsl = hypot(lo_rz.z_cs[i] - lo_rz.z_cs[i - 1], lo_rz.r_cs[i] - lo_rz.r_cs[i - 1])
+        θl[i] = θl[i - 1] + (tand(_aerospike_lower_helix_deg(a, p, zml)) /
+                             max(0.5 * (lo_rz.r_cs[i - 1] + lo_rz.r_cs[i]), 1.0)) * dsl
+    end
+
+    up_ref = Vector{NTuple{3,Float64}}(undef, n_k + 1)
+    up_r   = Vector{Float64}(undef, n_k + 1)
+    up_ref[1] = (stg.r_c * cos(θ_up0), stg.r_c * sin(θ_up0), stg.z_up_stub)
+    up_r[1]   = up_rz.r_rs[1]
+    for i in 1:n_k
+        up_ref[i + 1] = (up_rz.r_cs[i] * cos(θu[i]), up_rz.r_cs[i] * sin(θu[i]), up_rz.z_cs[i])
+        up_r[i + 1]   = up_rz.r_rs[i]
+    end
+
+    lo_ref = Vector{NTuple{3,Float64}}(undef, n_k + 1)
+    lo_r   = Vector{Float64}(undef, n_k + 1)
+    lo_ref[1] = (stg.r_c, 0.0, stg.z_lo_stub)
+    lo_r[1]   = lo_rz.r_rs[1]
+    for i in 1:n_k
+        lo_ref[i + 1] = (lo_rz.r_cs[i] * cos(θl[i]), lo_rz.r_cs[i] * sin(θl[i]), lo_rz.z_cs[i])
+        lo_r[i + 1]   = lo_rz.r_rs[i]
+    end
+
+    rot_z(v, cφ, sφ) = (v[1] * cφ - v[2] * sφ, v[1] * sφ + v[2] * cφ, v[3])
+    nu, nl = p.n_channels, p.n_lower_channels
+    min_all  = Inf
+    min_skin = Inf
+    n_clashes = 0
+    for ku in 0:(nu - 1)
+        φu = 2π * ku / nu; cu, su_ = cos(φu), sin(φu)
+        pu = [rot_z(v, cu, su_) for v in up_ref]
+        for kl in 0:(nl - 1)
+            φl = 2π * kl / nl
+            abs(rem2pi(φu + θ_up0 - φl, RoundNearest)) > 0.35 && continue
+            cl, sl_ = cos(φl), sin(φl)
+            pl = [rot_z(v, cl, sl_) for v in lo_ref]
+            for su in 1:7, sl in 1:7
+                d   = _seg_seg_dist3(pu[su], pu[su + 1], pl[sl], pl[sl + 1])
+                clr = d - (0.5 * (up_r[su] + up_r[su + 1]) + 0.5 * (lo_r[sl] + lo_r[sl + 1]))
+                clr < 0.0 && (n_clashes += 1)
+                clr < min_all && (min_all = clr)
+                (su >= 2 || sl >= 2) && clr < min_skin && (min_skin = clr)
+            end
+        end
+    end
+
+    # Worst axisymmetric solid wall between the two stub rings everywhere OUTSIDE the split torus
+    min_stub_out = Inf
+    for s in range(0.0, 1.0; length = 24)
+        qu_r = stg.r_c + s * (up_rz.r_cs[1] - stg.r_c)
+        qu_z = stg.z_up_stub + s * (up_rz.z_cs[1] - stg.z_up_stub)
+        _sdf_teardrop_2d_negz(Float32(qu_r - stg.r_c), Float32(qu_z - stg.z_sp), Float32(stg.r_tor)) <= 0f0 && continue
+        for t in range(0.0, 1.0; length = 24)
+            ql_r = stg.r_c + t * (lo_rz.r_cs[1] - stg.r_c)
+            ql_z = stg.z_lo_stub + t * (lo_rz.z_cs[1] - stg.z_lo_stub)
+            _sdf_teardrop_2d_negz(Float32(ql_r - stg.r_c), Float32(ql_z - stg.z_sp), Float32(stg.r_tor)) <= 0f0 && continue
+            clr = hypot(qu_r - ql_r, qu_z - ql_z) - (up_r[1] + lo_r[1])
+            clr < min_stub_out && (min_stub_out = clr)
+        end
+    end
+    min_outside = min(min_skin, min_stub_out)
+
+    # Strict containment of both stub roots inside the -Z teardrop split torus
+    up_margin = -(Float64(_sdf_teardrop_2d_negz(0f0, Float32(stg.z_up_stub - stg.z_sp), Float32(stg.r_tor))) + up_r[1])
+    lo_margin = -(Float64(_sdf_teardrop_2d_negz(0f0, Float32(stg.z_lo_stub - stg.z_sp), Float32(stg.r_tor))) + lo_r[1])
+    ok = (n_clashes == 0) && (min_all > 0.0) && (min_outside >= 1.5) &&
+         (up_margin > 0.0) && (lo_margin > 0.0)
+    (; ok, n_clashes, min_clearance_mm = min_all, min_wall_outside_torus_mm = min_outside,
+       upper_in_torus_margin_mm = up_margin, lower_in_torus_margin_mm = lo_margin)
+end
+
 # ─────────────────────────────────────────────────────────────
 # 3. MONOLITHIC SPARSEGRID + PGA + LPBF (-Z) AEROSPIKE BUILDER
 # ─────────────────────────────────────────────────────────────
@@ -1162,12 +1381,11 @@ function build_aerospike_engine(a::AerospikeSizing;
                                     n_dn - 1, pga_zaxis()...)
 
     # CH₄ Spike Split Torus at z_split (~-14 mm) + central hub + 6 tilted 42° feeder spokes (θ = 0° + 60k°)!
-    z_sp_ring_d  = _aerospike_spike_split_z(a, p)
-    z_sp_ring    = Float32(z_sp_ring_d)
-    r_sp_ring    = 2.1f0
-    r_wall_ring  = min(eval_spike_r(z_sp_ring_d), eval_spike_r(max(z_sp_ring_d - 3.2, z_tip)))
-    r_sp_ring_c  = Float32(max(r_wall_ring - p.t_hot_mm - Float64(r_sp_ring) - 1.5,
-                               Float64(r_core_f) + 4.0))
+    stg          = _aerospike_split_torus_geom(a, p)
+    z_sp_ring_d  = stg.z_sp
+    z_sp_ring    = Float32(stg.z_sp)
+    r_sp_ring    = Float32(stg.r_tor)
+    r_sp_ring_c  = Float32(stg.r_c)
     n_spokes     = 6
     r_spoke      = 2.4f0
     r_hub_in     = max(r_core_f - 2.5f0, 2.5f0)
@@ -1379,7 +1597,7 @@ function build_aerospike_engine(a::AerospikeSizing;
     #       variable-pitch helical spike-skin channels (tight at throat, near-axial in chamber) →
     #       vertical sonic exit trim orifices → Annular Fuel Injector Plenum!
     n_pts        = 140
-    z_ch_lo      = z_sp_ring_d
+    z_ch_lo      = stg.z_up0
     z_ch_hi      = Float64(z_fpl_hi - 3.0f0)
     r_ch_up_end  = R_ch_in - Float64(t_hot_f + r_ch_bs_f)
     r_fup_trim_f = Float32(a.r_fuel_up_trim_mm)
@@ -1388,18 +1606,19 @@ function build_aerospike_engine(a::AerospikeSizing;
     z_roof_up_out = Float64(z_fpl_apex) + abs(r_ch_up_end + Float64(r_fup_trim_f) - Float64(R_fpl_mid)) * Float64(α_v)
     z_up_trim_end = z_roof_up_out - 1.5
     z_up_trim0    = max(z_face + 2.5, z_up_trim_end - 4.0)
-    z_up_taper0   = max(z_face + 0.5, z_up_trim0 - 2.0)
+    z_up_taper0   = stg.z_up_taper0
     z_up_probe    = 0.5 * (z_up_trim0 + z_up_trim_end)
     z_samps       = collect(range(z_ch_lo, z_up_taper0; length = n_pts))
 
     # Exact 2D inward normal-offset centerline (shared 1-to-1 with `solve_spike_ridge_2d`;
-    # no 4-pass `r_sm` smoothing!) and variable-pitch helix angle θ(z)!
+    # no 4-pass `r_sm` smoothing!) and variable-pitch helix angle θ(z) preserving throat phase!
     ch_rz  = _aerospike_spike_channel_rz(a, p, z_samps; use_legacy_smoothing = false)
     r_cs   = ch_rz.r_cs
     z_cs   = ch_rz.z_cs
     r_rads = Float32.(ch_rz.r_rs)
 
-    θ_sp = zeros(Float64, n_pts)
+    θ_up0 = _aerospike_upper_phase_offset(a, p, z_sp_ring_d, z_ch_lo)
+    θ_sp  = fill(θ_up0, n_pts)
     for idx in 2:n_pts
         z_mid = 0.5 * (z_cs[idx - 1] + z_cs[idx])
         if z_mid <= z_face
@@ -1414,8 +1633,8 @@ function build_aerospike_engine(a::AerospikeSizing;
 
     ref_pts  = Vector{Vec3}(undef, n_pts + 4)
     ref_rads = Vector{Float32}(undef, n_pts + 4)
-    # Entry stub directly inside Spike Distribution Torus at θ = 0
-    ref_pts[1]  = Vec3(r_sp_ring_c, 0f0, z_sp_ring)
+    # Entry stub rooted strictly inside the UPPER half of the Spike Split Torus (aligned radially with θ_up0)
+    ref_pts[1]  = Vec3(r_sp_ring_c * Float32(cos(θ_up0)), r_sp_ring_c * Float32(sin(θ_up0)), Float32(stg.z_up_stub))
     ref_rads[1] = r_rads[1]
 
     best_th_idx = 2
@@ -1473,26 +1692,13 @@ function build_aerospike_engine(a::AerospikeSizing;
         end
     end
 
-    # Lower branch: N_lower_channels variable-pitch helical CH₄ channels (Split Torus → Base Collection Torus!)
+    # Lower branch: N_lower_channels variable-pitch helical CH₄ channels (Split Torus lower half → Base Collection Torus!)
     n_lo_pts   = 96
-    z_lo_samps = collect(range(z_sp_ring_d, z_bot_ring_d; length = n_lo_pts))
-    r_lo_cs    = Vector{Float64}(undef, n_lo_pts)
-    z_lo_cs    = Vector{Float64}(undef, n_lo_pts)
-    r_lo_rads  = Vector{Float32}(undef, n_lo_pts)
-    for idx in 1:n_lo_pts
-        z = z_lo_samps[idx]
-        rc_rad = Float32(_aerospike_lower_ch_r(a, p, z))
-        eps = 0.05
-        dr_dz = (eval_spike_r(min(z + eps, z_t_in)) - eval_spike_r(max(z - eps, z_tip))) /
-                max(min(z + eps, z_t_in) - max(z - eps, z_tip), 1e-4)
-        inv_s = 1.0 / sqrt(1.0 + dr_dz * dr_dz)
-        off   = Float64(t_hot_f + rc_rad)
-        r_w   = eval_spike_r(z)
-        r_c   = min(r_w - off * inv_s, eval_spike_r(clamp(z + off * dr_dz * inv_s, z_tip, z_t_in)) - Float64(t_hot_f + rc_rad))
-        r_lo_cs[idx]   = r_c
-        z_lo_cs[idx]   = z + off * dr_dz * inv_s
-        r_lo_rads[idx] = rc_rad
-    end
+    z_lo_samps = collect(range(stg.z_lo0, z_bot_ring_d; length = n_lo_pts))
+    lo_rz      = _aerospike_lower_channel_rz(a, p, z_lo_samps)
+    r_lo_cs    = lo_rz.r_cs
+    z_lo_cs    = lo_rz.z_cs
+    r_lo_rads  = Float32.(lo_rz.r_rs)
     θ_lo = zeros(Float64, n_lo_pts)
     for idx in 2:n_lo_pts
         z_mid = 0.5 * (z_lo_cs[idx - 1] + z_lo_cs[idx])
@@ -1501,10 +1707,10 @@ function build_aerospike_engine(a::AerospikeSizing;
         r_mid = max(0.5 * (r_lo_cs[idx - 1] + r_lo_cs[idx]), 1.0)
         θ_lo[idx] = θ_lo[idx - 1] + (tand(β) / r_mid) * ds
     end
-    # Entry/exit stubs angled ≥ 55° from horizontal so circular pipe roofs stay < 45° LPBF overhang!
+    # Entry stub rooted strictly inside the LOWER half of the Split Torus (zero crossing with upper channels!)
     lo_ref  = Vector{Vec3}(undef, n_lo_pts + 2)
     lo_rads = Vector{Float32}(undef, n_lo_pts + 2)
-    lo_ref[1]   = Vec3(r_sp_ring_c, 0f0, z_sp_ring + 2.5f0)
+    lo_ref[1]   = Vec3(r_sp_ring_c, 0f0, Float32(stg.z_lo_stub))
     lo_rads[1]  = r_lo_rads[1]
     for idx in 1:n_lo_pts
         θ = θ_lo[idx]
@@ -2034,15 +2240,19 @@ function verify_aerospike_engine(model::AerospikeModel; verbose::Bool = true)
               (bmin_s[2] > g.ys[1] + res) && (bmax_s[2] < g.ys[end] - res) &&
               (bmin_s[3] > g.zs[1] + res) && (bmax_s[3] < g.zs[end] - res)
 
-    # Exact geometric throat audit (guarantees zero upstream cowl pinch!)
-    th_audit   = _aerospike_min_throat_area(a)
-    throat_ok  = 0.95 <= th_audit.ratio_to_At <= 1.05
+    # Exact geometric throat audit (guarantees zero upstream cowl pinch!) and CH₄ split-torus clearance audit
+    th_audit    = _aerospike_min_throat_area(a)
+    throat_ok   = 0.95 <= th_audit.ratio_to_At <= 1.05
+    split_audit = _aerospike_split_clearance(a)
 
     n_cowl_tot = a.spec.n_cowl_channels
     if verbose
         println("\n=== Dual-Regen Toroidal Aerospike Verification (3D flood-fill + throat) ===")
         @printf("  Annular sonic throat area (no pinch)   : %.1f mm² (%.1f%% of A_t)  %s\n",
                 th_audit.A_min_mm2, 100.0 * th_audit.ratio_to_At, throat_ok ? "PASS" : "FAIL (PINCHED!)")
+        @printf("  CH4 split-torus up/down tube clearance : %.2f mm (wall outside torus %.2f mm, clashes=%d)  %s\n",
+                split_audit.min_clearance_mm, split_audit.min_wall_outside_torus_mm,
+                split_audit.n_clashes, split_audit.ok ? "PASS" : "FAIL (CLASH!)")
         println("  CH4 core → 6 spokes → split → base → pl: $(fuel_to_plenum  ? "PASS" : "FAIL")  ($(n_fuel_int) vox)")
         println("  Spike CH4 upper channels open @ throat : $(n_open_throat) / $(a.spec.n_channels)  $(n_open_throat == a.spec.n_channels ? "PASS" : "FAIL")")
         println("  Spike CH4 lower channels open → tip    : $(n_open_lower) / $(a.spec.n_lower_channels)  $(n_open_lower == a.spec.n_lower_channels ? "PASS" : "FAIL")")
@@ -2065,6 +2275,9 @@ function verify_aerospike_engine(model::AerospikeModel; verbose::Bool = true)
     (throat_area_ratio         = th_audit.ratio_to_At,
      throat_min_gap_mm         = th_audit.gap_min_mm,
      throat_unpinched          = throat_ok,
+     split_min_clearance_mm    = split_audit.min_clearance_mm,
+     split_outside_wall_mm     = split_audit.min_wall_outside_torus_mm,
+     zero_split_clash          = split_audit.ok,
      fuel_spike_loop_to_plenum = fuel_to_plenum,
      channels_open_throat      = n_open_throat,
      n_channels                = a.spec.n_channels,
