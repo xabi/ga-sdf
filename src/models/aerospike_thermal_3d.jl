@@ -81,8 +81,7 @@ function _aerospike_wall_laws(a, labels, dx, T_col, T_jet, lox_loop; smooth::Boo
     area = (spike=_aerospike_subsonic_area(a, true), cowl=_aerospike_subsonic_area(a, false))
     function gas(z, spike, factor; R=0.0)
         s = _aerospike_gas_state(a, p, mach, spike ? area.spike : area.cowl, z, spike)
-        b = [bartz_htc_local(p.p_c_Pa, D_t, c_star, p.mu_g, p.cp_g, p.Pr_g, p.T_c_K, p.γ_gas;
-                             area_ratio=s.area_ratio, M=s.M, T_wall_K=T) for T in _WALL_T_K]
+        b = [_bartz_film(p, D_t, c_star, s, T) for T in _WALL_T_K]
         law = WallLaw(factor .* Float64.(first.(b)), Float64.(getindex.(b, 2)))
         add(R > 0 ? _shielded_law(law, R) : law)
     end
@@ -324,6 +323,7 @@ function aerospike_temperature_map(model; smooth::Bool=false, plume::Real=0.25,
     T_max = maximum(q -> q.T_K, values(parts))
     over = sum(q -> q.over_mm2, values(parts))
     if verbose
+        a.spec.hot_gas_factor == 1.0 || println(_hot_gas_note(a.spec))
         for (name, q) in sort!(collect(parts); by=x -> -x[2].T_K)
             @printf("  %-14s %6.0f K  r=%.1f z=%.1f mm  %.1f mm² > %.0f K\n", name, q.T_K,
                     hypot(q.point[1], q.point[2]), q.point[3], q.over_mm2, limit_K)

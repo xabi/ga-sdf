@@ -18,6 +18,7 @@ using GaSdf
     include("test_compact_hx_lbm.jl")
     include("test_dutkowski_2025.jl")
     include("test_combustion.jl")
+    include("test_hot_gas_reference.jl")
     include("test_swirl_injector.jl")
     include("test_regen_nozzle.jl")
     include("test_rocket_engine.jl")

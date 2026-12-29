@@ -240,6 +240,18 @@ function _aerospike_gas_state(g, spec, spike_mach, subsonic_area, z, on_spike::B
     (area_ratio = AR, M = AR ≈ 1.0 ? 1.0 : mach_from_area_ratio(AR, spec.γ_gas; supersonic = false))
 end
 
+# Hot-gas film of the station march and of every aerospike solver: Bartz with the spec's
+# `hot_gas_factor` on `h_g` alone (the bell nozzle shares the march and has no such factor).
+# Plume and rim fractions multiply the result; never scale a marched `h_g` again.
+_hot_gas_factor(p::AerospikeSpec) = p.hot_gas_factor
+_hot_gas_factor(_) = 1.0
+
+function _bartz_film(p, D_t, c_star, gas, T_wall_K)
+    b = bartz_htc_local(p.p_c_Pa, D_t, c_star, p.mu_g, p.cp_g, p.Pr_g, p.T_c_K, p.γ_gas;
+                        area_ratio = gas.area_ratio, M = gas.M, T_wall_K)
+    (h_g = _hot_gas_factor(p) * b.h_g, T_aw = b.T_aw, σ = b.σ)
+end
+
 # Wall balance at one station: iterate T_wg (for Bartz σ) and, when `supercritical_film`
 # is true, T_wc (for the Jackson-Hall supercritical film factor `(ρ_w/ρ_b)^0.3 (c̄_p/c_pb)^n`).
 # `w_eff` is the hot-wall area per unit channel length: `w_hot * (ds / dl) = w_hot * cos(β)`.
@@ -255,9 +267,7 @@ function _aerospike_wall(spec, gas, c_star, D_t, T_cool, h_c_base, w_eff, D_ch;
     jh_fac = 1.0
     clamped = false
     for _ in 1:60
-        (h_g, T_aw, σ) = bartz_htc_local(spec.p_c_Pa, D_t, c_star, spec.mu_g, spec.cp_g,
-                                         spec.Pr_g, spec.T_c_K, spec.γ_gas;
-                                         area_ratio = gas.area_ratio, M = gas.M, T_wall_K = T_wg)
+        (h_g, T_aw, σ) = _bartz_film(spec, D_t, c_star, gas, T_wg)
         if film_model !== :none && fluid !== nothing && !isnan(p_Pa)
             jh = jackson_hall_factor(fluid, p_Pa, T_cool, T_wc; variant = film_model)
             jh_fac = jh.factor

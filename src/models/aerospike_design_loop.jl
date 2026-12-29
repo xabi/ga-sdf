@@ -116,9 +116,7 @@ function _aerospike_fast_rib_2d(a::AerospikeSizing)
             t_h = on_spike ? _aerospike_spike_t_hot(a, p, z) : p.t_hot_mm
             gas = _aerospike_gas_state(a, p, spike_mach, area_fn, z, on_spike)
             bfn = T -> begin
-                hg, Taw, _ = bartz_htc_local(p.p_c_Pa, D_t, c_star, p.mu_g, p.cp_g,
-                                             p.Pr_g, p.T_c_K, p.γ_gas;
-                                             area_ratio = gas.area_ratio, M = gas.M, T_wall_K = T)
+                hg, Taw, _ = _bartz_film(p, D_t, c_star, gas, T)
                 (hg, Taw)
             end
             hc0 = st.h_c / get(st, :jh_factor, 1.0)
@@ -180,6 +178,8 @@ function _check_aerospike_geometry(cand::AerospikeCandidate;
                                    resolution::Real,
                                    overhang_max_pct::Real)
     sizing = size_aerospike_engine(cand.spec; verbose = false)
+    cand.spec.hot_gas_factor >= 1.0 ||
+        return (false, "hot_gas_factor < 1 is a sensitivity case, not a sizing", (; sizing))
     sizing.feasible || return (false, "1D sizing infeasible", (; sizing))
     th = _aerospike_min_throat_area(sizing)
     (0.95 <= th.ratio_to_At <= 1.05) ||

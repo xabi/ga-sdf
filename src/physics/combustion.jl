@@ -185,6 +185,9 @@ suitable for splatting directly into `AerospikeSpec(; ...; combustion_spec_kwarg
   against Bartz 1957 / Huzel & Huang). Because `:cantera` vs `:bartz_empirical` shifts
   Bartz `h_g` by `~35 %` (`~150 K` on hot walls), compare both conventions in thermal
   audits (note: comparing the two conventions is not a guaranteed bound on true heat flux).
+  On the TUM 7-element GOX/GCH₄ test, Bartz with the `:cantera` property set gives about
+  twice the measured flux, against `1.3–1.7×` with `:bartz_empirical`: do not judge a wall
+  margin on `:cantera` alone (`docs/validation_hot_gas.md`; round throat, not an aerospike).
 """
 function combustion_spec_kwargs(props::NamedTuple;
                                 gamma_mode::Symbol = :eq,

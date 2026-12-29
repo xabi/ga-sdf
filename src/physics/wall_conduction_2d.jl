@@ -607,9 +607,7 @@ function solve_cowl_lip_2d(a::AerospikeSizing;
         for k in eachindex(hot_data)
             g_k = hot_gas[k]
             f_sc = hot_data[k][5]
-            hg, Taw, _ = bartz_htc_local(p.p_c_Pa, D_t, c_star, p.mu_g, p.cp_g,
-                                         p.Pr_g, p.T_c_K, p.γ_gas;
-                                         area_ratio = g_k.area_ratio, M = g_k.M, T_wall_K = T_wg_f[k])
+            hg, Taw, _ = _bartz_film(p, D_t, c_star, g_k, T_wg_f[k])
             h_g_f[k] = hg * f_sc; T_aw_f[k] = Taw
         end
         if film_model !== :none
@@ -930,9 +928,7 @@ function solve_spike_ridge_2d(a::AerospikeSizing;
         end
         for k in eachindex(hot_data)
             g_k = hot_gas[k]
-            hg, Taw, _ = bartz_htc_local(p.p_c_Pa, D_t, c_star, p.mu_g, p.cp_g,
-                                         p.Pr_g, p.T_c_K, p.γ_gas;
-                                         area_ratio = g_k.area_ratio, M = g_k.M, T_wall_K = T_wg_f[k])
+            hg, Taw, _ = _bartz_film(p, D_t, c_star, g_k, T_wg_f[k])
             h_g_f[k] = hg; T_aw_f[k] = Taw
         end
         if film_model !== :none
@@ -1094,9 +1090,7 @@ function audit_aerospike_thermal_2d(a::AerospikeSizing; verbose::Bool = true)
             w_eff = (2π * r_w / n_ch) * cosd(β) * 1e-3
             gas = _aerospike_gas_state(a, p, spike_mach, area_fn, z, on_spike)
             bfn = T -> begin
-                hg, Taw, _ = bartz_htc_local(p.p_c_Pa, D_t, c_star, p.mu_g, p.cp_g,
-                                             p.Pr_g, p.T_c_K, p.γ_gas;
-                                             area_ratio = gas.area_ratio, M = gas.M, T_wall_K = T)
+                hg, Taw, _ = _bartz_film(p, D_t, c_star, gas, T)
                 (hg, Taw)
             end
             hc0 = st.h_c / get(st, :jh_factor, 1.0)
@@ -1178,6 +1172,7 @@ function audit_aerospike_thermal_2d(a::AerospikeSizing; verbose::Bool = true)
 
     if verbose
         println("\n=== Aerospike Thermal 2D & Supercritical Film Audit (t_hot=$(p.t_hot_mm) mm, Pc=$(round(p.p_c_Pa/1e5, digits=1)) bar, sans film) ===")
+        p.hot_gas_factor == 1.0 || println(_hot_gas_note(p))
         println("  1. 1D march — rough(Norris) .. smooth bracket (Gnielinski×Dean vs supercritical film):")
         for (lbl, br, b, ckr, ck, jfr, jf, j2) in (
                 ("CH4 spike UP", c_base_rough.fuel_up,   c_base.fuel_up,   c_cook_rough.fuel_up,   c_cook.fuel_up,   c_jh_rough.fuel_up,   c_jh_fix.fuel_up,   c_jh2002.fuel_up),

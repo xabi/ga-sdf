@@ -49,6 +49,12 @@
 
 Engineering specification for a monolithic, regeneratively-cooled, LPBF
 self-supporting toroidal Methalox aerospike rocket engine.
+
+`hot_gas_factor` multiplies the Bartz `h_g` in every aerospike solver (1D march, 2D audits,
+3D map, design loop); `T_aw` and `σ` keep their Bartz definition. Sizing uses `1.0`. Any other
+value is a sensitivity case, and a value below 1 never yields `feasible = true`: the round-throat
+tests behind it (`docs/validation_hot_gas.md`) do not cover an annular throat. `Q_ox_feed_W` and
+`Q_ox_torus_W` are not rescaled by the factor.
 """
 struct AerospikeSpec
     thrust_N           :: Float64
@@ -117,6 +123,7 @@ struct AerospikeSpec
     Q_ox_feed_W        :: Float64     # heat taken by the LOX in the lip collector and jets (from the 3D map)
     Q_ox_torus_W       :: Float64     # heat taken by the LOX in the lip torus (from the 3D map)
     roughness_um       :: Float64     # channel sand-grain roughness (LPBF) [µm]
+    hot_gas_factor     :: Float64     # multiplier on the Bartz h_g (1 = nominal; anything else is a sensitivity case)
 end
 
 function AerospikeSpec(;
@@ -187,11 +194,14 @@ function AerospikeSpec(;
         # Heat the 1D march cannot see; `aerospike_temperature_map(...).lox.Q_W` checks it.
         Q_ox_feed_W               = 80e3,
         Q_ox_torus_W              = 65e3,
-        roughness_um              = 15.0)
+        roughness_um              = 15.0,
+        hot_gas_factor            = 1.0)
     p_fuel_cool_in_Pa = something(p_fuel_cool_in_Pa,
                                   max(p_c_Pa * (1 + dp_frac_fuel_inj) + dp_regen_max_Pa, 9.0e6))
     p_ox_cool_in_Pa   = something(p_ox_cool_in_Pa,
                                   max(p_c_Pa * (1 + dp_frac_ox) + dp_regen_max_Pa, 9.0e6))
+    (isfinite(hot_gas_factor) && hot_gas_factor > 0) ||
+        error("AerospikeSpec: hot_gas_factor must be finite and > 0")
     n_channels >= 8 || error("AerospikeSpec: n_channels must be ≥ 8")
     n_lower_channels >= 8 || error("AerospikeSpec: n_lower_channels must be ≥ 8")
     n_cowl_channels >= 8 || error("AerospikeSpec: n_cowl_channels must be ≥ 8")
@@ -227,7 +237,8 @@ function AerospikeSpec(;
         Float64(sleeve_t_mm), Float64(gap_min_mm), Float64(recess_mm),
         Int(n_bolts), Float64(r_bolt_mm),
         Float64(T_ox_in_K), Float64(p_fuel_cool_in_Pa), Float64(p_ox_cool_in_Pa),
-        Float64(Q_ox_feed_W), Float64(Q_ox_torus_W), Float64(roughness_um))
+        Float64(Q_ox_feed_W), Float64(Q_ox_torus_W), Float64(roughness_um),
+        Float64(hot_gas_factor))
 end
 
 """
@@ -319,11 +330,15 @@ struct AerospikeSizing
     cooling_smooth    :: NamedTuple
 end
 
+_hot_gas_note(p::AerospikeSpec) =
+    "  SENSITIVITY : Bartz h_g × $(p.hot_gas_factor), not a nominal sizing"
+
 function Base.show(io::IO, a::AerospikeSizing)
     p = a.spec
     println(io, "AerospikeSizing — Monolithic $(round(p.thrust_N/1e3,digits=1)) kN Methalox Toroidal Aerospike (feasible_rough=$(a.feasible))")
     @printf(io, "  Propulsion : Pc=%.1f bar  O/F=%.2f  ε=%.1f  Me=%.2f (ν=%.1f°)  Isp_vac=%.1f s  Isp_SL=%.1f s  ṁ=%.2f kg/s\n",
             p.p_c_Pa/1e5, p.OF_ratio, p.expansion_ratio, a.M_exit, a.ν_exit_deg, a.Isp_s, a.Isp_sl_s, a.m_dot_tot_kg_s)
+    p.hot_gas_factor == 1.0 || println(io, _hot_gas_note(p))
     @printf(io, "  Spike      : R_e=%.1f mm  r_t=%.1f mm (gap=%.2f mm)  trunc=%.0f%% → z_tip=%.1f mm (r_base=%.1f mm)\n",
             a.R_e_mm, a.r_throat_in_mm, a.throat_gap_mm, 100*p.trunc_frac, a.z_tip_mm, a.r_base_mm)
     @printf(io, "  Envelope   : Ø_flange=%.1f mm  H_total=%.1f mm (z∈[%.1f, %.1f])  t_hot=%.2f/%.2f mm  R_fillet=%.1f mm\n",
@@ -719,7 +734,8 @@ function size_aerospike_engine(spec::AerospikeSpec; verbose::Bool = true)
 
     # Both loops must finish single-phase, under the wall limit and the ΔP budget, and
     # still feed their injector (outlet ≥ p_c + injector ΔP) with single-phase trim expansion.
-    feasible = fuel_c.status === :ok && ox_c.status === :ok &&
+    # A reduced hot-gas film is a sensitivity case: it can never validate a sizing.
+    feasible = spec.hot_gas_factor >= 1.0 && fuel_c.status === :ok && ox_c.status === :ok &&
                (T_wall <= spec.T_wall_max_K) && (T_wall_cowl <= spec.T_wall_max_K) &&
                (dp_reg <= spec.dp_regen_max_Pa) && (dp_lox_reg <= spec.dp_regen_max_Pa) &&
                ox_in.single_phase && fuel_in.single_phase &&
