@@ -11,7 +11,12 @@
   # env.GREET = "devenv";
 
   # https://devenv.sh/packages/
-  packages = [ pkgs.meshlab ];
+  packages = [
+    pkgs.meshlab
+    pkgs.calculix-ccx
+    pkgs.gmsh
+    pkgs.time
+  ];
 
   # https://devenv.sh/languages/
   languages.julia.enable = !pkgs.stdenv.isDarwin;
