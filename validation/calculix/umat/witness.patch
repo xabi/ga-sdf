@@ -1,0 +1,26 @@
+--- a/ccx_2.23/src/umat.f
++++ b/ccx_2.23/src/umat.f
+@@ -50,6 +50,23 @@
+ c      write(*,*) 'stran ',(stran(i),i=1,6)
+ c      write(*,*) 'dstran ',(dstran(i),i=1,6)
+ c      write(*,*) 'drot ',((drot(i,j),i=1,3),j=1,3)
++!     Named witness uses the upstream elastic kernel below. CCX
++!     interpolates the user constants before calling this routine.
++      if(cmname.eq.'WITNESS') then
++         if(nstatv.lt.5.or.nprops.lt.3) then
++            write(*,*) '*ERROR: WITNESS needs 5 SDVs, 3 constants'
++            call exit(1)
++         endif
++         statev(1)=statev(1)+dtime
++         statev(2)=statev(2)+1.d0
++         statev(3)=stran(1)+dstran(1)
++         statev(4)=stran(4)+dstran(4)
++!        A rejected trial leaves a marker only if rollback fails.
++         if(props(3).gt.0.d0.and.dtime.gt.props(3)+1.d-10) then
++            statev(5)=statev(5)+12345.d0
++            pnewdt=0.5d0
++         endif
++      endif
+       e=props(1)
+       un=props(2)
+       al=un*e/((1.d0+un)*(1.d0-2.d0*un))
