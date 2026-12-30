@@ -139,12 +139,45 @@ modèle de pointe recalculé pour chaque tracé, devant la nervure. Cinq allumag
 - **Cuivre adouci (AS)** : l’aller-retour maximal ne baisse que de 1 et 3 %. C’est l’ordre de
   l’écart entre deux maillages en élastique (1 à 3 %) : pas de différence démontrée.
 - L’intérêt des tracés est donc de garder le cuivre plus froid, donc durci plus longtemps, et
-  non de mieux tenir une fois adouci. Ce délai n’est pas calculé.
+  non de mieux tenir une fois adouci. Le délai est estimé ci-dessous.
 - En AS, l’aller-retour baisse encore à chaque cycle : cinq allumages ne donnent pas l’état stable.
 - Un seul maillage pour les cycles. Pression des gaz négligée. Ni fluage, ni durée de vie.
   Les cycles plans plus haut donnaient un aller-retour en PH : bridage uniforme et film multiplié.
 
 Tableau : [sector_cycles.csv](throat_loop/sector_cycles.csv).
+
+## Durée avant adoucissement : ordre de grandeur
+
+Une durée mesurée à `T₀` est transposée à la température du col par
+`t(T) = t₀ · exp[Q/R · (1/T − 1/T₀)]`. `Q` suit la diffusion du chrome, qui fait grossir les
+précipités : 192 kJ/mol (1,99 eV, 366–556 °C, citée par
+[Hughes et al. 2022](https://pure-oai.bham.ac.uk/ws/portalfiles/portal/215681972/HughesJ2022Full-stage.pdf))
+et 201 kJ/mol (48 kcal/mol, grossissement mesuré par Rezek, cité par le
+[NIST](https://srd.nist.gov/jpcrdreprint/1.555516.pdf), p. 198).
+
+Durée **cumulée à chaud**. Première température : modèle 3D des efforts. Seconde : carte
+corrigée à 0,18 mm. `Q` = 192 à 201 kJ/mol :
+
+| Point de départ | Actuel, 797–806 K | Paroi 1,0, 734–744 K | Paroi 0,89, 711–722 K |
+|---|---:|---:|---:|
+| Corroyé : −11 % de dureté, 24 h à 753 K (Hughes) | 3 à 4 h | 35 à 55 h | 90 à 160 h |
+| Imprimé : −11 % de dureté, 1,5 h après le pic à 773 K (Wegener) | 0,4 à 0,6 h | 5 à 8 h | 12 à 23 h |
+| Imprimé : −17 % de limite élastique, 5 h après le pic à 823 K (Candela) | 9 à 13 h | 100 à 180 h | 250 à 510 h |
+| Corroyé : −31 % de limite élastique, 1 h à 873 K (Risø) | 9 à 14 h | 100 à 190 h | 250 à 550 h |
+
+- **La comparaison est plus solide que les durées** : le col actuel s’adoucit 11 à 14 fois plus vite
+  que la paroi 1,0, et 28 à 39 fois plus vite que la paroi 0,89. Avec `Q` de 145 à 241 kJ/mol,
+  ces rapports vont de 6 à 23 et de 12 à 81.
+- **Vingt kelvins de plus divisent la durée par deux.** L’incertitude sur les films pèse donc
+  plus que le choix de `Q`. En canaux lisses (plus de 1 000 K), aucun tracé ne tient.
+- Une mesure contredit ce tableau : Ma et al. perdent 10 % de résistance en 1 h à 723 K. Elle
+  donnerait 2 à 3 min pour l’actuel et 1 à 2 h pour la paroi 0,89.
+- Taille des précipités : 8,5 nm à 753 K et 8,7 nm après 1 h à 873 K (Risø). Hughes indique
+  24 h dans le texte, mais la figure 2c place ce point vers 96 h. Cela donne `Q` = 145 ou 208 kJ/mol.
+- Hypothèses : lots différents, dureté et limite élastique mesurées à froid, effet des
+  allumages supposé cumulable, aucune accélération par la déformation. L’adoucissement commence
+  au point chaud seulement. Les sources de mesure sont dans
+  [copper_softening.md](../../docs/copper_softening.md).
 
 ## Limites
 
