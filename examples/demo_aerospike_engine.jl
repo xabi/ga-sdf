@@ -4,14 +4,17 @@
 # ============================================================
 #
 #  Usage:
-#      julia -t auto --project=. examples/demo_aerospike_engine.jl
+#      julia -t auto --project=. examples/demo_aerospike_engine.jl [wall_1mm]
+#
+#  `wall_1mm` builds the optional throat channels (validation/calculix/THROAT_LOOP.md).
 
 using GaSdf
 
 function run_aerospike_demo(; resolution::Float32 = 0.35f0,
-                              prefix::String = "aerospike_engine_0p35",
+                              spike_profile = nothing,
+                              prefix::String = "aerospike_engine_0p35" * (spike_profile === nothing ? "" : "_$spike_profile"),
                               decimate_faces::Int = 180_000)
-    spec   = AerospikeSpec()
+    spec   = AerospikeSpec(; spike_profile)
     sizing = size_aerospike_engine(spec; verbose = true)
     model  = build_aerospike_engine(sizing; resolution = resolution, verbose = true)
     verif  = verify_aerospike_engine(model; verbose = true)
@@ -64,5 +67,5 @@ function run_aerospike_demo(; resolution::Float32 = 0.35f0,
 end
 
 if abspath(PROGRAM_FILE) == @__FILE__
-    run_aerospike_demo()
+    run_aerospike_demo(; spike_profile = isempty(ARGS) ? nothing : Symbol(ARGS[1]))
 end

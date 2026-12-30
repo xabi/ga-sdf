@@ -128,6 +128,10 @@ struct AerospikeSpec
 end
 
 _check_spike_profile(::Nothing) = nothing
+function _check_spike_profile(name::Symbol)
+    haskey(_SPIKE_PROFILES, name) || error("AerospikeSpec: unknown spike_profile :$name, expected one of $(keys(_SPIKE_PROFILES))")
+    _check_spike_profile(_SPIKE_PROFILES[name])
+end
 function _check_spike_profile(q)
     v = map(x -> collect(Float64, x), (; q.z_mm, q.t_hot_mm, q.r_ch_mm, q.helix_deg))
     n = length(v.z_mm)

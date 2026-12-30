@@ -30,6 +30,16 @@
                   (q = G._voxel_point(m_fine.grid, w.solid); abs(atan(q[2], q[1])) < 0.6half && -2.0 <= q[3] < 11.0)) / 3
     @test A_hot_p ≈ 170.4 rtol = 0.015
 
+    # Optional 1.0 mm wall shape, kept by name.
+    @test_throws ErrorException AerospikeSpec(spike_profile=:unknown)
+    w = size_aerospike_engine(AerospikeSpec(spike_profile=:wall_1mm); verbose=false)
+    @test w.feasible
+    @test minimum(w.spec.spike_profile.t_hot_mm) >= 1.0
+    @test w.dp_regen_Pa ≈ 2.51e6 rtol = 0.01
+    mw = throat_sector_map(w; dx_mm=0.25)
+    @test mw.converged
+    @test mw.T_max_K ≈ 745 atol = 3
+
     s = solve_throat_cooling(; T_target_K=760, iterations=4, verbose=false)
     @test s.sizing.feasible
     @test s.map.T_max_K < m.T_max_K - 30

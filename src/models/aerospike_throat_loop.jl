@@ -23,6 +23,26 @@ Base.@kwdef struct ThroatLimits
     dp_weight_MPa::Float64 = 0.15 # loss over 10 mm of wall that costs as much as one full metal margin
 end
 
+# Shapes found by `solve_throat_cooling` and kept as named options of the engine, chosen with
+# `AerospikeSpec(spike_profile=:wall_1mm)`. The default engine uses none of them.
+# :wall_1mm keeps the 1.0 mm wall and narrows the channels (1.30 -> 1.08 mm bore) and the ribs
+# at the throat. See validation/calculix/THROAT_LOOP.md.
+const _SPIKE_PROFILES = (;
+    wall_1mm=(;
+        z_mm=collect(-4.0:1.0:26.0),
+        t_hot_mm=[1.1216, 1.1002, 1.0803, 1.0616, 1.0447, 1.0301, 1.0181, 1.0091, 1.0034, 1.0011,
+                  1.0024, 1.0071, 1.0152, 1.0263, 1.0402, 1.0565, 1.0746, 1.0942, 1.1146, 1.1356,
+                  1.1564, 1.1778, 1.1982, 1.2173, 1.2351, 1.2512, 1.2658, 1.2794, 1.2917, 1.3026,
+                  1.3119],
+        r_ch_mm=[0.6783, 0.6724, 0.6661, 0.6611, 0.6582, 0.654, 0.6479, 0.6194, 0.5593, 0.5396,
+                 0.5818, 0.6321, 0.6514, 0.6556, 0.6587, 0.6624, 0.6667, 0.6716, 0.6768, 0.6824,
+                 0.6883, 0.6935, 0.6977, 0.703, 0.7093, 0.716, 0.723, 0.7288, 0.7357, 0.7433,
+                 0.7494],
+        helix_deg=[58.7585, 61.2586, 63.6156, 65.8079, 67.773, 69.5022, 71.0468, 73.3048, 76.3496, 77.5656,
+                   76.3451, 73.6118, 71.5391, 70.0424, 68.4007, 66.5095, 64.3798, 62.14, 59.7565, 57.3371,
+                   54.8705, 52.4407, 49.9194, 47.5795, 45.4797, 43.5509, 41.8266, 40.3531, 38.9173, 37.5945,
+                   36.4576]))
+
 """Centreline of the first upper channel: r, z, angle and radius (mm, rad)."""
 function _upper_channel_path(a, z_samps)
     p = a.spec
