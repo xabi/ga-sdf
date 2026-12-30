@@ -39,19 +39,33 @@ end
     g.z_throat_in_mm + 0.35 * spec.r_spike_throat_fillet_mm
 end
 
+# Tabulated shape of the upper channels near the throat, nothing outside its range.
+@inline function _spike_profile_at(spec, name::Symbol, z::Real)
+    q = spec.spike_profile
+    q === nothing && return nothing
+    first(q.z_mm) <= z <= last(q.z_mm) || return nothing
+    _lin(q.z_mm, getfield(q, name), Float64(z))
+end
+
 @inline function _aerospike_spike_t_hot(g, spec, z::Real)
+    local_mm = _spike_profile_at(spec, :t_hot_mm, z)
+    local_mm === nothing || return local_mm
     z_mid = _aerospike_spike_throat_mid_z(g, spec)
     w = exp(-((Float64(z) - z_mid) / 14.0)^2)
     spec.t_hot_mm - (spec.t_hot_mm - spec.t_hot_throat_mm) * w
 end
 
 @inline function _aerospike_spike_ch_r(g, spec, z::Real)
+    local_mm = _spike_profile_at(spec, :r_ch_mm, z)
+    local_mm === nothing || return local_mm
     z_mid = _aerospike_spike_throat_mid_z(g, spec)
     w = 1.0 - exp(-((z - z_mid) / 20.0)^2)
     spec.r_ch_throat_mm + (spec.r_ch_base_mm - spec.r_ch_throat_mm) * w
 end
 
 @inline function _aerospike_spike_helix_deg(g, spec, z::Real)
+    local_deg = _spike_profile_at(spec, :helix_deg, z)
+    local_deg === nothing || return local_deg
     z_mid = _aerospike_spike_throat_mid_z(g, spec)
     w = exp(-((z - z_mid) / 14.0)^2)
     spec.spike_helix_chamber_deg + (spec.spike_helix_throat_deg - spec.spike_helix_chamber_deg) * w

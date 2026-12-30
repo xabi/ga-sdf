@@ -27,8 +27,8 @@ struct PlaneStrains
     end
 end
 
-function throat(a;n=8,nr=7,hot_scale=1.0)
-    c = station(a,3.875)
+function throat(a;n=8,nr=7,hot_scale=1.0,z_mm=3.875)
+    c = station(a,z_mm)
     mesh = slice_mesh(c;n,nr)
     T = heat(c,mesh;hot_scale)
     nodes = mesh.nodes_mm

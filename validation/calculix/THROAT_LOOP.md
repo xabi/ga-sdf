@@ -1,0 +1,119 @@
+# Forme des canaux du col déduite de la carte de température
+
+`solve_throat_cooling` (`src/models/aerospike_throat_loop.jl`) part de la carte 3D du
+col et en déduit, station par station, l’épaisseur de paroi, le rayon des canaux CH₄ et la
+largeur de métal entre deux canaux. La géométrie globale ne change pas, et le moteur
+par défaut non plus : le tracé vit dans le champ facultatif `AerospikeSpec(spike_profile=...)`,
+lu par la marche 1D, la carte 3D et la géométrie.
+
+## La boucle
+
+1. `throat_sector_map` calcule la conduction 3D sur une tranche de 5 canaux
+   (4 s à 0,4 mm). Elle retrouve l’arête de la carte complète : 831,1 contre 830,8 K. La
+   marche 1D ne donne que 653 K au même endroit : elle ne peut pas servir de retour.
+2. L’écart entre la carte et la cible corrige la température demandée au modèle 2D de nervure.
+3. À chaque station, `_throat_shape` retient la forme la moins coûteuse en pression et en
+   métal qui atteint cette température.
+4. Le moteur est redimensionné : pertes, débit entre les deux branches et réchauffement
+   suivent. Puis retour en 1.
+
+La boucle oscille de ±10 K autour de la cible. Le meilleur passage admissible est gardé.
+Hors du point chaud, la forme reste nominale.
+
+## Effet de chaque levier
+
+Carte à 0,25 mm. « Long » : 14 mm et plus. « Court » : quelques millimètres.
+
+| Forme au col | Pic | ΔP CH₄ | CH₄ vers la branche basse |
+|---|---:|---:|---:|
+| Actuelle | 835 K | 2,27 MPa | 29,5 % |
+| Paroi 0,7 mm | 804 K | 2,28 MPa | 29,6 % |
+| Nervure 0,8 mm | 794 K | 2,52 MPa | 32,3 % |
+| Rayon 0,5 mm, long | **851 K** | 4,02 MPa (refusé) | 49,9 % |
+| Paroi 0,7 et nervure 0,8 | 764 K | 2,54 MPa | 32,5 % |
+| Idem, avec rayon 0,55 mm court | 726 K | 2,89 MPa | 36,4 % |
+
+**Un resserrement long réchauffe le col** : la branche haute devient plus résistante et
+le CH₄ passe par le bas. Il doit rester court.
+
+## Deux tracés
+
+| | Actuel | [Paroi 1,0](throat_loop/wall_1.0.csv) | [Paroi 0,89](throat_loop/wall_0.9.csv) |
+|---|---:|---:|---:|
+| Limites imposées (paroi, cible) | – | 1,0 mm, 750 K | 0,8 mm, 730 K |
+| Paroi, rayon mini | 1,00 / 0,65 mm | 1,00 / 0,54 mm | 0,89 / 0,52 mm |
+| Pic de l’arête à 0,18 mm | 843 K | 764 K | 741 K |
+| ΔP CH₄ (limite 3,5 MPa) | 2,27 MPa | 2,51 MPa | 2,64 MPa |
+| Canaux lisses, 0,25 mm | 1 185 K | 1 082 K | 1 049 K |
+| Carte complète à 0,4 mm : pic du noyau haut | 831 K | 773 K | 751 K |
+
+La carte complète donne 12 K de plus que le centre de la tranche locale au bord de son
+secteur, où la coupe adiabatique traverse les canaux. La géométrie construite à 0,4 mm passe
+tous les contrôles (canaux ouverts, étanchéité, poudre). La lèvre reste à 893 K et la
+face d’injection monte de 810 à 816–820 K.
+
+## Tenue du cuivre : gain non démontré
+
+Mêmes cycles que [COPPER_THROAT.md](COPPER_THROAT.md), devant la nervure à 30°. Le film chaud
+est multiplié (×1,23 à ×1,57) pour amener la tranche plane au pic 3D. L’arête actuelle à
+843 K sort des données (823 K) : elle est calculée à 820 K, donc en sa faveur.
+
+Le bridage vient du reste de la pointe. Recalculé pour chaque tracé, il chute :
+
+| Bridage | Actuel | Paroi 1,0 | Paroi 0,89 |
+|---|---:|---:|---:|
+| Circonférence | −0,127 % | −0,045 % | −0,026 % |
+| Méridienne | −0,010 % | −0,035 % | −0,039 % |
+
+Le sens est logique : la paroi refroidie se dilate moins, le cœur bouge peu. Mais la bande
+refroidie ne couvre que deux blocs de 2 mm. Un témoin applique donc le bridage du moteur
+actuel aux trois tracés. Aller-retour au cycle 30, en % par cycle :
+
+| 1 344 C3D10 | Actuel, 820 K | Paroi 1,0 | Paroi 0,89 |
+|---|---:|---:|---:|
+| PH, bridage recalculé, z = 3,9 mm | 0,072 | 0,041 | 0,018 |
+| PH, bridage actuel, z = 3,9 mm | 0,072 | 0,068 | 0,052 |
+| PH, bridage actuel, z = 5,05 mm | 0,054 | **0,084** | 0,057 |
+| AS, bridage recalculé, z = 3,9 mm | 0,467 | 0,432 | 0,397 |
+| AS, bridage actuel, z = 3,9 mm | 0,467 | 0,487 | 0,464 |
+| AS, bridage actuel, z = 5,05 mm | 0,430 | **0,518** | 0,475 |
+
+- **L’essentiel du gain vient de la baisse du bridage**, pas du refroidissement seul. À
+  bridage égal, là où les canaux sont le plus étroits (z = 5,05 mm), les tracés ne font pas
+  mieux que le moteur actuel, et la paroi de 1,0 mm fait moins bien.
+- La cause est l’écart de température dans la paroi : le dos refroidit plus que la peau.
+- Le témoin est plutôt sévère. Il ignore la baisse du bridage, le film multiplié gonfle le
+  gradient, et le moteur actuel est favorisé de 23 K. La réalité est entre les deux
+  lignes, sans que ce calcul dise où.
+- La dérive reste de 0,002 à 0,003 % en PH et de 0,018 à 0,025 % en AS. En PH, l’aller-retour
+  croît encore au cycle 30 partout.
+- Sur 5 376 C3D10, au cycle 10 et avec le bridage recalculé, l’aller-retour PH monte de 11 %
+  (paroi 1,0) et 22 % (paroi 0,89) ; AS, de 2 %.
+
+Acquis : l’arête descend sous la limite des données, ce qui retarde l’adoucissement du
+cuivre. Pour trancher la fatigue, il faut une mécanique 3D du secteur sur le champ de
+`throat_sector_map`, sans film multiplié ni bridage rapporté.
+
+Tableaux : [bridage recalculé](throat_loop/cycles.csv), [bridage actuel](throat_loop/fixed_restraint.csv).
+
+## Limites
+
+- Paroi 0,7 mm, rayon 0,5 mm et nervure 0,8 mm sont des bornes choisies, pas des
+  capacités démontrées. Un atelier annonce pour le cuivre 1 mm de paroi et 2 mm de canal au
+  minimum ([DTI](https://dti.dk/_/media/93327%5F2025%5FPulvertyper%20%2D%20kobber%5FEN.pdf)).
+  Le moteur actuel (canaux de 1,3 mm) est déjà en dessous. Un essai d’impression est nécessaire.
+- Un canal bouché ou un débit inégal entre canaux n’est pas étudié. Le risque croît quand le rayon baisse.
+- Films de Bartz et de canaux rugueux, non mesurés. Lisse, l’arête dépasse 1 000 K.
+- Le film chaud des cycles est un équivalent plan. Ni fluage, ni cuivre imprimé, ni durée de vie.
+- Le bridage est calculé avec le film ×1, la tranche avec le film multiplié : leurs températures
+  moyennes diffèrent. À 0,4 mm, canaux et nervures ne font que 1,3 à 2,2 voxels.
+- Le bridage du moteur actuel recalculé vaut −0,127 % en circonférence, contre −0,151 % dans
+  `throat_restraint.csv`. Ce fichier date d’avant la correction du tore de séparation (`2d66aec`),
+  cause probable mais non vérifiée. Les cycles des étapes 9 et 724/788 K sont à relire avec cela.
+
+## Reproduction
+
+```sh
+CCX=.../ccx-copper-af CCX_STOCK=.../ccx julia -t 4 --project=. validation/calculix/throat_loop.jl
+CCX=.../ccx-copper-af julia -t 4 --project=. validation/calculix/throat_loop.jl control
+```

@@ -124,6 +124,18 @@ struct AerospikeSpec
     Q_ox_torus_W       :: Float64     # heat taken by the LOX in the lip torus (from the 3D map)
     roughness_um       :: Float64     # channel sand-grain roughness (LPBF) [µm]
     hot_gas_factor     :: Float64     # multiplier on the Bartz h_g (1 = nominal; anything else is a sensitivity case)
+    spike_profile      :: Union{Nothing,NamedTuple} # local upper-channel shape (z_mm, t_hot_mm, r_ch_mm, helix_deg)
+end
+
+_check_spike_profile(::Nothing) = nothing
+function _check_spike_profile(q)
+    v = map(x -> collect(Float64, x), (; q.z_mm, q.t_hot_mm, q.r_ch_mm, q.helix_deg))
+    n = length(v.z_mm)
+    n >= 2 && all(x -> length(x) == n && all(isfinite, x), v) && issorted(v.z_mm; lt=<=) ||
+        error("AerospikeSpec: spike_profile needs increasing z_mm and columns of equal length")
+    all(>(0), v.t_hot_mm) && all(>(0), v.r_ch_mm) && all(x -> 0 <= x < 80, v.helix_deg) ||
+        error("AerospikeSpec: spike_profile values out of range")
+    v
 end
 
 function AerospikeSpec(;
@@ -195,7 +207,8 @@ function AerospikeSpec(;
         Q_ox_feed_W               = 80e3,
         Q_ox_torus_W              = 65e3,
         roughness_um              = 15.0,
-        hot_gas_factor            = 1.0)
+        hot_gas_factor            = 1.0,
+        spike_profile             = nothing)
     p_fuel_cool_in_Pa = something(p_fuel_cool_in_Pa,
                                   max(p_c_Pa * (1 + dp_frac_fuel_inj) + dp_regen_max_Pa, 9.0e6))
     p_ox_cool_in_Pa   = something(p_ox_cool_in_Pa,
@@ -238,7 +251,7 @@ function AerospikeSpec(;
         Int(n_bolts), Float64(r_bolt_mm),
         Float64(T_ox_in_K), Float64(p_fuel_cool_in_Pa), Float64(p_ox_cool_in_Pa),
         Float64(Q_ox_feed_W), Float64(Q_ox_torus_W), Float64(roughness_um),
-        Float64(hot_gas_factor))
+        Float64(hot_gas_factor), _check_spike_profile(spike_profile))
 end
 
 """

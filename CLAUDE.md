@@ -23,6 +23,17 @@ Agents evaluate code in the persistent Julia session exposed by Kaimon (`http://
 
 An interactive Julia REPL started in this project connects on its own (`~/.julia/config/startup.jl`). Dashboard: `kaimon`.
 
+**Which tests to run.** While working, run only the tests touched by the change. Run the full suite (about 24 min) from time to time, and always before a merge: the selection matches names in the source and can miss calls built from strings.
+
+```bash
+julia scripts/test_impacted.jl          # run the test files whose code changed since they last passed
+julia scripts/test_impacted.jl --list   # show them and why, run nothing
+julia scripts/test_impacted.jl --all    # full suite, records what passed
+julia scripts/test_impacted.jl --watch --notify t42   # rerun on edits, message that herdr terminal on failure only
+```
+
+State is kept per worktree in `tmp/test_state.toml` (ignored by git): a new worktree starts with every file to run. After a green `Pkg.test()`, `--accept` records the current code as passing; never use it to silence a failure.
+
 The shell commands below remain the fallback when Kaimon is stopped, and the way to run the full suite or a demo outside the session:
 
 ```bash

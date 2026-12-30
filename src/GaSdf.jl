@@ -56,6 +56,7 @@ include("calculix_cycles.jl")
 include(joinpath("models", "aerospike_thermal_3d.jl"))
 include("design_loop.jl")
 include(joinpath("models", "aerospike_design_loop.jl"))
+include(joinpath("models", "aerospike_throat_loop.jl"))
 include("calculix_feedback.jl")
 
 # ── Exports ───────────────────────────────────────────────────
@@ -157,6 +158,7 @@ export analyze_overhang, find_best_build_orientation, check_build_volume, export
 # Steady 3D conduction on solid voxels
 export WallLaw, WallTemperature, solve_solid_conduction, conduction_hotspots
 export aerospike_temperature_map, export_aerospike_temperature
+export ThroatLimits, throat_sector_map, solve_throat_cooling
 
 # Physics constants & fluid properties
 export R_univ, g0, σ_SB

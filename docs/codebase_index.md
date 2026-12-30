@@ -94,6 +94,7 @@ Noyau léger 100 % CPU multithread (~2–3 s au chargement, sans dépendances lo
 - [UMAT élastique témoin](../validation/calculix/umat/README.md) pour CCX 2.23, construction Nix et tests de reprise.
 - [Loi cyclique du CuCrZr](../validation/calculix/copper_af/README.md) (Armstrong-Frederick et écrouissage isotrope, PH et AS, 20 à 550 °C) en UMAT pour CCX 2.23, validée sur éprouvettes.
 - [Col avec les lois cycliques PH et AS](../validation/calculix/COPPER_THROAT.md) — `validation/calculix/copper_throat.jl` convertit un deck GaSdf pour l’UMAT cuivre et sépare dérive (rochet) et aller-retour (plasticité alternée).
+- [Forme des canaux du col déduite de la carte](../validation/calculix/THROAT_LOOP.md) — `solve_throat_cooling(spec; T_target_K, limits=ThroatLimits())` (`src/models/aerospike_throat_loop.jl`) règle paroi, rayon et nervure des canaux CH₄ hauts à partir de `throat_sector_map(a; dx_mm)`, carte 3D locale du col en 4 s. Résultat dans `AerospikeSpec(spike_profile=(; z_mm, t_hot_mm, r_ch_mm, helix_deg))`. `ThroatLoop` calcule les cycles cuivre d’un tracé.
 - [Comparaison Gmsh et CalculiX sur le quart de tube](../validation/calculix/GMSH.md) — `validation/calculix/compare_meshes.jl` compare C3D8, C3D4, C3D10 courbes et C3D10 à faces planes. Le lecteur MSH 2.2 traite les deux groupes physiques de `quarter.geo`.
 
 ---
