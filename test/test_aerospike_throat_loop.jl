@@ -15,13 +15,22 @@
     @test b.dp_regen_Pa ≈ a.dp_regen_Pa rtol = 1e-3
     @test G._aerospike_spike_ch_r(b, b.spec, 60.0) == G._aerospike_spike_ch_r(a, p, 60.0)
 
-    # The fast map finds the ridge of the full 3D map (831 K at 0.4 mm).
+    # Continuous segment SDF + :skin film: converges downward as dx shrinks,
+    # and heated area over z ∈ [-2, 11) matches the exact revolved skin within ~1%.
     m = throat_sector_map(a; dx_mm=0.4)
     @test m.converged
-    @test m.T_max_K ≈ 831 atol = 5
+    @test m.T_max_K ≈ 812 atol = 5
     @test 3 < m.z_mm[argmax(m.T_K)] < 6
+    m_ch = throat_sector_map(a; dx_mm=0.4, film_at=:channel)
+    @test m_ch.T_max_K > m.T_max_K + 5
+    m_fine = throat_sector_map(a; dx_mm=0.25)
+    @test m_fine.converged && m_fine.T_max_K < m.T_max_K
+    half = 5 * (2π / p.n_channels) / 2
+    A_hot_p = sum(w.area_mm2 for w in m_fine.result.walls if w.law <= 300 &&
+                  (q = G._voxel_point(m_fine.grid, w.solid); abs(atan(q[2], q[1])) < 0.6half && -2.0 <= q[3] < 11.0)) / 3
+    @test A_hot_p ≈ 170.4 rtol = 0.015
 
-    s = solve_throat_cooling(; T_target_K=780, iterations=4, verbose=false)
+    s = solve_throat_cooling(; T_target_K=760, iterations=4, verbose=false)
     @test s.sizing.feasible
     @test s.map.T_max_K < m.T_max_K - 30
     r = s.sizing.spec.spike_profile

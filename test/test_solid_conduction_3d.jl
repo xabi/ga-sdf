@@ -111,4 +111,101 @@ using Test, GaSdf, LinearAlgebra
         @test r.converged && r.energy_error < 1e-6
         @test conduction_hotspots(r, g; limit_K=900).over_mm2 ≈ 32
     end
+
+    @testset "Exact analytical solutions: tilted slabs, R=4 mm cylinder and sphere" begin
+        k = 320.0
+        h_hot, T_hot = 1e4, 3500.0
+        h_cold, T_cold = 5e4, 250.0
+        laws = [WallLaw(h_hot, T_hot), WallLaw(h_cold, T_cold)]
+
+        # 1. Tilted 2D and 3D slabs: exact linear T(n·x) at any angle.
+        # Use k = 20 W/(m·K) so the lateral decay length sqrt(k*L/(h_hot+h_cold)) ≈ 0.8 mm
+        # keeps the adiabatic side cuts > 5 decay lengths away from the centre.
+        k_slab = 20.0
+        L_mm = 2.0
+        q_slab = (T_hot - T_cold) / (1/h_hot + 1e-3L_mm/k_slab + 1/h_cold)
+        Th_slab = T_hot - q_slab / h_hot
+        Tc_slab = T_cold + q_slab / h_cold
+        dx = 0.25
+        for n_raw in ((2.0, 1.0, 0.0), (1.0, 1.0, 1.0))
+            n = Vec3(n_raw...) ./ hypot(n_raw...)
+            t1 = abs(n[3]) < 0.9 ? normalize(cross(n, Vec3(0.0, 0.0, 1.0))) : Vec3(1.0, 0.0, 0.0)
+            t2 = cross(n, t1)
+            box = 6.5
+            ax = Float32.(-box:dx:box)
+            g = SparseGrid((length(ax), length(ax), length(ax)), ax, ax, ax; bg_value=Float32(3dx))
+            for kz in eachindex(ax), j in eachindex(ax), i in eachindex(ax)
+                p = Vec3(Float64(ax[i]), Float64(ax[j]), Float64(ax[kz]))
+                s = dot(p, n)
+                d = max(-s, s - L_mm)
+                (abs(d) < 3dx || d < 0) && (g[i, j, kz] = Float32(d))
+            end
+            reg(p) = abs(dot(Vec3(Float64.(Tuple(p))...), t1)) <= 4.5 &&
+                     abs(dot(Vec3(Float64.(Tuple(p))...), t2)) <= 4.5
+            law_at(p, I) = dot(Vec3(Float64.(Tuple(p))...), n) > 0.5L_mm ? 1 : 2
+            r = solve_solid_conduction(g, laws, law_at; k_W_mK=k_slab, region=reg, T_tol_K=0.05)
+            @test r.converged && r.energy_error < 1e-4
+            hot_w = [w for w in r.walls if w.law == 1 &&
+                     abs(dot(Vec3(Float64.(Tuple(GaSdf._voxel_point(g, w.solid)))...), t1)) < 0.6 &&
+                     abs(dot(Vec3(Float64.(Tuple(GaSdf._voxel_point(g, w.solid)))...), t2)) < 0.6]
+            cold_w = [w for w in r.walls if w.law == 2 &&
+                      abs(dot(Vec3(Float64.(Tuple(GaSdf._voxel_point(g, w.solid)))...), t1)) < 0.6 &&
+                      abs(dot(Vec3(Float64.(Tuple(GaSdf._voxel_point(g, w.solid)))...), t2)) < 0.6]
+            @test !isempty(hot_w) && !isempty(cold_w)
+            @test maximum(w -> abs(w.T_K - Th_slab), hot_w) < 2.0
+            @test maximum(w -> abs(w.T_K - Tc_slab), cold_w) < 2.0
+        end
+
+        # 2. Hollow cylinder (ri=3, ro=4 mm — throat fillet curvature): exact ln(ro/ri) solution.
+        ri, ro = 3.0, 4.0
+        Qp_cyl = 2π * (T_hot - T_cold) / (1/(h_hot*1e-3ro) + log(ro/ri)/k + 1/(h_cold*1e-3ri))
+        To_cyl = T_hot - Qp_cyl / (2π * h_hot * 1e-3ro)
+        Ti_cyl = T_cold + Qp_cyl / (2π * h_cold * 1e-3ri)
+        for dx_c in (0.25, 0.18)
+            Rbox = ro + 3dx_c
+            ax = range(Float32(-Rbox); step=Float32(dx_c), length=ceil(Int, 2Rbox/dx_c) + 1)
+            zs = range(0f0; step=Float32(dx_c), length=3)
+            g = SparseGrid((length(ax), length(ax), 3), ax, ax, zs; bg_value=Float32(3dx_c))
+            for j in eachindex(ax), i in eachindex(ax)
+                rad = hypot(Float64(ax[i]), Float64(ax[j]))
+                d = Float32(max(rad - ro, ri - rad))
+                for kz in 1:3; g[i, j, kz] = d; end
+            end
+            r = solve_solid_conduction(g, laws, (p, I) -> hypot(p[1], p[2]) > 0.5(ri + ro) ? 1 : 2;
+                                       k_W_mK=k, region=p -> abs(Float64(p[3]) - dx_c) < 0.4dx_c, T_tol_K=0.05)
+            @test r.converged && r.energy_error < 1e-4
+            out_w = [w for w in r.walls if w.law == 1]
+            in_w = [w for w in r.walls if w.law == 2]
+            Ao = sum(w.area_mm2 for w in out_w); Ai = sum(w.area_mm2 for w in in_w)
+            To_m = sum(w.T_K * w.area_mm2 for w in out_w) / Ao
+            Ti_m = sum(w.T_K * w.area_mm2 for w in in_w) / Ai
+            @test Ao ≈ 2π * ro * dx_c rtol=0.015
+            @test Ai ≈ 2π * ri * dx_c rtol=0.02
+            @test r.heat_in_W / (1e-3dx_c) ≈ Qp_cyl rtol=0.015
+            @test To_m ≈ To_cyl atol=4.0
+            @test Ti_m ≈ Ti_cyl atol=4.0
+        end
+
+        # 3. Hollow sphere (ri=3, ro=4 mm — doubly curved): exact 1/r solution.
+        Q_sph = 4π * (T_hot - T_cold) / (1/(h_hot*(1e-3ro)^2) + (1/(1e-3ri) - 1/(1e-3ro))/k + 1/(h_cold*(1e-3ri)^2))
+        To_sph = T_hot - Q_sph / (4π * h_hot * (1e-3ro)^2)
+        dx_s = 0.25
+        Rbox = ro + 3dx_s
+        ax = range(Float32(-Rbox); step=Float32(dx_s), length=ceil(Int, 2Rbox/dx_s) + 1)
+        g = SparseGrid((length(ax), length(ax), length(ax)), ax, ax, ax; bg_value=Float32(3dx_s))
+        for kz in eachindex(ax), j in eachindex(ax), i in eachindex(ax)
+            rad = hypot(Float64(ax[i]), Float64(ax[j]), Float64(ax[kz]))
+            d = Float32(max(rad - ro, ri - rad))
+            (d < 3dx_s) && (g[i, j, kz] = d)
+        end
+        r = solve_solid_conduction(g, laws, (p, I) -> hypot(p[1], p[2], p[3]) > 0.5(ri + ro) ? 1 : 2;
+                                   k_W_mK=k, T_tol_K=0.05)
+        @test r.converged && r.energy_error < 1e-4
+        out_w = [w for w in r.walls if w.law == 1]
+        Ao = sum(w.area_mm2 for w in out_w)
+        To_m = sum(w.T_K * w.area_mm2 for w in out_w) / Ao
+        @test Ao ≈ 4π * ro^2 rtol=0.01
+        @test r.heat_in_W ≈ Q_sph rtol=0.01
+        @test To_m ≈ To_sph atol=4.0
+    end
 end

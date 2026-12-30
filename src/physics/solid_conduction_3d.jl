@@ -216,7 +216,7 @@ function solve_solid_conduction(g::SparseGrid, laws::Vector{WallLaw}, law_at::F;
             end
             c = abs(sum(grad .* e)) / (hypot(grad...) + 1e-9)
             c > 0 || continue
-            d = clamp(-Float64(g[I...]), 0.05dx, dx)
+            d = clamp(-Float64(g[I...]), 0.0, dx)
             push!(faces, (n=Int32(n), law=Int32(law), open=Int32.(J), d_m=1e-3d, A_m2=c*h_m^2))
         end
     end

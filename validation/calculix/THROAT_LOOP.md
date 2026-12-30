@@ -9,7 +9,7 @@ lu par la marche 1D, la carte 3D et la géométrie.
 ## La boucle
 
 1. `throat_sector_map` calcule la conduction 3D sur une tranche de 5 canaux
-   (4 s à 0,4 mm). Elle retrouve l’arête de la carte complète : 831,1 contre 830,8 K. La
+   (4 s à 0,4 mm). Voir plus bas son écart à la carte complète. La
    marche 1D ne donne que 653 K au même endroit : elle ne peut pas servir de retour.
 2. L’écart entre la carte et la cible corrige la température demandée au modèle 2D de nervure.
 3. À chaque station, `_throat_shape` retient la forme la moins coûteuse en pression et en
@@ -22,7 +22,8 @@ Hors du point chaud, la forme reste nominale.
 
 ## Effet de chaque levier
 
-Carte à 0,25 mm. « Long » : 14 mm et plus. « Court » : quelques millimètres.
+Pics calculés avant la correction de la carte (section suivante) : trop hauts de 9 à 25 K sur
+les trois tracés recalculés, surtout l’actuel. Ils classent les leviers, sans plus. Carte à 0,25 mm. « Long » : 14 mm et plus. « Court » : quelques millimètres.
 
 | Forme au col | Pic | ΔP CH₄ | CH₄ vers la branche basse |
 |---|---:|---:|---:|
@@ -36,18 +37,39 @@ Carte à 0,25 mm. « Long » : 14 mm et plus. « Court » : quelques millimètre
 **Un resserrement long réchauffe le col** : la branche haute devient plus résistante et
 le CH₄ passe par le bas. Il doit rester court.
 
+## Correction de la carte
+
+La première version mesurait la distance à la paroi depuis des points, avec un signe qui
+sautait de ±0,035 mm à la surface. L’aire chauffée était surestimée de 3 % et le pic
+montait quand la grille s’affinait. La distance est maintenant prise à des segments. Le film
+du CH₄ est lu à la station de la peau, comme dans la marche 1D (`film_at=:skin`), et non au `z`
+du canal. Pic en K :
+
+| Grille | Actuel | Paroi 1,0 | Paroi 0,89 |
+|---|---:|---:|---:|
+| Avant, 0,25 / 0,18 mm | 835 / 844 | 756 / 764 | 734 / 740 |
+| Corrigée, 0,25 / 0,18 mm | 809 / 806 | 745 / 744 | 725 / 722 |
+| Éléments finis du même col (`throat_sector.jl`) | 797 | 734 | 711 |
+
+Le gain des tracés passe de 79 et 101 K à **64 et 84 K** (0,25 mm). L’accord affiché avant avec
+la carte complète (831 K à 0,4 mm) était fortuit : elle a un bord adiabatique qui coupe
+les canaux et lit encore le film au `z` du canal. La carte locale corrigée donne 813 K à 0,4 mm.
+
+Les tracés ont été choisis avec l’ancienne carte. Ils restent valables comme formes, mais la boucle
+relancée avec les mêmes cibles en donnerait d’autres.
+
 ## Deux tracés
 
 | | Actuel | [Paroi 1,0](throat_loop/wall_1.0.csv) | [Paroi 0,89](throat_loop/wall_0.9.csv) |
 |---|---:|---:|---:|
 | Limites imposées (paroi, cible) | – | 1,0 mm, 750 K | 0,8 mm, 730 K |
 | Paroi, rayon mini | 1,00 / 0,65 mm | 1,00 / 0,54 mm | 0,89 / 0,52 mm |
-| Pic de l’arête à 0,18 mm | 843 K | 764 K | 741 K |
+| Pic de l’arête à 0,18 mm, carte corrigée | 806 K | 744 K | 722 K |
 | ΔP CH₄ (limite 3,5 MPa) | 2,27 MPa | 2,51 MPa | 2,64 MPa |
-| Canaux lisses, 0,25 mm | 1 185 K | 1 082 K | 1 049 K |
+| Canaux lisses, 0,25 mm, ancienne carte | 1 185 K | 1 082 K | 1 049 K |
 | Carte complète à 0,4 mm : pic du noyau haut | 831 K | 773 K | 751 K |
 
-La carte complète donne 12 K de plus que le centre de la tranche locale au bord de son
+La carte complète donne 12 K de plus que le centre de l’ancienne tranche locale au bord de son
 secteur, où la coupe adiabatique traverse les canaux. La géométrie construite à 0,4 mm passe
 tous les contrôles (canaux ouverts, étanchéité, poudre). La lèvre reste à 893 K et la
 face d’injection monte de 810 à 816–820 K.
@@ -55,8 +77,10 @@ face d’injection monte de 810 à 816–820 K.
 ## Tenue du cuivre : gain non démontré
 
 Mêmes cycles que [COPPER_THROAT.md](COPPER_THROAT.md), devant la nervure à 30°. Le film chaud
-est multiplié (×1,23 à ×1,57) pour amener la tranche plane au pic 3D. L’arête actuelle à
-843 K sort des données (823 K) : elle est calculée à 820 K, donc en sa faveur.
+est multiplié (×1,23 à ×1,57) pour amener la tranche plane au pic 3D de
+l’ancienne carte, à 820 K pour l’arête actuelle (843 K sortait des données, limitées à 823 K).
+Par rapport à la carte corrigée (806, 744 et 722 K), les trois tracés sont donc calculés
+14, 20 et 19 K trop chauds. Le moteur actuel n’est plus nettement favorisé.
 
 Le bridage vient du reste de la pointe. Recalculé pour chaque tracé, il chute :
 
@@ -83,15 +107,15 @@ actuel aux trois tracés. Aller-retour au cycle 30, en % par cycle :
   mieux que le moteur actuel, et la paroi de 1,0 mm fait moins bien.
 - La cause est l’écart de température dans la paroi : le dos refroidit plus que la peau.
 - Le témoin est plutôt sévère. Il ignore la baisse du bridage, le film multiplié gonfle le
-  gradient, et le moteur actuel est favorisé de 23 K. La réalité est entre les deux
+  gradient, et les trois pics sont 14 à 20 K trop hauts. La réalité est entre les deux
   lignes, sans que ce calcul dise où.
 - La dérive reste de 0,002 à 0,003 % en PH et de 0,018 à 0,025 % en AS. En PH, l’aller-retour
   croît encore au cycle 30 partout.
 - Sur 5 376 C3D10, au cycle 10 et avec le bridage recalculé, l’aller-retour PH monte de 11 %
   (paroi 1,0) et 22 % (paroi 0,89) ; AS, de 2 %.
 
-Acquis : l’arête descend sous la limite des données, ce qui retarde l’adoucissement du
-cuivre. Pour trancher la fatigue, il faut une mécanique 3D du secteur sur le champ de
+Acquis : l’arête est plus froide, ce qui retarde l’adoucissement du cuivre. Avec la carte
+corrigée, l’actuelle est déjà sous la limite des données (806 K contre 823 K). Pour trancher la fatigue, il faut une mécanique 3D du secteur sur le champ de
 `throat_sector_map`, sans film multiplié ni bridage rapporté.
 
 Tableaux : [bridage recalculé](throat_loop/cycles.csv), [bridage actuel](throat_loop/fixed_restraint.csv).

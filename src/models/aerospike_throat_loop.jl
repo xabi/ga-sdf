@@ -36,23 +36,50 @@ function _upper_channel_path(a, z_samps)
     (; r=c.r_cs, z=c.z_cs, θ, r_ch=c.r_rs)
 end
 
+# Exact Euclidean distance from (r, z) to the polyline (Rs, zt) and the z-coordinate
+# of the closest point on the skin. Using segments avoids the ±ds/2 jump across wall = 0
+# that point-only distance produces, which otherwise inflates the finite-difference normal
+# and surface area in `solve_solid_conduction` as dx shrinks.
+@inline function _polyline_dist_z(r::Float64, z::Float64, zt, Rs, n_hint::Int, half_win::Int)
+    d2 = Inf
+    best_z = z
+    lo = max(1, n_hint - half_win)
+    hi = min(length(zt) - 1, n_hint + half_win)
+    @inbounds for m in lo:hi
+        r1 = Rs[m]; z1 = zt[m]
+        dr = Rs[m+1] - r1; dz = zt[m+1] - z1
+        t = clamp(((r - r1) * dr + (z - z1) * dz) / (dr * dr + dz * dz), 0.0, 1.0)
+        er = r - (r1 + t * dr)
+        ez = z - (z1 + t * dz)
+        dist2 = er * er + ez * ez
+        if dist2 < d2
+            d2 = dist2
+            best_z = z1 + t * dz
+        end
+    end
+    sqrt(d2), best_z
+end
+
 """
-    throat_sector_map(a; dx_mm=0.25, z_mm=(-10, 26), pitches=5, depth_mm=6.5)
+    throat_sector_map(a; dx_mm=0.25, z_mm=(-10, 26), pitches=5, depth_mm=6.5, film_at=:skin)
 
 3D conduction in the hot wall of the spike throat, on a sector a few channels wide with
 adiabatic cuts and an adiabatic back. Films come from the sizing `a`, as in
-`aerospike_temperature_map`. Returns the conduction result, its grid, and the peak skin
-temperature `T_K` of each `z_mm` slice in the central pitches, away from the cuts.
+`aerospike_temperature_map`; `film_at=:skin` (default) reads the 1D CH₄ profile at the
+nearest skin station (matching the 1D march), while `film_at=:channel` reads it at the
+voxel's own `z`. Returns the conduction result, its grid, and the peak skin temperature
+`T_K` of each `z_mm` slice in the central pitches, away from the cuts.
 """
 function throat_sector_map(a::AerospikeSizing; dx_mm::Real=0.25, z_mm=(-10.0, 26.0),
                            pitches::Int=5, depth_mm::Real=6.5, k_W_mK::Real=a.spec.λ_wall_W_mK,
-                           smooth::Bool=false, bin_mm::Real=1.0)
+                           smooth::Bool=false, bin_mm::Real=1.0, film_at::Symbol=:skin)
+    film_at in (:skin, :channel) || throw(ArgumentError("expected film_at=:skin or :channel"))
     p = a.spec
     pitch = 2π / p.n_channels
     half = pitches * pitch / 2
     z0, z1 = Float64.(z_mm)
     rs(z) = Float64(_aerospike_spike_r(a, z))
-    zt = range(z0 - 2, z1 + 2; length=800)
+    zt = collect(range(z0 - 2, z1 + 2; length=800))
     Rs = rs.(zt)
     slopes = [hypot(1, (rs(z + .05) - rs(z - .05)) / .1) for z in zt]
     r_hi = maximum(Rs)
@@ -72,23 +99,24 @@ function throat_sector_map(a::AerospikeSizing; dx_mm::Real=0.25, z_mm=(-10.0, 26
         add_beam!(lat, q(i), q(i + 1), path.r_ch[i], path.r_ch[i+1]; round_caps=true)
     end
     rasterize_lattice!(g, lat)
-    # Distance to the revolved wall, exact near it.
+    # Continuous signed distance to the revolved wall segments, exact near it.
     solid = SparseGrid(dims, xs, ys, zs; bg_value=Float32(3dx_mm))
+    z_skin = film_at === :skin ? ScalarField(solid; bg_value=NaN) : nothing
     k_of(z) = clamp(searchsortedfirst(zt, z), 2, length(zt))
     for k in 1:dims[3]
         z = Float64(zs[k])
         z0 <= z <= z1 || continue
         n = k_of(z)
+        rz = rs(z)
         for j in 1:dims[2], i in 1:dims[1]
             r = hypot(Float64(xs[i]), Float64(ys[j]))
-            rough = (r - Rs[n]) / slopes[n]
+            rough = (r - rz) / slopes[n]
             -depth_mm - 1 < rough < 3 || continue
-            d = Inf
-            for m in max(1, n - 160):min(length(zt), n + 160)
-                d = min(d, (r - Rs[m])^2 + (z - zt[m])^2)
-            end
-            wall = copysign(sqrt(d), rough)
-            solid[i, j, k] = Float32(max(wall, -wall - depth_mm, -Float64(g[i, j, k])))
+            dist, best_z = _polyline_dist_z(r, z, zt, Rs, n, 160)
+            wall = copysign(dist, r - rz)
+            gv = Float64(g[i, j, k])
+            solid[i, j, k] = Float32(max(wall, -wall - depth_mm, -gv))
+            z_skin !== nothing && gv < 0 && (z_skin[i, j, k] = best_z)
         end
     end
     laws = WallLaw[]
@@ -102,19 +130,27 @@ function throat_sector_map(a::AerospikeSizing; dx_mm::Real=0.25, z_mm=(-10.0, 26
         push!(laws, WallLaw(Float64.(first.(b)), Float64.(getindex.(b, 2))))
     end
     prof = (smooth ? a.cooling_smooth : a.cooling).fuel_up.profile
+    order = sortperm(prof; by=s -> s.z_mm)
+    zp = [Float64(prof[i].z_mm) for i in order]
+    hc0_p = [Float64(prof[i].h_c / prof[i].jh_factor) for i in order]
+    Tc_p = [Float64(prof[i].T_cool_K) for i in order]
+    pc_p = [Float64(prof[i].p_Pa) for i in order]
     for z in zg
-        s = prof[argmin(i -> abs(prof[i].z_mm - z), eachindex(prof))]
-        push!(laws, WallLaw(T -> s.h_c / s.jh_factor *
-                            jackson_hall_factor(:ch4, s.p_Pa, s.T_cool_K, max(T, s.T_cool_K + 0.5)).factor, s.T_cool_K))
+        h0, Tc, pc = _lin(zp, hc0_p, z), _lin(zp, Tc_p, z), _lin(zp, pc_p, z)
+        push!(laws, WallLaw(T -> h0 * jackson_hall_factor(:ch4, pc, Tc, max(T, Tc + 0.5)).factor, Tc))
     end
     n_g = length(zg)
+    idx_z(z) = clamp(round(Int, (z - z0) / (z1 - z0) * (n_g - 1)) + 1, 1, n_g)
     sector(q) = q[1] > 0 && abs(atan(q[2], q[1])) < half && z0 <= q[3] <= z1
     function law_at(q, I)
-        n = clamp(round(Int, (q[3] - z0) / (z1 - z0) * (n_g - 1)) + 1, 1, n_g)
-        g[I...] < 0 && return n_g + n
+        if g[I...] < 0
+            zw = z_skin !== nothing ? z_skin[I...] : NaN
+            return n_g + idx_z(isnan(zw) ? Float64(q[3]) : zw)
+        end
+        z = Float64(q[3])
         r = hypot(Float64(q[1]), Float64(q[2]))
-        m = k_of(Float64(q[3]))
-        r > Rs[m] - 1.0 * slopes[m] ? n : 0
+        m = k_of(z)
+        r > rs(z) - 1.0 * slopes[m] ? idx_z(z) : 0
     end
     result = solve_solid_conduction(solid, laws, law_at; k_W_mK, region=sector)
     edges = z0:bin_mm:z1

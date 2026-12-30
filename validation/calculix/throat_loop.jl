@@ -46,8 +46,8 @@ function film_scale(a, T_K; n=8, nr=7, z_mm=3.875)
     (lo + hi) / 2
 end
 
-# Peak skin temperature of `throat_sector_map` at 0.18 mm. The current engine peaks at
-# 843 K, above the 823 K limit of the copper data: it is run at 820 K, in its favour.
+# Peak skin temperature of `throat_sector_map` at 0.18 mm, before its wall distance was
+# fixed (now 806, 744 and 722 K). The current engine then peaked at 843 K, above the 823 K limit of the copper data: it is run at 820 K, in its favour.
 const DESIGNS = (("nominal_820K", nothing, 820.0), ("wall_1.0", "wall_1.0.csv", 764.0), ("wall_0.9", "wall_0.9.csv", 741.0))
 
 """Cycles of the three shapes. `CCX` runs the copper law; `CCX_STOCK` the elastic spike."""
