@@ -72,7 +72,7 @@
   - [x] [Diagnostic du rappel cinématique sur éprouvette](validation/calculix/COPPER_COUPON.md), avec témoin isotrope et contrôle des inversions.
   - [x] [UMAT élastique témoin](validation/calculix/umat/README.md) relue sur C3D8 et C3D10, avec reprise après rejet.
   - [x] [Loi cyclique PH et AS](validation/calculix/copper_af/README.md) dans l’UMAT, validée sur petits éléments.
-  - [x] [Nervure 30° à 724 K avec PH et AS](validation/calculix/COPPER_THROAT.md) : dérive presque nulle en PH, ralentie mais non nulle après 30 cycles en AS, avec 0,35 % d’aller-retour plastique. Reste : nervure 90°, baie 0°, 788 K.
+  - [x] [Nervure 30° à 724 et 788 K avec PH et AS](validation/calculix/COPPER_THROAT.md) : dérive presque nulle en PH, ralentie mais non nulle après 30 cycles en AS, avec 0,35 % d’aller-retour plastique. À 788 K : aller-retour local en PH (0,049 % au cycle 30, encore croissant) et 0,43 % en AS. Reste : nervure 90°, baie 0°.
 - [x] **[Tranche élastique du col de l’aérospike](validation/calculix/THROAT.md)** — propriétés sourcées en fonction de la température et C3D10 : `337 MPa` section libre, `1 640 MPa` élastiques section bloquée à froid, contre `142 MPa` dans l’estimation du code.
 - [x] **[Bridage de la paroi du col](validation/calculix/THROAT_RESTRAINT.md)** — quart de pointe en 3D : 15–23 % du blocage complet le long des canaux, `418–470 MPa` élastiques, donc proche du cas libre.
 - [ ] Suite tenue mécanique à chaud : encadrer les états durci/adouci (`PH` vs `AS`, [`docs/copper_softening.md`](docs/copper_softening.md)) avec la [loi cyclique validée](validation/calculix/copper_af/README.md), vérifier la sensibilité de la lèvre au maillage et aux appuis, et évaluer fluage, conduits lisses et transitoire d’allumage.

@@ -187,7 +187,16 @@ function study(out="output/calculix/copper_throat"; zone="nervure30")
     run(out, fine, zone, :AS; cycles=10, substeps=20)
 end
 
+"""Same rib with the hot film multiplied by 1.15 (788 K skin)."""
+function study_hot(out="output/calculix/copper_throat"; zone="nervure30", hot_scale=1.15)
+    s = setup(; hot_scale)
+    foreach(((ph, n),) -> run(out, s, zone, ph; cycles=30, substeps=n), Iterators.product((:PH, :AS), (10, 40)))
+    fine = setup(; n=16, nr=14, hot_scale)
+    foreach(ph -> run(out, fine, zone, ph; cycles=10, substeps=20), (:PH, :AS))
+end
+
 if abspath(PROGRAM_FILE) == @__FILE__
     study()
+    study_hot()
 end
 end
