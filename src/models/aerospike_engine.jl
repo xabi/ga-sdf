@@ -1222,6 +1222,127 @@ struct AerospikeModel
 end
 
 """
+    _aerospike_voxel_throat_area(model::AerospikeModel) → NamedTuple
+
+Audit the minimum annular throat cross-section directly on the voxelized `SparseGrid`
+`model.solid` (extracting zero-crossings in the `y ≈ 0` meridian along both radial and
+vertical grid edges bordering the open gas passage).
+"""
+function _aerospike_voxel_throat_area(model::AerospikeModel)
+    a  = model.sizing
+    g  = model.solid
+    xs, ys, zs = g.xs, g.ys, g.zs
+    nx, _, nz  = g.dims
+    j0 = argmin(abs.(ys))
+    lg = _aerospike_lip_geom(a, a.spec)
+
+    z_lo      = max(a.z_tip_mm + 2.0, -10.0)
+    z_hi      = min(a.z_throat_in_mm + a.L_conv_mm, a.z_face_mm - 2.0)
+    z_cowl_lo = max(lg.z_bot + 0.5, -0.5)
+    k_lo      = max(1, searchsortedfirst(zs, Float32(z_lo)))
+    k_hi      = min(nz - 1, searchsortedlast(zs, Float32(z_hi)))
+    i_zero    = searchsortedfirst(xs, 0f0)
+    i_max     = min(nx - 1, searchsortedlast(xs, Float32(a.R_ch_out_mm + 2.0)))
+
+    # Cache the meridian slice v[i, k] in the scan window (avoids cooling channels via open-ray check)
+    ni = i_max - i_zero + 1
+    nk = k_hi - k_lo + 2
+    vals = Matrix{Float32}(undef, ni, nk)
+    @inbounds for dk in 1:nk
+        k = k_lo + dk - 1
+        for di in 1:ni
+            vals[di, dk] = g[i_zero + di - 1, j0, k]
+        end
+    end
+
+    # Known void midpoint inside the annular gas passage for each z row
+    r_mids = Vector{Float64}(undef, nk)
+    i_mids = Vector{Int}(undef, nk)
+    @inbounds for dk in 1:nk
+        zk = Float64(zs[k_lo + dk - 1])
+        rs = _aerospike_spike_r(a, zk)
+        rc = zk >= 0.0 ? _aerospike_cowl_in_r(a, zk) : a.R_e_mm
+        rm = 0.5 * (rs + rc)
+        r_mids[dk] = rm
+        i_mids[dk] = clamp(searchsortedfirst(xs, Float32(rm)) - i_zero + 1, 1, ni)
+    end
+
+    spike_pts = Tuple{Float64,Float64}[]
+    cowl_pts  = Tuple{Float64,Float64}[]
+
+    # 1. Radial edge zero-crossings outward from the gas passage centerline
+    @inbounds for dk in 1:nk
+        zk = Float64(zs[k_lo + dk - 1])
+        im = i_mids[dk]
+        vals[im, dk] > 0f0 || continue
+        # Walk inward (-r) to spike gas wall
+        for di in (im - 1):-1:1
+            v0 = vals[di, dk]; v1 = vals[di + 1, dk]
+            if v0 <= 0f0 && v1 > 0f0
+                t = Float64(-v0 / (v1 - v0))
+                r = Float64(xs[i_zero + di - 1]) + t * Float64(xs[i_zero + di] - xs[i_zero + di - 1])
+                push!(spike_pts, (r, zk))
+                break
+            end
+        end
+        # Walk outward (+r) to cowl inner gas wall (for z >= z_cowl_lo)
+        if zk >= z_cowl_lo
+            for di in im:(ni - 1)
+                v0 = vals[di, dk]; v1 = vals[di + 1, dk]
+                if v0 > 0f0 && v1 <= 0f0
+                    t = Float64(v0 / (v0 - v1))
+                    r = Float64(xs[i_zero + di - 1]) + t * Float64(xs[i_zero + di] - xs[i_zero + di - 1])
+                    push!(cowl_pts, (r, zk))
+                    break
+                end
+            end
+        end
+    end
+
+    # 2. Vertical edge zero-crossings whose void endpoint connects horizontally to r_mid
+    @inbounds for di in 1:ni
+        ri = Float64(xs[i_zero + di - 1])
+        for dk in 1:(nk - 1)
+            v0 = vals[di, dk]; v1 = vals[di, dk + 1]
+            ((v0 <= 0f0 && v1 > 0f0) || (v0 > 0f0 && v1 <= 0f0)) || continue
+            dk_void = v0 > 0f0 ? dk : dk + 1
+            im = i_mids[dk_void]
+            vals[im, dk_void] > 0f0 || continue
+            # Check open horizontal ray between di and im on row dk_void
+            open_ray = true
+            a_i, b_i = di < im ? (di, im) : (im, di)
+            for j in a_i:b_i
+                if vals[j, dk_void] <= 0f0
+                    open_ray = false
+                    break
+                end
+            end
+            open_ray || continue
+            t  = Float64(abs(v0) / (abs(v0) + abs(v1)))
+            zc = Float64(zs[k_lo + dk - 1]) + t * Float64(zs[k_lo + dk] - zs[k_lo + dk - 1])
+            if ri < r_mids[dk_void]
+                push!(spike_pts, (ri, zc))
+            elseif zc >= z_cowl_lo
+                push!(cowl_pts, (ri, zc))
+            end
+        end
+    end
+
+    best_A = Inf; best_zc = 0.0; best_zs = 0.0; best_d = 0.0
+    @inbounds for (rc, zc) in cowl_pts
+        for (rs, zs_p) in spike_pts
+            d = hypot(rc - rs, zc - zs_p)
+            A = π * (rc + rs) * d
+            if A < best_A
+                best_A = A; best_zc = zc; best_zs = zs_p; best_d = d
+            end
+        end
+    end
+    (A_min_mm2 = best_A, ratio_to_At = best_A / a.A_throat_mm2,
+     gap_min_mm = best_d, z_cowl_mm = best_zc, z_spike_mm = best_zs)
+end
+
+"""
     build_aerospike_engine(sizing::AerospikeSizing; resolution=0.40f0, verbose=true)
         → AerospikeModel
 
@@ -1472,6 +1593,54 @@ function build_aerospike_engine(a::AerospikeSizing;
     y_p_hi     = y_ox_port_f
     z_port_top = z_col_f + r_ox_port_out
 
+    # Exact 2D segment-distance SDF for the cowl inner gas wall in the narrow sonic-lip band
+    # (eliminates the scin = 1.0 → 3.12 jump at z = 0 and 0.45 mm lookup-table rounding).
+    dR_cw_b      = R_ch_out - a.R_e_mm
+    z_p_cw_b     = dR_cw_b / tan(deg2rad(a.ν_exit_deg))
+    z_cw_conv    = max(2.55 * a.throat_gap_mm, 2.2 * z_p_cw_b, 10.0)
+    dz_cw_p      = 0.05
+    z_cw_p0      = floor((lg.z_bot - 2.0) / dz_cw_p) * dz_cw_p   # z = 0.0 is an exact polyline vertex
+    z_cw_p1      = ceil((z_cw_conv + 3.0) / dz_cw_p) * dz_cw_p
+    n_cw_poly    = round(Int, (z_cw_p1 - z_cw_p0) / dz_cw_p) + 1
+    z_cw_poly    = Vector{Float32}(undef, n_cw_poly)
+    r_cw_poly    = Vector{Float32}(undef, n_cw_poly)
+    @inbounds for k in 1:n_cw_poly
+        zk = z_cw_p0 + (k - 1) * dz_cw_p
+        z_cw_poly[k] = Float32(zk)
+        r_cw_poly[k] = Float32(_aerospike_cowl_in_r(a, zk))
+    end
+    z_cw_p0_f    = Float32(z_cw_p0)
+    inv_dz_cw_f  = Float32(1.0 / dz_cw_p)
+    z_cw_band_lo = Float32(lg.z_bot - 1.5)
+    z_cw_band_hi = Float32(z_cw_conv + 2.0)
+    r_cw_band_lo = Float32(a.R_e_mm - 6.0)
+    r_cw_band_hi = Float32(R_ch_out + 6.0)
+
+    @inline function cowl_in_sdf_lip(r::Float32, z::Float32)::Float32
+        idx  = floor(Int, clamp((z - z_cw_p0_f) * inv_dz_cw_f + 1f0, 1f0, Float32(n_cw_poly - 1)))
+        k_lo = max(1, idx - 80)
+        k_hi = min(n_cw_poly - 1, idx + 80)
+        d2_min = Inf32
+        @inbounds for k in k_lo:k_hi
+            z0 = z_cw_poly[k];   r0 = r_cw_poly[k]
+            dz = z_cw_poly[k + 1] - z0
+            dr = r_cw_poly[k + 1] - r0
+            t  = clamp(((z - z0) * dz + (r - r0) * dr) / (dz * dz + dr * dr), 0f0, 1f0)
+            ez = z - (z0 + t * dz)
+            er = r - (r0 + t * dr)
+            d2 = ez * ez + er * er
+            if d2 < d2_min
+                d2_min = d2
+            end
+        end
+        @inbounds begin
+            u    = clamp((z - z_cw_poly[idx]) * inv_dz_cw_f, 0f0, 1f0)
+            rc_z = r_cw_poly[idx] + u * (r_cw_poly[idx + 1] - r_cw_poly[idx])
+        end
+        dist = sqrt(d2_min)
+        return r < rc_z ? dist : -dist
+    end
+
     function aerospike_outer_sdf(pt::Vec3)
         x, y, z = pt[1], pt[2], pt[3]
         r  = sqrt(x * x + y * y)
@@ -1482,7 +1651,9 @@ function build_aerospike_engine(a::AerospikeSizing;
         d_spike = max((r - rs) / ssp, max(z_tip_f - z, z - (z_face_f + 4f0)))
 
         # (b) Hollow outer combustion chamber cowl wall + blunt cooled sonic lip nose (z ∈ [z_lip_bot, z_face + 4])
-        d_cowl_in  = (rcin - r) / scin
+        d_cowl_in  = (z >= z_cw_band_lo && z <= z_cw_band_hi &&
+                      r >= r_cw_band_lo && r <= r_cw_band_hi) ?
+                     cowl_in_sdf_lip(r, z) : (rcin - r) / scin
         d_cowl_out = r - rcot
         d_cowl = max(max(d_cowl_in, d_cowl_out), max(z_lip_bot_f - z, z - (z_face_f + 4f0)))
 

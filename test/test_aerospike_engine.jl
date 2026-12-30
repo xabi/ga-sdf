@@ -102,6 +102,8 @@ using GaSdf
     verif = verify_aerospike_engine(model; verbose = true)
     @test verif.throat_unpinched
     @test 0.95 <= verif.throat_area_ratio <= 1.05
+    vox_th = GaSdf._aerospike_voxel_throat_area(model)
+    @test 0.97 <= vox_th.ratio_to_At <= 1.03
     # Physical minimum web between parallel CH₄ stub rings outside the split torus:
     # ΔP = 0 between upper/lower branches leaving the same 9 MPa torus; local bore hoop
     # stress p·r/t ≈ 9×0.73/1.5 = 4.4 MPa (Lamé ≈ 16 MPa << cold CuCrZr σ_y), so the
