@@ -115,10 +115,36 @@ actuel aux trois tracés. Aller-retour au cycle 30, en % par cycle :
   (paroi 1,0) et 22 % (paroi 0,89) ; AS, de 2 %.
 
 Acquis : l’arête est plus froide, ce qui retarde l’adoucissement du cuivre. Avec la carte
-corrigée, l’actuelle est déjà sous la limite des données (806 K contre 823 K). Pour trancher la fatigue, il faut une mécanique 3D du secteur sur le champ de
-`throat_sector_map`, sans film multiplié ni bridage rapporté.
+corrigée, l’actuelle est déjà sous la limite des données (806 K contre 823 K). La mécanique 3D ci-dessous remplace ces cycles.
 
 Tableaux : [bridage recalculé](throat_loop/cycles.csv), [bridage actuel](throat_loop/fixed_restraint.csv).
+
+## Mécanique 3D du col : pas de gain net en fatigue
+
+`throat_sector.jl` maille un pas de canal (32 256 C3D10) avec symétrie cyclique. La chaleur est
+résolue sur le même maillage, sans film multiplié. Le dos, à 4 mm, suit le déplacement du
+modèle de pointe recalculé pour chaque tracé, devant la nervure. Cinq allumages, pic à
+797, 734 et 711 K. Maximum dans 0 < z < 10 mm, en % :
+
+| | Actuel | Paroi 1,0 | Paroi 0,89 |
+|---|---:|---:|---:|
+| PH, déformation définitive du 1er allumage | 0,186 | 0,116 | 0,112 |
+| PH, aller-retour, tous les cycles | 0 | 0 | 0 |
+| AS, aller-retour au cycle 5, peau | 0,328 | 0,325 | 0,317 |
+| AS, aller-retour au cycle 5, bord du canal | 0,305 | 0,288 | 0,300 |
+| AS, dérive au cycle 5 | 0,053 | 0,049 | 0,049 |
+
+- **Cuivre durci (PH)** : adaptation élastique dès le premier allumage, pour les trois tracés.
+  Les nouveaux réduisent de 40 % la déformation initiale.
+- **Cuivre adouci (AS)** : l’aller-retour maximal ne baisse que de 1 et 3 %. C’est l’ordre de
+  l’écart entre deux maillages en élastique (1 à 3 %) : pas de différence démontrée.
+- L’intérêt des tracés est donc de garder le cuivre plus froid, donc durci plus longtemps, et
+  non de mieux tenir une fois adouci. Ce délai n’est pas calculé.
+- En AS, l’aller-retour baisse encore à chaque cycle : cinq allumages ne donnent pas l’état stable.
+- Un seul maillage pour les cycles. Pression des gaz négligée. Ni fluage, ni durée de vie.
+  Les cycles plans plus haut donnaient un aller-retour en PH : bridage uniforme et film multiplié.
+
+Tableau : [sector_cycles.csv](throat_loop/sector_cycles.csv).
 
 ## Limites
 
