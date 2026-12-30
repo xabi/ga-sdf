@@ -40,6 +40,9 @@ function mentions(x)
     names, strings
 end
 
+mentions_in_order(x) = Any[x]
+mentions_in_order(e::Expr) = reduce(vcat, map(mentions_in_order, e.args); init=Any[])
+
 """Name a definition gives, `nothing` if it extends another module, `missing` if unknown."""
 def_name(x) = missing
 def_name(x::Symbol) = x
@@ -62,13 +65,22 @@ Node(e) = Node(text(e), mentions(e)...)
 """Definitions of `src/`, by name; methods added to other modules; everything else."""
 function definitions()
     defs, extensions, loose = Dict{Symbol,Vector{Node}}(), Tuple{Any,Node}[], Node[]
+    folder = Ref("")
+    function load(path)
+        old, folder[] = folder[], dirname(path)
+        add(parse_file(path))
+        folder[] = old
+    end
     add(e) = nothing
     function add(e::Expr)
         h = e.head
-        h in (:using, :import, :export, :public) && return
+        h in (:using, :import) && return push!(loose, Node(e))
+        # An export counts as part of the exported name.
+        h in (:export, :public) && return foreach(n -> push!(get!(defs, n, Node[]), Node(Expr(h, n))), e.args)
         h === :module && return add(e.args[3])
         h in (:toplevel, :block) && return foreach(add, e.args)
-        h === :call && e.args[1] === :include && return
+        # Follow the real includes: a file that is no longer loaded no longer counts.
+        h === :call && e.args[1] === :include && return load(joinpath(folder[], filter(x -> x isa String, mentions_in_order(e))...))
         if h === :macrocall
             inner = e.args[end]
             if inner isa Expr && !ismissing(def_name(inner))
@@ -88,9 +100,7 @@ function definitions()
         name isa Symbol && return push!(get!(defs, name, Node[]), Node(e))
         name === nothing ? push!(extensions, (first(mentions(inner.args[1])), Node(e))) : push!(loose, Node(e))
     end
-    for (dir, _, files) in walkdir(joinpath(ROOT, "src")), f in files
-        endswith(f, ".jl") && add(parse_file(joinpath(dir, f)))
-    end
+    load(joinpath(ROOT, "src", "GaSdf.jl"))
     # A method added to Base matters to whoever uses one of the package names in its signature.
     for (names, node) in extensions
         own = filter(n -> haskey(defs, n), names)
@@ -120,7 +130,11 @@ function fingerprints()
     loose_names = union(Set{Symbol}(), (n.names for n in loose)...)
     hashes = Dict(k => sha(join(sort!([n.text for n in v]))) for (k, v) in defs)
     out = Dict{String,Dict{String,String}}()
-    for t in filter(f -> startswith(f, "test_") && endswith(f, ".jl"), readdir(joinpath(ROOT, "test")))
+    # The runner itself counts, apart from its list of files. Files it does not list never run.
+    runner = parse_file(joinpath(ROOT, "test", "runtests.jl"))
+    listed = only(e for e in runner.args if e isa Expr && e.head === :const && e.args[1].args[1] === :FILES)
+    common["test/runtests.jl"] = sha(text(Expr(:block, filter(!=(listed), runner.args)...)))
+    for t in ["test_$f.jl" for f in listed.args[1].args[2].args]
         parts = copy(common)
         seen = Set{Symbol}()
         queue = collect(loose_names)
@@ -167,13 +181,15 @@ function run_tests(tests, now)
     cmd = addenv(`nice julia -t 4 --project=$ROOT -e $code`, "GASDF_TEST_RESULTS" => results)
     ok = success(pipeline(ignorestatus(cmd); stdout, stderr))
     passed = isfile(results) ? readlines(results) : String[]
+    # A run that ends in an error proves nothing, even if every file wrote its name.
+    ok || length(passed) < length(tests) || (println("The run failed after its last file: nothing recorded."); empty!(passed))
+    # Code edited during the run may not be the code that passed.
+    after = fingerprints()
     state = load_state()
-    foreach(t -> state[t] = now[t], filter(in(tests), passed))
+    foreach(t -> state[t] = now[t], filter(t -> t in tests && get(after, t, nothing) == now[t], passed))
     foreach(t -> delete!(state, t), setdiff(tests, passed))
     save_state(state)
-    failed = setdiff(tests, passed)
-    ok || !isempty(failed) || println("The run failed although every file passed: see above.")
-    failed
+    setdiff(tests, passed)
 end
 
 function show_list(list, total)

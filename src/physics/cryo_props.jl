@@ -29,6 +29,8 @@ end
 function _read_cryo_tables()
     dir = joinpath(@__DIR__, "data")
     rows = Dict{Tuple{Symbol,Float64},Vector{NTuple{6,Float64}}}()
+    # Read at precompilation: a new table must trigger a new one.
+    foreach(f -> include_dependency(joinpath(dir, f)), ("cryo_states.csv", "cryo_saturation.csv"))
     for line in eachline(joinpath(dir, "cryo_states.csv"))
         (startswith(line, '#') || startswith(line, "fluid")) && continue
         f = split(line, ',')
