@@ -154,17 +154,20 @@ using GaSdf
     @test verif.no_bbox_clipping
 
     # 3b. 3D metal temperature on the same voxels (rough channels, 25 % plume assumption)
-    # LOX temperatures of the 1D sizing
+    # LOX temperatures of the 1D sizing; solved on ±30° and read strictly on |θ| ≤ 22.5°
     map = aerospike_temperature_map(model; couple_lox = false, verbose = true)
     @test map.converged && map.energy_error < 1e-4 && map.n_unanchored < 1e-4 * map.n_solid
+    @test map.read_energy_error < 0.03
+    @test map.sector_half_deg == 30.0
     @test map.passes && map.over_mm2 == 0
     @test map.T_max_K == map.parts[:spike_upper].T_K
-    @test 820 < map.T_max_K < 880                       # rounded ridge; the sharp one gives 1047 K
-    @test map.parts[:spike_lower].T_K < 780             # 5.5 mm split-torus band (~745-747 K, well below 900 K)
+    @test 815 < map.T_max_K < 880                       # rounded ridge; the sharp one gives > 1000 K
+    @test map.parts[:spike_lower].T_K < 780             # 5.5 mm split-torus band (well below 900 K)
     ridge = map.parts[:spike_upper].point
     @test 90 < hypot(ridge[1], ridge[2]) < 95 && 0 < ridge[3] < 8
-    @test 770 < map.parts[:lip].T_K < 840
-    @test map.heat_in_W ≈ (sizing.cooling.Q_fuel_W + sizing.cooling.Q_ox_W) / 8 rtol = 0.25
+    @test all(q -> abs(rad2deg(atan(q.point[2], q.point[1]))) <= 23.0, values(map.parts))
+    @test 760 < map.parts[:lip].T_K < 840
+    @test map.read_heat_in_W ≈ (sizing.cooling.Q_fuel_W + sizing.cooling.Q_ox_W) / 8 rtol = 0.25
     @test map.lox.trim_flow_ratio ≈ spec.ox_trim_oversize^2 rtol = 1e-3
     @test map.lox.p_out_Pa == map.lox.sizing_p_out_Pa
     mktempdir() do dir
@@ -198,6 +201,16 @@ using GaSdf
     @test 2000 < tiled.tile.T_hot_max_K < 2700 && tiled.tile.T_back_max_K < 700
     @test 20e3 < tiled.tile.heat_W < 45e3
     @test_throws ArgumentError aerospike_temperature_map(coarse; rim_tile = (; t_mm = 3, k_W_mK = 5, R_contact = 0.0))
+    @test_throws ArgumentError aerospike_temperature_map(coarse; sector_half_deg = 20.0)
+    # Enlarged-sector margin check: widening solved cuts from ±30° to ±34° moves lip & ridge < 2 K;
+    # on coarse 0.80 mm voxels, cowl at z≈82-87 mm drops -50.7 K from ±22.5°→±30°, -4.0 K from ±30°→±34°
+    # and -0.07 K from ±34°→±38° (kept < 5 K here to stay fast on coarse grids).
+    m30 = aerospike_temperature_map(coarse; couple_lox = false, sector_half_deg = 30.0, verbose = false)
+    m34 = aerospike_temperature_map(coarse; couple_lox = false, sector_half_deg = 34.0, verbose = false)
+    @test m30.converged && m34.converged
+    @test abs(m34.parts[:lip].T_K         - m30.parts[:lip].T_K)         < 2.0
+    @test abs(m34.parts[:spike_upper].T_K - m30.parts[:spike_upper].T_K) < 2.0
+    @test abs(m34.parts[:cowl].T_K        - m30.parts[:cowl].T_K)        < 5.0
     # The tile law: same flux through gas film and tile, no effect without resistance.
     @test_throws ErrorException AerospikeSpec(ox_trim_oversize = 0.9)
     wide = size_aerospike_engine(AerospikeSpec(ox_trim_oversize = 1.3); verbose = false)

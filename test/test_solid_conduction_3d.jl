@@ -207,5 +207,44 @@ using Test, GaSdf, LinearAlgebra
         @test Ao ≈ 4π * ro^2 rtol=0.01
         @test r.heat_in_W ≈ Q_sph rtol=0.01
         @test To_m ≈ To_sph atol=4.0
+
+        # 4. Adiabatic-cut buffer under non-zero lateral heat flux (exact harmonic solution):
+        #    T(x, y) = T_c_w0 + (T_h_w0 - T_c_w0) * (y / L) + g_x * x on y ∈ [0, L].
+        #    Cutting adiabatically at x = ±W biases the edge (∂T/∂x = 0 ≠ g_x); solving on
+        #    ±(W + M) with M ≫ L_th = sqrt(k·L/(h_h+h_c)) and reading |x| ≤ W recovers T_exact.
+        L_cut = 2.0; W_read = 3.0; M_buf = 12.0; g_x = 15.0; dx_b = 0.25
+        h_h, h_c = 1.5e4, 4.0e4
+        Th0, Tc0 = 2000.0, 300.0
+        q_y = (Th0 - Tc0) / (1/h_h + 1e-3L_cut/k + 1/h_c)
+        Th_w0 = Th0 - q_y / h_h
+        xs_b = range(Float32(-(W_read + M_buf + 2dx_b)); step=Float32(dx_b),
+                     length=ceil(Int, 2(W_read + M_buf + 2dx_b) / dx_b) + 1)
+        ys_b = range(Float32(-2dx_b); step=Float32(dx_b), length=ceil(Int, (L_cut + 4dx_b) / dx_b) + 1)
+        zs_b = range(0f0; step=Float32(dx_b), length=3)
+        gb = SparseGrid((length(xs_b), length(ys_b), 3), xs_b, ys_b, zs_b; bg_value=Float32(3dx_b))
+        for j in eachindex(ys_b), i in eachindex(xs_b)
+            y = Float64(ys_b[j])
+            d = Float32(max(-y, y - L_cut))
+            for kz in 1:3; gb[i, j, kz] = d; end
+        end
+        # Per-x-column convective laws (exact linear lateral gradient g_x * x)
+        laws_b = WallLaw[]
+        hot_id = Int[]; cold_id = Int[]
+        for x in xs_b
+            push!(laws_b, WallLaw(h_h, Th0 + g_x * Float64(x))); push!(hot_id, length(laws_b))
+            push!(laws_b, WallLaw(h_c, Tc0 + g_x * Float64(x))); push!(cold_id, length(laws_b))
+        end
+        law_b(p, I) = p[2] > 0.5L_cut ? hot_id[I[1]] : cold_id[I[1]]
+        r_tight = solve_solid_conduction(gb, laws_b, law_b; k_W_mK=k, T_tol_K=0.05,
+                                         region=p -> abs(p[1]) <= W_read + 1e-4 && abs(Float64(p[3]) - dx_b) < 0.4dx_b)
+        r_wide  = solve_solid_conduction(gb, laws_b, law_b; k_W_mK=k, T_tol_K=0.05,
+                                         region=p -> abs(p[1]) <= W_read + M_buf + 1e-4 && abs(Float64(p[3]) - dx_b) < 0.4dx_b)
+        err_tight = maximum(abs(w.T_K - (Th_w0 + g_x * Float64(GaSdf._voxel_point(gb, w.solid)[1])))
+                            for w in r_tight.walls if w.law in hot_id && abs(GaSdf._voxel_point(gb, w.solid)[1]) <= W_read)
+        err_wide  = maximum(abs(w.T_K - (Th_w0 + g_x * Float64(GaSdf._voxel_point(gb, w.solid)[1])))
+                            for w in r_wide.walls if w.law in hot_id && abs(GaSdf._voxel_point(gb, w.solid)[1]) <= W_read)
+        @test r_tight.converged && r_wide.converged
+        @test err_tight > 10.0   # adiabatic cut directly on |x| = W_read biases the edge
+        @test err_wide  < 1.5    # enlarged domain read on |x| ≤ W_read recovers the exact solution
     end
 end

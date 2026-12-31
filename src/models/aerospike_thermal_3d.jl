@@ -1,9 +1,11 @@
 # ============================================================
 #  aerospike_thermal_3d.jl — Temperature map of the real aerospike voxels
 #
-#  A 45° sector of the built SparseGrid, conduction solved in 3D. Open voxels
-#  are labelled by flood fill (hot gas, vented bays); the rest are coolant
-#  passages. Film coefficients come from the 1D march, not from a flow solution.
+#  An enlarged sector (±30° by default) of the built SparseGrid, conduction
+#  solved in 3D and read on the central 45° window (|θ| ≤ 22.5°), away from the
+#  adiabatic cuts. Open voxels are labelled by flood fill (hot gas, vented bays);
+#  the rest are coolant passages. Film coefficients come from the 1D march, not
+#  from a flow solution.
 # ============================================================
 
 const _AERO_GAS = UInt8(1)
@@ -196,44 +198,67 @@ end
 
 """
     aerospike_temperature_map(model; smooth=false, plume=0.25, rim_plume=0,
-                              rim_tile=nothing,
-                              limit_K=900, k_W_mK=320, couple_lox=true, verbose=true)
+                              rim_tile=nothing, limit_K=900, k_W_mK=320,
+                              couple_lox=true, sector_half_deg=30.0, verbose=true)
 
 Metal temperature of the built aerospike `model.solid`, by 3D conduction on the
-voxels of a 45° sector centred on `y = 0` (adiabatic cuts). `smooth=true` uses
-the smooth-channel films instead of the rough LPBF ones; `plume` is the
-unmeasured fraction of the throat heat flux reaching the lip below `z = 0`, and
-`rim_plume` the fraction reaching the flat rim of the lip collector, outside the jet
-(`r > R_e + 4 mm`, adiabatic by default). `rim_tile=(; t_mm, k_W_mK, R_contact)` puts an
-insulating tile (areal contact resistance in m²·K/W) on that rim: it is a resistance in
-the wall law, not voxels, without side heating nor radiation loss. The result then has
-`tile=(; T_hot_max_K, T_back_max_K, heat_W)`, the heat being that of the whole rim.
+voxels of an enlarged sector (`±sector_half_deg`, default `±30°`, adiabatic cuts)
+centred on `y = 0`, while hot spots (`parts`), areas over `limit_K`, tile
+temperatures and `×8` scaled LOX heat loads are read strictly on the central 45°
+window (`|θ| ≤ 22.5°`).
+
+Solving wider than 45° is required because the helical channels (64 upper, 48 lower,
+64 cowl) and tangential lip jets (24) break mirror symmetry: an adiabatic cut placed
+directly at `±22.5°` blocks real azimuthal heat flow and creates an artificial wall
+peak on the cut. The central 45° window is the common angular period of the 64/48/24
+patterns (6 lower channels, 8 upper/cowl channels, 3 lip jets) and stays away from
+the cuts. Solver convergence (`energy_error`, `balance_K`, `heat_in_W`, `heat_out_W`)
+is judged on the full solved sector (`±sector_half_deg`), while `read_heat_in_W`,
+`read_heat_out_W` and `read_energy_error` report the heat balance of the 45° read
+window (small non-zero net azimuthal conduction across `±22.5°`).
+
+`smooth=true` uses the smooth-channel films instead of the rough LPBF ones; `plume`
+is the unmeasured fraction of the throat heat flux reaching the lip below `z = 0`,
+and `rim_plume` the fraction reaching the flat rim of the lip collector, outside the
+jet (`r > R_e + 4 mm`, adiabatic by default). `rim_tile=(; t_mm, k_W_mK, R_contact)`
+puts an insulating tile (areal contact resistance in m²·K/W) on that rim: it is a
+resistance in the wall law, not voxels, without side heating nor radiation loss.
+The result then has `tile=(; T_hot_max_K, T_back_max_K, heat_W)`, the heat being
+that of the whole rim (`×8` from the 45° read window).
 
 Returns the `solve_solid_conduction` result with `parts` (peak temperature,
-position and area over `limit_K` for each wall family), `T_max_K`, `over_mm2`
-(sector), `passes` and `lox`: the 3D heat taken by the LOX on its way (collector,
-feeders and jets, torus, jacket), its torus temperature and jacket exit state, next to
-the exit state of the 1D sizing, which assumes the lip heat `spec.Q_ox_feed_W + spec.Q_ox_torus_W`.
+position and area over `limit_K` for each wall family inside `|θ| ≤ 22.5°`),
+`T_max_K`, `over_mm2` (45° read window), `passes`, `sector_half_deg`,
+`read_heat_in_W`, `read_heat_out_W`, `read_energy_error`, and `lox`: the 3D heat
+taken by the LOX on its way (collector, feeders and jets, torus, jacket, `×8` from
+the 45° read window), its torus temperature and jacket exit state, next to the exit
+state of the 1D sizing, which assumes `spec.Q_ox_feed_W + spec.Q_ox_torus_W`.
 `lox.trim_flow_ratio` is the share of the nominal LOX flow that the built exit trims
 pass in that state; `passes` also requires it to reach 98 %.
 
 With `couple_lox=true` the LOX temperature follows that heat. If the jacket can no
-longer deliver the nominal flow (`lox.status !== :ok`), the iteration stops: `converged`
-and `passes` are false and the temperatures are those of the last feasible pass.
-`couple_lox=false` keeps the LOX temperatures of the 1D sizing.
+longer deliver the nominal flow (`lox.status !== :ok`), the iteration stops:
+`converged` and `passes` are false and the temperatures are those of the last
+feasible pass. `couple_lox=false` keeps the LOX temperatures of the 1D sizing.
 
-The sector is exact for the 64/48/24 channel patterns, not for the 6 struts
-(1/8 instead of 1/6), the 2 LOX ports on ±Y (none inside), the 6 risers (none inside)
-and the 18 injectors. The map is only as good as its film coefficients: it locates hot spots, it does not demonstrate a margin.
+Geometry in the solved `±30°` sector: the 2 LOX ports on `±Y` (`±90°`) remain far
+outside (`> 50°` clear), the 18 injectors (`0°, ±20°`) and 6 vented bays are
+symmetric across `±30°`, 1 of the 6 spokes sits at `0°`, and 2 of the 6 CH₄ return
+risers lie on the `±30°` cut planes (outside the 45° read window, deep inside the
+core ribs and assigned the `core` law). The map is only as good as its film
+coefficients: it locates hot spots, it does not demonstrate a margin.
 """
 function aerospike_temperature_map(model; smooth::Bool=false, plume::Real=0.25,
                                    rim_plume::Real=0.0, rim_tile=nothing,
                                    limit_K::Real=900.0, k_W_mK::Real=320.0,
                                    couple_lox::Bool=true,
+                                   sector_half_deg::Real=30.0,
                                    verbose::Bool=true, kwargs...)
     plume > 0 || throw(ArgumentError("expected a positive plume fraction"))
     rim_plume >= 0 || throw(ArgumentError("expected a non-negative rim_plume"))
     rim_tile === nothing || rim_plume > 0 || throw(ArgumentError("a rim_tile needs rim_plume > 0"))
+    22.5 <= sector_half_deg <= 45.0 ||
+        throw(ArgumentError("expected sector_half_deg in [22.5, 45.0]"))
     tile_R = rim_tile === nothing ? 0.0 : 1e-3rim_tile.t_mm / rim_tile.k_W_mK + rim_tile.R_contact
     rim_tile === nothing || (isfinite(tile_R) && tile_R > 0) ||
         throw(ArgumentError("expected a positive tile resistance"))
@@ -241,14 +266,17 @@ function aerospike_temperature_map(model; smooth::Bool=false, plume::Real=0.25,
     g = model.solid
     p = a.spec
     zf, zt, z_tip = a.z_face_mm, a.z_top_mm, a.z_tip_mm
-    half = tand(22.5)
-    in_sector(q) = q[1] >= 0 && abs(q[2]) <= q[1] * half + 0.01
+    half_read  = tand(22.5)
+    half_solve = tand(Float64(sector_half_deg))
+    in_read(q)   = q[1] >= 0 && abs(q[2]) <= q[1] * half_read + 0.01
+    in_sector(q) = q[1] >= 0 && abs(q[2]) <= q[1] * half_solve + 0.01
     region(q) = in_sector(q) && q[3] < zt
-    y_max = half * last(g.xs) + voxel_size(g)
+    y_max = half_solve * last(g.xs) + voxel_size(g)
     ranges = (searchsortedfirst(g.xs, 0f0):g.dims[1],
               searchsortedfirst(g.ys, -y_max):searchsortedlast(g.ys, y_max), 1:g.dims[3])
 
-    at(x, z) = (argmin(abs.(g.xs .- x)), argmin(abs.(g.ys)), argmin(abs.(g.zs .- z)))
+    at_xy(x, y, z) = (argmin(abs.(g.xs .- x)), argmin(abs.(g.ys .- y)), argmin(abs.(g.zs .- z)))
+    at(x, z) = at_xy(x, 0.0, z)
     labels = SparseField{UInt8}(g)
     # Stop the gas at the injector ports (chamber radii only) and at the top flange.
     function gas_open(I)
@@ -259,9 +287,23 @@ function aerospike_temperature_map(model; smooth::Bool=false, plume::Real=0.25,
     n_gas = _flood_label!(labels, g, [at(0.5 * (a.R_ch_in_mm + a.R_ch_out_mm), zf - 12), at(100, -60),
                                       (g.dims[1] - 1, at(0, 0)[2], at(0, 60)[3])], _AERO_GAS, gas_open)
     r_bay = min(0.5 * (a.r_core_supply_mm + a.R_ch_in_mm - 0.3 - p.t_hot_mm - 2p.r_ch_base_mm), 32.0)
-    n_bay = _flood_label!(labels, g, [at(r_bay, zf - 15), at(18, max(z_tip + 40, -45.0))], _AERO_BAY,
+    bay_seeds = [at(r_bay, zf - 15), at(18, max(z_tip + 40, -45.0))]
+    if sector_half_deg > 29.5
+        # Past ±30° the solved sector crosses the 6 radial ribs into the adjacent vented bays:
+        # seed those pockets away from the risers (r ≈ 58-64 mm) so they stay adiabatic.
+        r_bay_out = min(a.R_ch_in_mm - p.t_hot_mm - 2p.r_ch_base_mm - 6.8, 64.0)
+        for sgn in (-1.0, 1.0)
+            θs = deg2rad(sgn * (Float64(sector_half_deg) - 0.25))
+            for (rb, zb) in ((r_bay_out, zf - 15.0), (min(r_bay_out, 58.0), 50.0))
+                rb > r_bay && push!(bay_seeds, at_xy(rb * cos(θs), rb * sin(θs), zb))
+            end
+        end
+    end
+    n_bay = _flood_label!(labels, g, bay_seeds, _AERO_BAY,
                           I -> g.zs[I[3]] < zt - 0.7 && in_sector(_voxel_point(g, I)))
     n_gas > 0 && n_bay > 0 || error("hot gas or bay seed is not in an open voxel")
+
+    read_face(face) = in_read(_voxel_point(g, face.solid))
 
     # The LOX warms up in the collector and its jets before it cools the lip: iterate.
     c_star = p.p_c_Pa * a.A_throat_mm2 * 1e-6 / a.m_dot_tot_kg_s
@@ -293,7 +335,8 @@ function aerospike_temperature_map(model; smooth::Bool=false, plume::Real=0.25,
         start = result
         heat = zeros(length(w.laws))
         for face in result.walls
-            heat[face.law] -= 8face.heat_W          # 45° sector → engine
+            read_face(face) || continue
+            heat[face.law] -= 8face.heat_W          # 45° read window → engine
         end
         Q = (; collector=heat[w.collector], jets=sum(i -> heat[i], w.jet_ids),
              torus=heat[w.torus], jacket=sum(heat[w.lox_ids]))
@@ -317,11 +360,18 @@ function aerospike_temperature_map(model; smooth::Bool=false, plume::Real=0.25,
     end
     parts = Dict{Symbol,Any}()
     for name in (:spike_upper, :spike_lower, :cowl, :lip, :injector_face, :base)
-        hot = conduction_hotspots(result, g; limit_K, count=1, select=w -> part[w.law] === name)
+        hot = conduction_hotspots(result, g; limit_K, count=1,
+                                  select=w -> part[w.law] === name && read_face(w))
         parts[name] = (; T_K=hot.T_max_K, hot.spots[1].point, hot.over_mm2)
     end
     T_max = maximum(q -> q.T_K, values(parts))
     over = sum(q -> q.over_mm2, values(parts))
+    read_heat_in = 0.0; read_heat_out = 0.0
+    for face in result.walls
+        read_face(face) || continue
+        face.heat_W >= 0 ? (read_heat_in += face.heat_W) : (read_heat_out -= face.heat_W)
+    end
+    read_energy_error = abs(read_heat_in - read_heat_out) / max(read_heat_in, read_heat_out, 1.0)
     if verbose
         a.spec.hot_gas_factor == 1.0 || println(_hot_gas_note(a.spec))
         for (name, q) in sort!(collect(parts); by=x -> -x[2].T_K)
@@ -330,7 +380,7 @@ function aerospike_temperature_map(model; smooth::Bool=false, plume::Real=0.25,
         end
     end
     converged = result.converged && coupled
-    rim = [q for q in result.walls if rim_gas > 0 && q.law == rim_gas]
+    rim = [q for q in result.walls if rim_gas > 0 && q.law == rim_gas && read_face(q)]
     # The projected wall area may vanish on a stair face: ignore those.
     tile = rim_tile === nothing ? nothing :
         (; T_hot_max_K=maximum(q.T_K + 1e6q.heat_W / q.area_mm2 * tile_R for q in rim if q.area_mm2 > 0),
@@ -348,6 +398,8 @@ function aerospike_temperature_map(model; smooth::Bool=false, plume::Real=0.25,
     verbose && lox_status !== :ok &&
         println("  Circuit LOX : débit nominal impossible ($lox_status), carte indicative seulement")
     (; result..., converged, parts, tile, T_max_K=T_max, over_mm2=over,
+       sector_half_deg=Float64(sector_half_deg),
+       read_heat_in_W=read_heat_in, read_heat_out_W=read_heat_out, read_energy_error,
        passes=converged && T_max < limit_K && trim_flow_ratio > 0.98,
        lox=(; status=lox_status, coupled=couple_lox, Q_W=Q, trim_flow_ratio, T_torus_K=T_torus, T_out_K=lox_loop.ox.T_out_K, p_out_Pa=lox_loop.ox.p_out_Pa,
             sizing_T_out_K=(smooth ? a.cooling_smooth : a.cooling).ox.T_out_K,
@@ -358,13 +410,17 @@ end
     export_aerospike_temperature(map, model, filename)
 
 Write the metal temperature of an `aerospike_temperature_map` on the surface of
-the solved sector as VTK point data (`T_K`). The displayed cuts lie two voxels
-inside the solved metal, so that every surface point has a temperature.
+the central 45° read window (`|θ| ≤ 22.5°`) as VTK point data (`T_K`). Because
+the solver runs on a wider sector (`±sector_half_deg`, default `±30°`), the
+`±22.5°` cuts lie inside the solved metal and carry true solved temperatures
+without cut artefacts (retreating by two voxels only where the solved boundary
+approaches `±22.5°`, near the axis or when `sector_half_deg == 22.5`).
 """
 function export_aerospike_temperature(map, model, filename::String)
     g = model.solid
     dx = voxel_size(g)
-    s, c = sincosd(22.5)
+    s_read, c_read = sincosd(22.5)
+    s_sol,  c_sol  = sincosd(get(map, :sector_half_deg, 22.5))
     z_cut = model.sizing.z_top_mm - 2dx
     cut = SparseGrid(g.dims, g.xs, g.ys, g.zs; bg_value=dx, block_size=g.block_size)
     B = g.block_size
@@ -373,7 +429,9 @@ function export_aerospike_temperature(map, model, filename::String)
         for I in CartesianIndices(min.(g.dims .- lo, B))
             J = lo .+ Tuple(I)
             x, y, z = _voxel_point(g, J)
-            wedge = max(abs(y) * c - x * s + 2dx, z - z_cut)
+            wedge_read  = abs(y) * c_read - x * s_read
+            wedge_solve = abs(y) * c_sol  - x * s_sol + 2dx
+            wedge = max(max(wedge_read, wedge_solve), z - z_cut)
             cut[J...] = clamp(max(g[J...], Float32(wedge)), -dx, dx)
         end
     end
