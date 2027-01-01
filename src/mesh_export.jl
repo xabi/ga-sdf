@@ -5,8 +5,9 @@
 """
     weld_mesh(verts, tris; tol=1f-4) → (verts_welded, tris_welded)
 
-Deduplicate shared vertices within spatial quantization `tol` (mm) and drop
-degenerate zero-area triangles. Essential after block-sparse Marching Cubes
+Deduplicate shared vertices within spatial quantization `tol` (mm) and drop the
+triangles that collapse. Merged vertices differ by at most `tol` along each axis;
+below that distance, whether two vertices merge can depend on their order. Essential after block-sparse Marching Cubes
 to produce a compact, watertight indexed manifold mesh (e.g. for `.3mf` export).
 """
 function weld_mesh(verts::AbstractVector, tris::AbstractVector; tol::Real = 1f-4)
@@ -28,7 +29,9 @@ function weld_mesh(verts::AbstractVector, tris::AbstractVector; tol::Real = 1f-4
             # and leave a sub-micron crack: near a border, look across it too.
             side = map((x, k) -> abs(x - k) > 0.25 ? (x > k ? 1 : -1) : 0, u, key)
             for dx in (0, side[1]), dy in (0, side[2]), dz in (0, side[3])
-                idx == 0 && (idx = get(vmap, key .+ (dx, dy, dz), Int32(0)))
+                idx == 0 || continue
+                j = get(vmap, key .+ (dx, dy, dz), Int32(0))
+                j != 0 && all(abs.(Float64.(Tuple(new_verts[j])) .* inv_tol .- u) .<= 1) && (idx = j)
             end
         end
         if idx == 0
@@ -339,7 +342,10 @@ function _write_3mf_bodies(bodies::AbstractVector,
         end
         write(io, "      <mesh>\n        <vertices>\n")
         @inbounds for v in verts
-            @printf(io, "          <vertex x=\"%.4f\" y=\"%.4f\" z=\"%.4f\"/>\n", v[1], v[2], v[3])
+            # shortest text that reads back to the same Float32: fixed decimals would merge
+            # close vertices and flatten thin triangles
+            print(io, "          <vertex x=\"", Float32(v[1]), "\" y=\"", Float32(v[2]),
+                  "\" z=\"", Float32(v[3]), "\"/>\n")
         end
         write(io, "        </vertices>\n        <triangles>\n")
         @inbounds for t in tris

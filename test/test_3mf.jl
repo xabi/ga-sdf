@@ -1,6 +1,8 @@
 using Test
 using GaSdf
 
+isdefined(@__MODULE__, :read_3mf_bodies) || include("helpers_3mf.jl")
+
 # Minimal PKZIP central-directory parser to verify .3mf archive structure & entry names in pure Julia
 function _parse_zip_entries(path::String)
     bytes = read(path)
@@ -96,6 +98,12 @@ end
         st_raw = export_3mf(verts_raw, tris_raw, raw_path; name = "raw_part", color = "#3B82F6")
         @test isfile(raw_path)
         @test st_raw.n_verts == length(verts_w)
+        # The archive reads back to the very same coordinates, even 1e-5 mm apart
+        rv, rt = only(read_3mf_bodies(raw_path))
+        @test [Float32.(v) for v in rv] == Tuple.(verts_w) && length(rt) == length(tris_w)
+        near = [GaSdf.Point3f(90, 1, 1), GaSdf.Point3f(90.00001f0, 1, 1), GaSdf.Point3f(1f-5, 2, 1)]
+        export_3mf(near, [GaSdf.TriangleFace{Int}(1, 2, 3)], raw_path; weld=false)
+        @test [Float32.(v) for v in first(only(read_3mf_bodies(raw_path)))] == Tuple.(near)
         @test_throws ErrorException export_3mf(g_sph, joinpath(dir, "bad.3mf"); unit = "parsecs")
         @test_throws ErrorException export_3mf(g_sph, joinpath(dir, "bad2.3mf"); color = "not-a-color")
     end
@@ -110,4 +118,7 @@ end
     @test length(verts) == 3 && length(tris) == 2
     # Points a full tolerance apart stay distinct.
     @test length(first(weld_mesh([GaSdf.Point3f(0, 0, 0), GaSdf.Point3f(2f-4, 0, 0)], GaSdf.TriangleFace{Int}[]))) == 2
+    # Two neighbour cells do not merge corners more than a tolerance apart, whatever the order.
+    far = [GaSdf.Point3f(-0.49f-4, -0.49f-4, -0.49f-4), GaSdf.Point3f(0.74f-4, 0.74f-4, 0.74f-4)]
+    @test all(p -> length(first(weld_mesh(p, GaSdf.TriangleFace{Int}[]))) == 2, (far, reverse(far)))
 end

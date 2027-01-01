@@ -160,7 +160,7 @@ export analyze_overhang, find_best_build_orientation, check_build_volume, export
 export WallLaw, WallTemperature, solve_solid_conduction, conduction_hotspots
 export aerospike_temperature_map, export_aerospike_temperature
 export ThroatLimits, throat_sector_map, solve_throat_cooling
-export throat_coupon, verify_throat_coupon, export_throat_coupon
+export throat_coupon, verify_throat_coupon, throat_coupon_section, export_throat_coupon
 
 # Physics constants & fluid properties
 export R_univ, g0, σ_SB

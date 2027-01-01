@@ -1,0 +1,37 @@
+piece,channel,kind,mouth_1,at_1_mm,mouth_2,at_2_mm,length_mm,plate_min_deg,full_throat
+A_current,1,notch,top (edge),1.2,,,2.3,19.7,no
+A_current,2,tunnel,top,9.2,left,3.3,11.0,14.5,no
+A_current,3,tunnel,top,16.9,left,5.2,19.8,10.9,no
+A_current,4,tunnel,top,24.5,left,6.7,28.6,8.5,no
+A_current,5,tunnel,top,32.1,left,7.9,37.7,6.8,no
+A_current,6,tunnel,top,39.8,left,9.0,46.9,5.9,no
+A_current,7,tunnel,top,47.4,left,11.5,56.4,5.9,no
+A_current,8,tunnel,top,55.0,left,14.8,66.0,5.9,yes
+A_current,9,tunnel,right (edge),0.8,left,19.1,73.8,5.9,yes
+A_current,10,tunnel,right,3.3,left (edge),25.0,76.4,5.9,yes
+A_current,11,tunnel,right,5.2,bottom,7.3,69.3,5.9,no
+A_current,12,tunnel,right,6.7,bottom,15.6,60.5,5.9,no
+A_current,13,tunnel,right,8.0,bottom,23.9,51.5,5.9,no
+A_current,14,tunnel,right,9.0,bottom,32.3,42.2,9.8,no
+A_current,15,tunnel,right,11.6,bottom,40.6,32.7,18.1,no
+A_current,16,tunnel,right,14.9,bottom,48.9,23.1,22.3,no
+A_current,17,tunnel,right,19.2,bottom,57.2,13.0,28.3,no
+A_current,18,notch,bottom (edge),66.2,,,1.7,34.5,no
+B_wall_1mm,1,notch,top (edge),1.2,,,2.3,19.6,no
+B_wall_1mm,2,tunnel,top,9.2,left,3.3,11.0,14.5,no
+B_wall_1mm,3,tunnel,top,16.9,left,5.2,19.8,11.0,no
+B_wall_1mm,4,tunnel,top,24.5,left,6.7,28.6,8.5,no
+B_wall_1mm,5,tunnel,top,32.1,left,7.8,37.6,5.4,no
+B_wall_1mm,6,tunnel,top,39.8,left,8.5,46.6,4.2,no
+B_wall_1mm,7,tunnel,top,47.4,left,9.7,55.8,4.2,no
+B_wall_1mm,8,tunnel,top,55.0,left,12.3,65.2,4.2,no
+B_wall_1mm,9,tunnel,right (edge),0.8,left,15.7,72.6,4.2,yes
+B_wall_1mm,10,tunnel,right,3.3,left,20.3,74.2,4.2,yes
+B_wall_1mm,11,tunnel,right,5.2,bottom (edge),0.9,75.9,4.2,no
+B_wall_1mm,12,tunnel,right,6.7,bottom,9.2,67.1,4.2,no
+B_wall_1mm,13,tunnel,right,7.8,bottom,17.5,58.2,4.2,no
+B_wall_1mm,14,tunnel,right,8.5,bottom,25.9,49.1,4.2,no
+B_wall_1mm,15,tunnel,right,9.7,bottom,34.2,39.9,12.4,no
+B_wall_1mm,16,tunnel,right,12.3,bottom,42.5,30.5,18.7,no
+B_wall_1mm,17,tunnel,right,15.8,bottom,50.8,20.8,23.5,no
+B_wall_1mm,18,tunnel,right,20.4,bottom,59.1,10.5,29.8,no
