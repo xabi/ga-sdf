@@ -100,3 +100,14 @@ end
         @test_throws ErrorException export_3mf(g_sph, joinpath(dir, "bad2.3mf"); color = "not-a-color")
     end
 end
+
+@testset "weld_mesh closes round-off cracks at a cell border" begin
+    # The same corner computed twice, one ulp apart, on either side of a 1e-4 mm cell border.
+    x = 90.00005f0
+    a = [GaSdf.Point3f(prevfloat(x, 2), 1, 1), GaSdf.Point3f(1, 2, 1), GaSdf.Point3f(1, 1, 2)]
+    b = [GaSdf.Point3f(nextfloat(x, 2), 1, 1), GaSdf.Point3f(1, 1, 2), GaSdf.Point3f(1, 2, 1)]
+    verts, tris = weld_mesh(vcat(a, b), [GaSdf.TriangleFace{Int}(1, 2, 3), GaSdf.TriangleFace{Int}(4, 5, 6)])
+    @test length(verts) == 3 && length(tris) == 2
+    # Points a full tolerance apart stay distinct.
+    @test length(first(weld_mesh([GaSdf.Point3f(0, 0, 0), GaSdf.Point3f(2f-4, 0, 0)], GaSdf.TriangleFace{Int}[]))) == 2
+end

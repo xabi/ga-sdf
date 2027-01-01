@@ -39,6 +39,7 @@ const FILES = [
     "solid_conduction_3d",
     "design_loop",
     "aerospike_throat_loop",
+    "aerospike_throat_coupon",
 ]
 
 # Everything by default. To run some files only, by part of their name ("=name" for an

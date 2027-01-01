@@ -20,10 +20,17 @@ function weld_mesh(verts::AbstractVector, tris::AbstractVector; tol::Real = 1f-4
 
     @inbounds for i in 1:nv
         v = verts[i]
-        key = (round(Int64, Float64(v[1]) * inv_tol),
-               round(Int64, Float64(v[2]) * inv_tol),
-               round(Int64, Float64(v[3]) * inv_tol))
+        u   = (Float64(v[1]) * inv_tol, Float64(v[2]) * inv_tol, Float64(v[3]) * inv_tol)
+        key = round.(Int64, u)
         idx = get(vmap, key, Int32(0))
+        if idx == 0
+            # Round-off can put the two copies of a vertex on either side of a cell border
+            # and leave a sub-micron crack: near a border, look across it too.
+            side = map((x, k) -> abs(x - k) > 0.25 ? (x > k ? 1 : -1) : 0, u, key)
+            for dx in (0, side[1]), dy in (0, side[2]), dz in (0, side[3])
+                idx == 0 && (idx = get(vmap, key .+ (dx, dy, dz), Int32(0)))
+            end
+        end
         if idx == 0
             push!(new_verts, Point3f(Float32(v[1]), Float32(v[2]), Float32(v[3])))
             idx = Int32(length(new_verts))
